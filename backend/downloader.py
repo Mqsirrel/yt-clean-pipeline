@@ -123,11 +123,12 @@ def _friendly_yt_error(exc: Exception) -> str:
         or "cookies" in lower
         or "age" in lower
         or "login required" in lower
+        or "failed to extract any player response" in lower
     ):
         if CLOUD_MODE:
             return (
-                "YouTube requested verification/sign-in from the cloud IP. "
-                "Export Netscape cookies with `scripts/export_yt_cookies.py` into Render's YTDLP_COOKIES_B64 env var, then Retry."
+                "YouTube blocked player extraction from the cloud IP or requested sign-in. "
+                "Run `python3 scripts/export_yt_cookies.py --browser brave` (or firefox/chrome), paste the output into Render -> Environment -> YTDLP_COOKIES_B64, then click Retry."
             )
         return (
             "YouTube requested verification/sign-in. "
