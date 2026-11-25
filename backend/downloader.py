@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import threading
@@ -11,6 +12,10 @@ from pathlib import Path
 from typing import Callable
 
 import yt_dlp
+
+from backend.config import CLOUD_MODE
+
+logger = logging.getLogger(__name__)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
@@ -82,6 +87,33 @@ def _best_thumbnail(info: dict) -> str:
     return ""
 
 
+def _valid_cookie_file() -> str | None:
+    """Return YTDLP_COOKIES_FILE only when it exists and is readable non-empty UTF-8 text."""
+    cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if not cookies_file:
+        return None
+    path = Path(cookies_file)
+    if not path.is_file():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Ignoring invalid/non-UTF-8 YTDLP_COOKIES_FILE %s: %s", cookies_file, exc)
+        return None
+    if not content.strip():
+        return None
+    return cookies_file
+
+
+def _apply_cookie_opts(ydl_opts: dict, cookies_browser: str) -> None:
+    if cookies_browser:
+        ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
+        return
+    cookies_file = _valid_cookie_file()
+    if cookies_file:
+        ydl_opts["cookiefile"] = cookies_file
+
+
 def _friendly_yt_error(exc: Exception) -> str:
     msg = str(exc)
     lower = msg.lower()
@@ -92,6 +124,11 @@ def _friendly_yt_error(exc: Exception) -> str:
         or "age" in lower
         or "login required" in lower
     ):
+        if CLOUD_MODE:
+            return (
+                "YouTube requested verification/sign-in from the cloud IP. "
+                "Export Netscape cookies with `scripts/export_yt_cookies.py` into Render's YTDLP_COOKIES_B64 env var, then Retry."
+            )
         return (
             "YouTube requested verification/sign-in. "
             "Open Settings and select your Browser Cookies (e.g. Firefox or Chrome), then click Retry."
@@ -113,11 +150,7 @@ def _probe_urls_sync(raw_text: str, cookies_browser: str = "") -> list[ProbeEntr
         "skip_download": True,
         "ignoreerrors": False,
     }
-    cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_browser:
-        ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
-    elif cookies_file and Path(cookies_file).is_file():
-        ydl_opts["cookiefile"] = cookies_file
+    _apply_cookie_opts(ydl_opts, cookies_browser)
 
     results: list[ProbeEntry] = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -253,11 +286,7 @@ def _download_video_sync(
     }
     if resolution != "audio_only":
         ydl_opts["merge_output_format"] = "mp4/mkv"
-    cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_browser:
-        ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
-    elif cookies_file and Path(cookies_file).is_file():
-        ydl_opts["cookiefile"] = cookies_file
+    _apply_cookie_opts(ydl_opts, cookies_browser)
 
     _check_cancel()
     try:

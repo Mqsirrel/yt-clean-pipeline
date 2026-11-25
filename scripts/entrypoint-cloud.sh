@@ -23,10 +23,12 @@ def _decode_text(val: str) -> str:
         return s
     compact = re.sub(r"\s+", "", s)
     compact += "=" * (-len(compact) % 4)
-    try:
-        return base64.b64decode(compact, validate=True).decode("utf-8")
-    except (binascii.Error, UnicodeDecodeError):
-        return base64.urlsafe_b64decode(compact).decode("utf-8")
+    for altchars in (None, b"-_"):
+        try:
+            return base64.b64decode(compact, altchars=altchars, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            continue
+    raise ValueError("not valid base64 JSON")
 
 b64 = os.environ.get("COLAB_TOKEN_B64", "").strip()
 raw_json = os.environ.get("COLAB_TOKEN_JSON", "").strip()
@@ -36,16 +38,13 @@ try:
     if not isinstance(parsed, dict) or not parsed.get("refresh_token"):
         raise ValueError("missing refresh_token field")
     keyring.set_password("google-colab-cli", "oauth_token", json.dumps(parsed))
-    from pathlib import Path
-    token_cache = Path("/root/.config/colab-cli/ytclean_token.json")
-    token_cache.write_text(json.dumps(parsed), encoding="utf-8")
-    token_cache.chmod(0o600)
 except Exception as exc:
     print(f"WARNING: Skipping invalid COLAB_TOKEN_B64 / COLAB_TOKEN_JSON ({type(exc).__name__})", file=sys.stderr)
 PY
   )
 fi
 
+rm -f /tmp/yt_cookies.txt
 if [ -n "${YTDLP_COOKIES_B64:-}" ]; then
   (
     umask 077
@@ -56,21 +55,33 @@ from pathlib import Path
 raw = os.environ.get("YTDLP_COOKIES_B64", "").strip()
 if not raw:
     sys.exit(0)
-# Accept either raw cookies.txt content or base64 (with whitespace/missing padding handled cleanly)
-if raw.startswith("# Netscape") or "\t" in raw:
-    data = raw.encode("utf-8")
-else:
-    compact = re.sub(r"\s+", "", raw)
-    compact += "=" * (-len(compact) % 4)
-    try:
-        data = base64.b64decode(compact, validate=True)
-    except binascii.Error:
-        try:
-            data = base64.urlsafe_b64decode(compact)
-        except Exception as exc:
-            print(f"WARNING: Ignoring invalid YTDLP_COOKIES_B64 ({type(exc).__name__})", file=sys.stderr)
-            sys.exit(0)
-Path("/tmp/yt_cookies.txt").write_bytes(data)
+
+try:
+    if raw.startswith("# Netscape") or raw.startswith("# HTTP Cookie File") or "\t" in raw:
+        normalized_raw = raw.replace("\\n", "\n") if ("\\n" in raw and "\n" not in raw) else raw
+        data = normalized_raw.encode("utf-8")
+    else:
+        compact = re.sub(r"\s+", "", raw)
+        compact += "=" * (-len(compact) % 4)
+        data = None
+        for altchars in (None, b"-_"):
+            try:
+                data = base64.b64decode(compact, altchars=altchars, validate=True)
+                break
+            except binascii.Error:
+                continue
+        if data is None:
+            raise ValueError("not valid base64 or Netscape cookie text")
+
+    text = data.decode("utf-16") if data.startswith((b"\xff\xfe", b"\xfe\xff")) else data.decode("utf-8-sig")
+    if "\x00" in text:
+        raise ValueError("contains NUL bytes")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not any(ln.startswith(("# Netscape", "# HTTP Cookie File")) or len(ln.split("\t")) >= 7 for ln in lines):
+        raise ValueError("not Netscape cookies.txt format")
+    Path("/tmp/yt_cookies.txt").write_text("\n".join(text.splitlines()) + "\n", encoding="utf-8")
+except Exception as exc:
+    print(f"WARNING: Ignoring invalid YTDLP_COOKIES_B64 ({exc})", file=sys.stderr)
 PY
   )
   if [ -s /tmp/yt_cookies.txt ]; then
