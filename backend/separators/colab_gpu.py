@@ -37,6 +37,10 @@ REMOTE_RUNNER_SCRIPT = Path(__file__).resolve().parent / "colab_remote_runner.py
 MAX_COLAB_PART_BYTES = 30 * 1024 * 1024
 
 
+def _is_cloud_mode() -> bool:
+    return os.environ.get("YTCLEAN_CLOUD_MODE", "0").strip() == "1"
+
+
 def _encode_opus(src_audio: Path, dst_opus: Path, bitrate: str = "160k") -> Path:
     """Transcode lossless audio to compact VBR Opus for fast Colab transfer."""
     dst_opus.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +173,8 @@ class ColabGPUSeparator:
         env["NO_COLOR"] = "1"
         if extra_env:
             env.update(extra_env)
+        if timeout is not None and _is_cloud_mode():
+            timeout = max(timeout, 65.0)
         return subprocess.run(
             [colab_bin, *args],
             stdin=subprocess.DEVNULL,
@@ -228,7 +234,18 @@ class ColabGPUSeparator:
         usage_summary = ""
         session_running = False
 
-        # 1) Check auth via `colab whoami` (non-interactive; allow 20s for OAuth token refresh)
+        # In throttled cloud mode (e.g. Render 0.1 vCPU), fast health polls verify
+        # OAuth directly via Google's token endpoint in <0.5s instead of paying ~30s per CLI boot.
+        if not force and _is_cloud_mode():
+            fast_st = self._fast_cloud_status()
+            if fast_st is not None:
+                with self._lock:
+                    self._session_active = fast_st.session_running
+                    self._status_cache = fast_st
+                    self._status_cache_ts = time.monotonic()
+                return fast_st
+
+        # 1) Check auth via `colab whoami` (allow extra headroom on cloud 0.1 vCPU)
         try:
             res = self._run_colab(["whoami"], timeout=20.0)
             combined = _clean_ansi(res.stdout + "\n" + res.stderr)
@@ -308,6 +325,78 @@ class ColabGPUSeparator:
             self._status_cache_ts = time.monotonic()
             return st
 
+    def _fast_cloud_status(self) -> ColabStatus | None:
+        """Fast <0.5s OAuth check for low-CPU cloud containers during /api/health."""
+        token_path = Path.home() / ".config" / "colab-cli" / "ytclean_token.json"
+        if not token_path.is_file():
+            return ColabStatus(
+                installed=True,
+                authenticated=False,
+                session_running=False,
+                email="",
+                gpu_tier=self.gpu_tier,
+                usage_summary="",
+                message="Set COLAB_TOKEN_B64 in Render Environment to connect Colab GPU",
+            )
+        try:
+            import httpx
+
+            tok = json.loads(token_path.read_text(encoding="utf-8"))
+            refresh_token = str(tok.get("refresh_token") or "")
+            client_id = str(tok.get("client_id") or "")
+            client_secret = str(tok.get("client_secret") or "")
+            token_uri = str(tok.get("token_uri") or "https://oauth2.googleapis.com/token")
+            if not (refresh_token and client_id and client_secret):
+                raise ValueError("incomplete token JSON")
+
+            with httpx.Client(timeout=8.0) as client:
+                r = client.post(
+                    token_uri,
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                        "grant_type": "refresh_token",
+                    },
+                )
+                r.raise_for_status()
+                access_token = str(r.json().get("access_token") or "")
+                if not access_token:
+                    raise ValueError("no access_token returned")
+                ti = client.get(
+                    "https://oauth2.googleapis.com/tokeninfo",
+                    params={"access_token": access_token},
+                )
+                email = str(ti.json().get("email") or "") if ti.status_code == 200 else ""
+
+            sessions_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
+            session_running = self._session_active
+            if sessions_file.is_file():
+                try:
+                    sdata = json.loads(sessions_file.read_text(encoding="utf-8"))
+                    if isinstance(sdata, dict):
+                        session_running = bool(sdata.get(self.session_name)) or session_running
+                except Exception:
+                    pass
+
+            msg = (
+                f"Running ({self._active_gpu_tier} · auto-stops after {self.idle_timeout_sec // 60}m idle)"
+                if session_running
+                else f"Ready ({self.gpu_tier} auto-wake · click Check Status & Usage for units)"
+            )
+            return ColabStatus(
+                installed=True,
+                authenticated=True,
+                session_running=session_running,
+                email=email,
+                gpu_tier=self.gpu_tier,
+                usage_summary="",
+                message=msg,
+            )
+        except Exception as exc:
+            logger.warning("Fast cloud OAuth check failed: %s", exc)
+            return None
+
     def _is_session_alive(self) -> bool:
         try:
             res = self._run_colab(["status", "-s", self.session_name], timeout=12.0)
@@ -342,7 +431,11 @@ class ColabGPUSeparator:
         for tier in tiers_to_try:
             if cancel_event and cancel_event.is_set():
                 raise SeparationCancelled("Separation cancelled")
-            new_timeout = 25.0 if (tier != "T4" and len(tiers_to_try) > 1) else 60.0
+            new_timeout = (
+                25.0
+                if (tier != "T4" and len(tiers_to_try) > 1)
+                else (95.0 if _is_cloud_mode() else 60.0)
+            )
             try:
                 res = self._run_colab(
                     ["new", "-s", self.session_name, "--gpu", tier],
