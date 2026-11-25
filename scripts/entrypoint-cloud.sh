@@ -37,7 +37,12 @@ try:
     parsed = json.loads(token_str)
     if not isinstance(parsed, dict) or not parsed.get("refresh_token"):
         raise ValueError("missing refresh_token field")
-    keyring.set_password("google-colab-cli", "oauth_token", json.dumps(parsed))
+    token_json = json.dumps(parsed)
+    keyring.set_password("google-colab-cli", "oauth_token", token_json)
+    from pathlib import Path
+    token_cache = Path("/root/.config/colab-cli/ytclean_token.json")
+    token_cache.write_text(token_json, encoding="utf-8")
+    token_cache.chmod(0o600)
 except Exception as exc:
     print(f"WARNING: Skipping invalid COLAB_TOKEN_B64 / COLAB_TOKEN_JSON ({type(exc).__name__})", file=sys.stderr)
 PY
