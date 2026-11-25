@@ -1,0 +1,65 @@
+{
+  "timestamp": "2026-11-24T19:17:50.190186+00:00",
+  "host": {
+    "platform": "Linux-7.3.3-1-cachyos-x86_64-with-glibc2.44",
+    "cpu_count": 8,
+    "python": "3.12.14"
+  },
+  "ffmpeg_stages": [
+    {
+      "duration_sec": 10.0,
+      "mp4_size_mb": 9.17,
+      "flac_size_mb": 1.29,
+      "extract_flac_sec": 0.106,
+      "preview_m4a_sec": 0.554,
+      "remux_loudnorm_sec": 1.27,
+      "remux_direct_sec": 0.931,
+      "output_mp4_size_mb": 9.25
+    },
+    {
+      "duration_sec": 60.0,
+      "mp4_size_mb": 54.99,
+      "flac_size_mb": 9.41,
+      "extract_flac_sec": 0.259,
+      "preview_m4a_sec": 2.26,
+      "remux_loudnorm_sec": 5.781,
+      "remux_direct_sec": 3.988,
+      "output_mp4_size_mb": 55.46
+    }
+  ],
+  "local_cpu": [
+    {
+      "preset": "fast_local",
+      "model": "Kim_Vocal_2.onnx",
+      "duration_sec": 10,
+      "wall_sec": 42.15,
+      "rtf": 4.215,
+      "peak_rss_mib": 3135.9,
+      "metrics": {
+        "music_attenuation_db": 1.92,
+        "speech_retention_db": -10.8,
+        "rms_ratio": 0.589
+      }
+    },
+    {
+      "preset": "speech_sfx",
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt",
+      "duration_sec": 10,
+      "wall_sec": 141.52,
+      "rtf": 14.152,
+      "peak_rss_mib": 3917.1,
+      "metrics": {
+        "music_attenuation_db": 23.33,
+        "speech_retention_db": -5.1,
+        "rms_ratio": 0.285
+      }
+    }
+  ],
+  "colab_l4_gpu": [],
+  "colab_usage": {
+    "before": "",
+    "balance_before": null,
+    "after": "Current balance: 436.60 compute units \u00b7 Usage rate: 0.00/hr \u00b7 Active assignments: 0",
+    "balance_after": 436.6
+  }
+}

@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+.pytest_cache
+*.pyc
+data/
+output/
+benchmarks/
+frontend/node_modules
+frontend/dist
+vendor/
+*.db
+*.mp4
+*.mkv
+*.opus
+*.flac
+*.m4a

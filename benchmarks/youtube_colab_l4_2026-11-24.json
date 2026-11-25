@@ -1,0 +1,123 @@
+{
+  "timestamp": "2026-11-24T19:42:26.608294+00:00",
+  "part1_bandit_60s": [
+    {
+      "id": "fxeF3_1JCbc",
+      "label": "Fathom \u2014 Brazil's Chernobyl",
+      "profile": "Speech + quiet background music",
+      "preset": "speech_sfx",
+      "phase": "cold_vm_drive_cached",
+      "duration_sec": 60,
+      "wall_sec": 149.75,
+      "gpu_exec_sec": 34.76,
+      "transfer_overhead_sec": 114.99,
+      "rtf_wall": 2.496,
+      "rtf_gpu": 0.579,
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt (NVIDIA L4)",
+      "speech_rms_db": -21.98,
+      "sfx_rms_db": -34.08,
+      "removed_music_rms_db": -26.32
+    },
+    {
+      "id": "YCD1j4L7j3s",
+      "label": "Mustard \u2014 This Jet Changed Everything",
+      "profile": "Speech + loud background music",
+      "preset": "speech_sfx",
+      "phase": "warm_vram",
+      "duration_sec": 60,
+      "wall_sec": 113.71,
+      "gpu_exec_sec": 6.63,
+      "transfer_overhead_sec": 107.08,
+      "rtf_wall": 1.895,
+      "rtf_gpu": 0.111,
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt (NVIDIA L4)",
+      "speech_rms_db": -19.87,
+      "sfx_rms_db": -31.83,
+      "removed_music_rms_db": -20.49
+    },
+    {
+      "id": "pc8V5wxAXGk",
+      "label": "Fern \u2014 The Biggest Nuke in History",
+      "profile": "Speech + changing background music",
+      "preset": "speech_sfx",
+      "phase": "warm_vram",
+      "duration_sec": 60,
+      "wall_sec": 80.13,
+      "gpu_exec_sec": 6.63,
+      "transfer_overhead_sec": 73.5,
+      "rtf_wall": 1.336,
+      "rtf_gpu": 0.111,
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt (NVIDIA L4)",
+      "speech_rms_db": -19.5,
+      "sfx_rms_db": -36.78,
+      "removed_music_rms_db": -32.87
+    },
+    {
+      "id": "hFZFjoX2cGg",
+      "label": "Mark Rober \u2014 Backyard Squirrel Maze 1.0",
+      "profile": "Speech + music + environmental SFX",
+      "preset": "speech_sfx",
+      "phase": "warm_vram",
+      "duration_sec": 60,
+      "wall_sec": 55.93,
+      "gpu_exec_sec": 6.63,
+      "transfer_overhead_sec": 49.3,
+      "rtf_wall": 0.932,
+      "rtf_gpu": 0.111,
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt (NVIDIA L4)",
+      "speech_rms_db": -18.12,
+      "sfx_rms_db": -36.64,
+      "removed_music_rms_db": -27.94
+    }
+  ],
+  "roformer_60s": [
+    {
+      "id": "YCD1j4L7j3s",
+      "label": "Mustard \u2014 This Jet Changed Everything",
+      "preset": "speech_only",
+      "phase": "cold_vm_drive_cached",
+      "duration_sec": 60,
+      "flac_mb": 10.71,
+      "wall_sec": 164.11,
+      "gpu_exec_sec": 54.97,
+      "transfer_overhead_sec": 109.14,
+      "rtf_wall": 2.735,
+      "rtf_gpu": 0.916,
+      "model": "vocals_mel_band_roformer.ckpt (NVIDIA L4)",
+      "orig_rms_db": -16.84,
+      "clean_rms_db": -20.3,
+      "removed_music_rms_db": null
+    },
+    {
+      "id": "hFZFjoX2cGg",
+      "label": "Mark Rober \u2014 Backyard Squirrel Maze 1.0",
+      "preset": "speech_only",
+      "phase": "warm_vram",
+      "duration_sec": 60,
+      "flac_mb": 10.47,
+      "wall_sec": 33.46,
+      "gpu_exec_sec": 4.64,
+      "transfer_overhead_sec": 28.82,
+      "rtf_wall": 0.558,
+      "rtf_gpu": 0.077,
+      "model": "vocals_mel_band_roformer.ckpt (NVIDIA L4)",
+      "orig_rms_db": -17.61,
+      "clean_rms_db": -18.56,
+      "removed_music_rms_db": null
+    }
+  ],
+  "full_video_e2e": {
+    "id": "fxeF3_1JCbc",
+    "status": "error",
+    "flac_size_mb": 100.23,
+    "elapsed_before_error_sec": 3.95,
+    "error": "Colab upload failed: [colab] Upload failed: 500 Server Error: Internal Server Error for url: https://8080-gpu-l4-s-usw4a1-1b8od5jkmf96t-a.us-west4.prod.r.colab.dev/api/contents/content/ytclean_e3780dd1cb_input.flac?authuser=0&colab-runtime-proxy-token=***\n"
+  },
+  "colab_usage": {
+    "before": "Current balance: 436.30 compute units \u00b7 Usage rate: 0.00/hr \u00b7 Active assignments: 0",
+    "balance_before": 436.3,
+    "after": "Current balance: 436.30 compute units \u00b7 Usage rate: 0.00/hr \u00b7 Active assignments: 0",
+    "balance_after": 436.3,
+    "units_spent": 0.0
+  }
+}

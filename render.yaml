@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: yt-clean-pipeline
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: YTCLEAN_CLOUD_MODE
+        value: "1"
+      - key: YTCLEAN_PIN_CODE
+        sync: false
+      - key: COLAB_TOKEN_B64
+        sync: false
+      - key: YTDLP_COOKIES_B64
+        sync: false
+      - key: PUBLIC_URL
+        sync: false

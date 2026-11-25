@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+output/
+vendor/msst/
+frontend/node_modules/
+frontend/dist/
+.env
+*.log

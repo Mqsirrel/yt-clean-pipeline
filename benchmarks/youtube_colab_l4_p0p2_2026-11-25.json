@@ -1,0 +1,57 @@
+{
+  "timestamp": "2026-11-25T11:05:15.837913+00:00",
+  "full_video_e2e": {
+    "id": "fxeF3_1JCbc",
+    "status": "done",
+    "duration_sec": 827.4,
+    "flac_size_mb": 100.23,
+    "opus_download_mb": 34.67,
+    "download_sec": 12.23,
+    "extract_flac_sec": 2.37,
+    "colab_sep_wall_sec": 397.3,
+    "colab_gpu_exec_sec": 191.2,
+    "colab_transfer_sec": 206.1,
+    "remux_loudnorm_sec": 126.45,
+    "total_e2e_sec": 538.35,
+    "gpu_rtf": 0.231,
+    "sep_wall_rtf": 0.48,
+    "output_video_codec": "av1",
+    "output_audio_codec": "aac",
+    "output_duration_sec": 827.36,
+    "output_size_mb": 67.05,
+    "model": "model_bandit_plus_dnr_sdr_11.47.chpt (Tesla T4)"
+  },
+  "warm_60s_slices": [
+    {
+      "id": "hFZFjoX2cGg",
+      "preset": "speech_sfx",
+      "duration_sec": 60,
+      "wall_sec": 28.75,
+      "gpu_exec_sec": 13.25,
+      "transfer_overhead_sec": 15.5,
+      "rtf_wall": 0.479,
+      "rtf_gpu": 0.221,
+      "opus_clean_mb": 2.37,
+      "model": "model_bandit_plus_dnr_sdr_11.47.chpt (Tesla T4)"
+    },
+    {
+      "id": "hFZFjoX2cGg",
+      "preset": "speech_only",
+      "duration_sec": 60,
+      "wall_sec": 57.55,
+      "gpu_exec_sec": 40.0,
+      "transfer_overhead_sec": 17.55,
+      "rtf_wall": 0.959,
+      "rtf_gpu": 0.667,
+      "opus_clean_mb": 2.3,
+      "model": "vocals_mel_band_roformer.ckpt (Tesla T4)"
+    }
+  ],
+  "colab_usage": {
+    "before": "Current balance: 436.30 compute units \u00b7 Usage rate: 0.00/hr \u00b7 Active assignments: 0",
+    "balance_before": 436.3,
+    "after": "Current balance: 436.20 compute units \u00b7 Usage rate: 0.00/hr \u00b7 Active assignments: 0",
+    "balance_after": 436.2,
+    "units_spent": 0.1
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "YT Clean Pipeline",
+  "short_name": "YT Clean",
+  "description": "Download YouTube videos and strip background music cleanly.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0c0d10",
+  "theme_color": "#0c0d10",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "shared_url"
+    }
+  }
+}
