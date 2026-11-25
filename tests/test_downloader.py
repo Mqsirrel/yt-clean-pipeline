@@ -62,3 +62,51 @@ def test_entrypoint_rejects_corrupt_b64_and_accepts_valid_cookies(tmp_path: Path
         res = subprocess.run(["python3", "-c", py_block], env=env, capture_output=True, text=True)
         assert res.returncode == 0
         assert out_path.read_text(encoding="utf-8").startswith("# Netscape")
+
+
+def test_extract_youtube_video_id_and_oembed_probe(monkeypatch) -> None:
+    assert downloader._extract_youtube_video_id("https://youtu.be/Nu8wLR4QqSE") == "Nu8wLR4QqSE"
+    assert downloader._extract_youtube_video_id("https://www.youtube.com/watch?v=Nu8wLR4QqSE&t=5") == "Nu8wLR4QqSE"
+    assert downloader._extract_youtube_video_id("https://youtube.com/shorts/abc123") == "abc123"
+    assert downloader._extract_youtube_video_id("https://www.youtube.com/playlist?list=PL123") is None
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data=None, text: str = ""):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text
+
+        def json(self):
+            return self._json
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            if "oembed" in url:
+                return FakeResp(
+                    200,
+                    {
+                        "title": "Crazy Computer Science Concepts",
+                        "author_name": "Lattice",
+                        "thumbnail_url": "https://i.ytimg.com/vi/Nu8wLR4QqSE/hqdefault.jpg",
+                    },
+                )
+            return FakeResp(200, text='{"lengthSeconds":"468"}')
+
+    monkeypatch.setattr(downloader.httpx, "Client", FakeClient)
+    monkeypatch.setattr(downloader, "CLOUD_MODE", True)
+
+    entries = downloader._probe_urls_sync("https://youtu.be/Nu8wLR4QqSE")
+    assert len(entries) == 1
+    assert entries[0].video_id == "Nu8wLR4QqSE"
+    assert entries[0].title == "Crazy Computer Science Concepts"
+    assert entries[0].channel == "Lattice"
+    assert entries[0].duration_sec == 468.0

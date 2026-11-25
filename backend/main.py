@@ -264,6 +264,7 @@ def create_app(
             "pin_required": bool(s.pin_code.strip()),
             "auth_ok": is_request_authorized(request, settings_mgr),
             "cloud_mode": CLOUD_MODE,
+            "ytdl_cookies_loaded": bool(downloader._valid_cookie_file()),
             "presets": [
                 {
                     "id": p.id,

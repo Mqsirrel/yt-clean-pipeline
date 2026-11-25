@@ -10,14 +10,16 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import parse_qs, urlparse
 
-import yt_dlp
+import httpx
 
 from backend.config import CLOUD_MODE
 
 logger = logging.getLogger(__name__)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 
 
 class DownloadCancelled(Exception):
@@ -117,6 +119,8 @@ def _apply_cookie_opts(ydl_opts: dict, cookies_browser: str) -> None:
 def _friendly_yt_error(exc: Exception) -> str:
     msg = str(exc)
     lower = msg.lower()
+    cookie_tag = f"cookies_file={'active' if _valid_cookie_file() else 'none'}"
+    short_raw = msg.strip().splitlines()[-1][:220] if msg.strip() else ""
     if (
         "sign in to confirm you" in lower
         or "not a bot" in lower
@@ -127,8 +131,9 @@ def _friendly_yt_error(exc: Exception) -> str:
     ):
         if CLOUD_MODE:
             return (
-                "YouTube blocked player extraction from the cloud IP or requested sign-in. "
-                "Run `python3 scripts/export_yt_cookies.py --browser brave` (or firefox/chrome), paste the output into Render -> Environment -> YTDLP_COOKIES_B64, then click Retry."
+                f"YouTube blocked player extraction from the cloud IP or requested sign-in ({cookie_tag}). "
+                "Run `python3 scripts/export_yt_cookies.py --browser brave`, paste into Render -> Environment -> YTDLP_COOKIES_B64, then Retry."
+                + (f" [{short_raw}]" if short_raw else "")
             )
         return (
             "YouTube requested verification/sign-in. "
@@ -137,6 +142,69 @@ def _friendly_yt_error(exc: Exception) -> str:
     if "private video" in lower or "video unavailable" in lower:
         return "This video is private or unavailable."
     return msg
+
+
+def _extract_youtube_video_id(url: str) -> str | None:
+    """Return bare YouTube video ID for single-video URLs (None for playlists or other sites)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in _YT_HOSTS:
+        return None
+    qs = parse_qs(parsed.query)
+    if "list" in qs:
+        return None
+    if host == "youtu.be":
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid or None
+    if parsed.path == "/watch":
+        vids = qs.get("v") or []
+        return vids[0] if vids else None
+    for prefix in ("/shorts/", "/embed/", "/live/"):
+        if parsed.path.startswith(prefix):
+            vid = parsed.path[len(prefix) :].strip("/").split("/")[0]
+            return vid or None
+    return None
+
+
+def _probe_youtube_oembed(url: str, video_id: str) -> ProbeEntry | None:
+    """Fast <1.5s YouTube metadata lookup via oEmbed (avoids heavy Deno JS work on 0.1 vCPU)."""
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+            resp = client.get(
+                "https://www.youtube.com/oembed",
+                params={"url": watch_url, "format": "json"},
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            duration_sec = 0.0
+            try:
+                html_resp = client.get(
+                    watch_url,
+                    headers={"Accept-Language": "en-US,en;q=0.9"},
+                    timeout=3.5,
+                )
+                if html_resp.status_code == 200:
+                    m = re.search(r'"lengthSeconds":"(\d+)"', html_resp.text)
+                    if m:
+                        duration_sec = float(m.group(1))
+            except Exception:
+                pass
+            return ProbeEntry(
+                url=watch_url,
+                video_id=video_id,
+                title=str(data.get("title") or url),
+                channel=str(data.get("author_name") or ""),
+                duration_sec=duration_sec,
+                thumbnail_url=str(
+                    data.get("thumbnail_url")
+                    or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                ),
+            )
+    except Exception as exc:
+        logger.debug("YouTube oEmbed probe skipped for %s: %s", video_id, exc)
+        return None
 
 
 def _probe_urls_sync(raw_text: str, cookies_browser: str = "") -> list[ProbeEntry]:
@@ -154,8 +222,26 @@ def _probe_urls_sync(raw_text: str, cookies_browser: str = "") -> list[ProbeEntr
     _apply_cookie_opts(ydl_opts, cookies_browser)
 
     results: list[ProbeEntry] = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    remaining_urls: list[str] = []
+    if CLOUD_MODE and not cookies_browser:
         for url in urls:
+            vid = _extract_youtube_video_id(url)
+            if vid:
+                entry = _probe_youtube_oembed(url, vid)
+                if entry is not None:
+                    results.append(entry)
+                    continue
+            remaining_urls.append(url)
+    else:
+        remaining_urls = urls
+
+    if not remaining_urls:
+        return results
+
+    import yt_dlp
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        for url in remaining_urls:
             try:
                 info = ydl.extract_info(url, download=False)
             except Exception as exc:
@@ -290,50 +376,70 @@ def _download_video_sync(
     _apply_cookie_opts(ydl_opts, cookies_browser)
 
     _check_cancel()
+    import yt_dlp
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                raise RuntimeError("Could not retrieve video metadata.")
-            if info.get("is_live") or info.get("live_status") == "is_live":
-                raise RuntimeError("Active livestreams are not supported.")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    raise RuntimeError("Could not retrieve video metadata.")
+                if info.get("is_live") or info.get("live_status") == "is_live":
+                    raise RuntimeError("Active livestreams are not supported.")
 
-            real_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(info.get("id") or safe_id))
-            ydl.params["outtmpl"]["default"] = str(
-                cache_dir / f"{real_id}_{resolution}.%(ext)s"
-            )
-            cached_real = _find_cached_file(cache_dir, real_id, resolution)
-            if cached_real is not None:
-                return DownloadedMedia(
-                    video_path=cached_real,
-                    video_id=real_id,
-                    title=str(info.get("title") or ""),
-                    channel=str(info.get("uploader") or info.get("channel") or ""),
-                    duration_sec=float(info.get("duration") or 0.0),
-                    thumbnail_url=_best_thumbnail(info),
+                real_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(info.get("id") or safe_id))
+                ydl.params["outtmpl"]["default"] = str(
+                    cache_dir / f"{real_id}_{resolution}.%(ext)s"
                 )
+                cached_real = _find_cached_file(cache_dir, real_id, resolution)
+                if cached_real is not None:
+                    return DownloadedMedia(
+                        video_path=cached_real,
+                        video_id=real_id,
+                        title=str(info.get("title") or ""),
+                        channel=str(info.get("uploader") or info.get("channel") or ""),
+                        duration_sec=float(info.get("duration") or 0.0),
+                        thumbnail_url=_best_thumbnail(info),
+                    )
 
-            _check_cancel()
-            info = ydl.extract_info(url, download=True)
-            _check_cancel()
+                _check_cancel()
+                info = ydl.extract_info(url, download=True)
+        except Exception as primary_exc:
+            if not CLOUD_MODE or isinstance(primary_exc, DownloadCancelled):
+                raise
+            lower_err = str(primary_exc).lower()
+            if not (
+                "failed to extract any player response" in lower_err
+                or "the page needs to be reloaded" in lower_err
+                or "requested format is not available" in lower_err
+            ):
+                raise
+            logger.warning("Primary cloud download attempt failed (%s); retrying with android_vr client", primary_exc)
+            fallback_opts = {k: v for k, v in ydl_opts.items() if k not in ("cookiefile", "cookiesfrombrowser")}
+            fallback_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr"]}}
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
 
-            filepath = None
-            requested = info.get("requested_downloads") or []
-            if requested and requested[0].get("filepath"):
-                filepath = Path(requested[0]["filepath"])
-            if filepath is None or not filepath.is_file():
-                filepath = _find_cached_file(cache_dir, real_id, resolution)
-            if filepath is None or not filepath.is_file():
-                raise RuntimeError("yt-dlp finished but output file was not found.")
+        _check_cancel()
 
-            return DownloadedMedia(
-                video_path=filepath,
-                video_id=real_id,
-                title=str(info.get("title") or ""),
-                channel=str(info.get("uploader") or info.get("channel") or ""),
-                duration_sec=float(info.get("duration") or 0.0),
-                thumbnail_url=_best_thumbnail(info),
-            )
+        real_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(info.get("id") or safe_id))
+        filepath = None
+        requested = info.get("requested_downloads") or []
+        if requested and requested[0].get("filepath"):
+            filepath = Path(requested[0]["filepath"])
+        if filepath is None or not filepath.is_file():
+            filepath = _find_cached_file(cache_dir, real_id, resolution)
+        if filepath is None or not filepath.is_file():
+            raise RuntimeError("yt-dlp finished but output file was not found.")
+
+        return DownloadedMedia(
+            video_path=filepath,
+            video_id=real_id,
+            title=str(info.get("title") or ""),
+            channel=str(info.get("uploader") or info.get("channel") or ""),
+            duration_sec=float(info.get("duration") or 0.0),
+            thumbnail_url=_best_thumbnail(info),
+        )
     except DownloadCancelled:
         raise
     except Exception as exc:
