@@ -1,26 +1,35 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
   Cloud,
   Cpu,
-  Download,
+  Film,
   Loader2,
+  Moon,
+  Music,
   Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
   Upload,
   VolumeX,
   WifiOff,
   XCircle,
 } from "lucide-react";
-import { OfflineLibrary } from "./components/OfflineLibrary.tsx";
+import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
 import { PlayerModal } from "./components/PlayerModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { sanitizeStem } from "./lib/audioMath.ts";
-import { normalizeSpaceUrl, separateOnHFSpace, type HFPreset } from "./lib/hfSpace.ts";
+import { normalizeSpaceUrl, separateOnHFSpace } from "./lib/hfSpace.ts";
 import {
   decodeAudioToPcm,
   extractCompressedAudio,
+  inspectMediaFile,
   remuxWithCleanM4a,
   remuxWithCleanPcm,
+  type MediaInspection,
 } from "./lib/media.ts";
 import { offlineClient } from "./lib/offlineClient.ts";
 import {
@@ -31,25 +40,83 @@ import {
   saveLibraryItem,
   type OfflineLibraryItem,
 } from "./lib/offlineLibrary.ts";
+import {
+  SFX_GAIN_MAP,
+  humanizeErrorMessage,
+  humanizeStageDetail,
+  resolveProcessingPlan,
+  type AudioPreset,
+  type ProcessingPreference,
+  type QualityPreference,
+  type SfxLevel,
+  type ThemePreference,
+} from "./lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "./workers/separator.worker.ts";
-
-type EngineMode = "offline" | "hf_cloud";
-type Preset = "speech_sfx" | "speech_only";
 
 const LS_HF_URL = "ytclean_hf_space_url";
 const LS_HF_TOKEN = "ytclean_hf_token";
+const LS_THEME = "ytclean_theme";
+const LS_PROC_PREF = "ytclean_proc_pref";
+const LS_QUALITY_PREF = "ytclean_quality_pref";
+const LS_SFX_LEVEL = "ytclean_sfx_level";
+const LS_LOUDNORM = "ytclean_loudnorm";
+
+function readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  try {
+    const val = localStorage.getItem(key);
+    return val && (allowed as readonly string[]).includes(val) ? (val as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function resolveActualTheme(pref: ThemePreference): "light" | "dark" {
+  if (pref === "system") {
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return pref;
+}
+
+interface StagedClip {
+  file: File;
+  info: MediaInspection;
+  title: string;
+}
 
 export default function App() {
-  const [engineMode, setEngineMode] = useState<EngineMode>("offline");
-  const [offlineModel, setOfflineModel] = useState<OfflineModelId>("mrx");
-  const [hfModel, setHfModel] = useState<"bandit_plus" | "dbs_tiger">("bandit_plus");
-  const [preset, setPreset] = useState<Preset>("speech_sfx");
-  const [sfxGain, setSfxGain] = useState(1.0);
-  const [loudnorm, setLoudnorm] = useState(true);
+  const [preset, setPreset] = useState<AudioPreset>("speech_sfx");
+  const [processingPref, setProcessingPref] = useState<ProcessingPreference>(() =>
+    readEnum(LS_PROC_PREF, ["auto", "device", "cloud"], "auto")
+  );
+  const [qualityPref, setQualityPref] = useState<QualityPreference>(() =>
+    readEnum(LS_QUALITY_PREF, ["balanced", "high"], "balanced")
+  );
+  const [sfxLevel, setSfxLevel] = useState<SfxLevel>(() =>
+    readEnum(LS_SFX_LEVEL, ["subtle", "natural", "louder"], "natural")
+  );
+  const [loudnorm, setLoudnorm] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(LS_LOUDNORM);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [themePref, setThemePref] = useState<ThemePreference>(() =>
+    readEnum(LS_THEME, ["light", "dark", "system"], "light")
+  );
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
+    resolveActualTheme(readEnum(LS_THEME, ["light", "dark", "system"], "light"))
+  );
 
   const [hfSpaceUrl, setHfSpaceUrl] = useState(() => localStorage.getItem(LS_HF_URL) || "");
   const [hfToken, setHfToken] = useState(() => localStorage.getItem(LS_HF_TOKEN) || "");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
+
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
 
   const [cacheStatus, setCacheStatus] = useState<CacheCheckResult>({
     mrx: false,
@@ -61,16 +128,25 @@ export default function App() {
     pct: number;
   }>({ model: null, pct: 0 });
 
+  const [stagedClip, setStagedClip] = useState<StagedClip | null>(null);
+  const [inspectingFile, setInspectingFile] = useState(false);
+
   const [processing, setProcessing] = useState(false);
+  const [activeTarget, setActiveTarget] = useState<"device" | "cloud" | null>(null);
   const [progressPct, setProgressPct] = useState(0);
   const [stageDetail, setStageDetail] = useState("");
   const [elapsedLive, setElapsedLive] = useState(0);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [cloudErrorCanRetryLocal, setCloudErrorCanRetryLocal] = useState(false);
 
   const [libraryItems, setLibraryItems] = useState<OfflineLibraryItem[]>([]);
   const [storageSummary, setStorageSummary] = useState({ count: 0, totalBytes: 0 });
   const [playingItem, setPlayingItem] = useState<OfflineLibraryItem | null>(null);
-  const [lastOriginalFile, setLastOriginalFile] = useState<File | null>(null);
+  const [lastProcessed, setLastProcessed] = useState<{
+    itemId: string;
+    originalFile: File;
+  } | null>(null);
   const [dragOver, setDragOver] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -100,6 +176,51 @@ export default function App() {
   }, [refreshLibrary, refreshCacheStatus]);
 
   useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    const apply = () => {
+      const next = resolveActualTheme(themePref);
+      setResolvedTheme(next);
+      document.documentElement.dataset.theme = next;
+      const meta = document.getElementById("theme-color-meta");
+      if (meta) {
+        meta.setAttribute("content", next === "dark" ? "#1B1A18" : "#FAF9F5");
+      }
+    };
+    apply();
+    try {
+      localStorage.setItem(LS_THEME, themePref);
+    } catch {
+      // Ignore storage quota errors
+    }
+    if (themePref === "system" && window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      mq.addEventListener("change", apply);
+      return () => mq.removeEventListener("change", apply);
+    }
+  }, [themePref]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_PROC_PREF, processingPref);
+      localStorage.setItem(LS_QUALITY_PREF, qualityPref);
+      localStorage.setItem(LS_SFX_LEVEL, sfxLevel);
+      localStorage.setItem(LS_LOUDNORM, String(loudnorm));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [processingPref, qualityPref, sfxLevel, loudnorm]);
+
+  useEffect(() => {
     if (!processing) return;
     const start = Date.now();
     const timer = setInterval(() => {
@@ -126,24 +247,87 @@ export default function App() {
       });
       setCacheStatus(next);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to cache offline model.");
+      setErrorMsg(humanizeErrorMessage(err));
     } finally {
       setPrefetchState({ model: null, pct: 0 });
     }
   };
 
-  const processFile = async (file: File) => {
-    if (processing) return;
+  const handleSelectFile = async (file: File) => {
+    if (processing || inspectingFile) return;
     setErrorMsg(null);
-    setLastOriginalFile(file);
+    setCloudErrorCanRetryLocal(false);
+    setFallbackNotice(null);
+    setInspectingFile(true);
+    try {
+      const info = await inspectMediaFile(file);
+      if (!info.hasAudio) {
+        throw new Error("This file has no audio track.");
+      }
+      setStagedClip({
+        file,
+        info,
+        title: sanitizeStem(file.name),
+      });
+    } catch (err) {
+      setErrorMsg(humanizeErrorMessage(err));
+    } finally {
+      setInspectingFile(false);
+    }
+  };
+
+  const stagedPlan = useMemo(() => {
+    if (!stagedClip) return null;
+    return resolveProcessingPlan({
+      mode: processingPref,
+      quality: qualityPref,
+      preset,
+      durationSec: stagedClip.info.durationSec,
+      isOnline,
+      hasCloudSpace: Boolean(hfSpaceUrl),
+      cacheStatus,
+    });
+  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hfSpaceUrl, cacheStatus]);
+
+  const startProcessing = async (forceLocal = false) => {
+    if (!stagedClip || processing) return;
+    const { file, info, title } = stagedClip;
+    const plan = resolveProcessingPlan({
+      mode: forceLocal ? "device" : processingPref,
+      quality: qualityPref,
+      preset,
+      durationSec: info.durationSec,
+      isOnline,
+      hasCloudSpace: Boolean(hfSpaceUrl),
+      cacheStatus,
+    });
+
+    if (plan.target === "cloud" && !hfSpaceUrl) {
+      setSettingsOpen(true);
+      setErrorMsg("Connect your free Cloud Boost address in Settings, or switch to On my phone.");
+      return;
+    }
+
+    if (plan.blockedOffline) {
+      setErrorMsg(
+        "You're offline and the offline audio engine isn't saved yet. Reconnect once to prepare Airplane Mode."
+      );
+      return;
+    }
+
+    setErrorMsg(null);
+    setCloudErrorCanRetryLocal(false);
+    setFallbackNotice(null);
     setProcessing(true);
-    setProgressPct(4);
+    setProgressPct(5);
     setElapsedLive(0);
-    setStageDetail("Inspecting iPhone media file...");
+    setStageDetail("Reading your video…");
+    setActiveTarget(plan.target);
 
     const controller = new AbortController();
     abortRef.current = controller;
     const t0 = performance.now();
+    const sfxGain = SFX_GAIN_MAP[sfxLevel];
 
     let wakeLock: { release: () => Promise<void> } | null = null;
     try {
@@ -157,161 +341,206 @@ export default function App() {
       wakeLock = null;
     }
 
-    try {
-      const baseName = sanitizeStem(file.name);
-      let remuxed;
-      let engineLabel = "";
+    const runDevicePipeline = async (modelToUse: OfflineModelId) => {
+      setActiveTarget("device");
+      const decoded = await decodeAudioToPcm(file, (pct, detail) => {
+        setProgressPct(pct);
+        setStageDetail(detail);
+      });
+      if (controller.signal.aborted) throw new Error("Cancelled");
 
-      if (engineMode === "hf_cloud") {
-        if (!hfSpaceUrl) {
-          setSettingsOpen(true);
-          throw new Error("Add your free Hugging Face Space URL in Settings first.");
+      setProgressPct(22);
+      setStageDetail(
+        cacheStatus[modelToUse]
+          ? "Removing background music…"
+          : "Preparing offline engine (one-time setup)…"
+      );
+
+      const sepRes = await offlineClient.separate({
+        channelData: decoded.channelData,
+        sampleRate: decoded.sampleRate,
+        model: modelToUse,
+        preset,
+        sfxGain,
+        loudnorm,
+        onProgress: (pct, detail) => {
+          setProgressPct(pct);
+          setStageDetail(detail);
+        },
+        signal: controller.signal,
+      });
+
+      void refreshCacheStatus();
+      const remuxed = await remuxWithCleanPcm(
+        file,
+        sepRes.channelData,
+        sepRes.sampleRate,
+        title,
+        (pct, detail) => {
+          setProgressPct(pct);
+          setStageDetail(detail);
         }
-        const extracted = await extractCompressedAudio(file, (pct, detail) => {
+      );
+      return { remuxed, engineLabel: "On-device" as const };
+    };
+
+    const runCloudPipeline = async () => {
+      setActiveTarget("cloud");
+      const extracted = await extractCompressedAudio(file, (pct, detail) => {
+        setProgressPct(pct);
+        setStageDetail(detail);
+      });
+      if (controller.signal.aborted) throw new Error("Cancelled");
+
+      const hfRes = await separateOnHFSpace({
+        spaceUrl: hfSpaceUrl,
+        hfToken,
+        audioBlob: extracted.audioBlob,
+        filename: extracted.filename,
+        preset: plan.hfPreset,
+        sfxGain,
+        loudnorm,
+        onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
-        });
+        },
+        signal: controller.signal,
+      });
 
-        if (controller.signal.aborted) throw new Error("Cancelled");
+      const remuxed = await remuxWithCleanM4a(file, hfRes.cleanBlob, title, (pct, detail) => {
+        setProgressPct(pct);
+        setStageDetail(detail);
+      });
+      return { remuxed, engineLabel: "Cloud boost" as const };
+    };
 
-        const hfPreset: HFPreset =
-          preset === "speech_only"
-            ? "speech_only"
-            : hfModel === "dbs_tiger"
-              ? "speech_sfx_turbo"
-              : "speech_sfx";
+    try {
+      let outcome: {
+        remuxed: Awaited<ReturnType<typeof remuxWithCleanPcm>>;
+        engineLabel: "On-device" | "Cloud boost";
+      };
 
-        const hfRes = await separateOnHFSpace({
-          spaceUrl: hfSpaceUrl,
-          hfToken,
-          audioBlob: extracted.audioBlob,
-          filename: extracted.filename,
-          preset: hfPreset,
-          sfxGain,
-          loudnorm,
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
-          signal: controller.signal,
-        });
-
-        remuxed = await remuxWithCleanM4a(file, hfRes.cleanBlob, baseName, (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        });
-        engineLabel = `HF ZeroGPU · ${hfRes.gpuName}`;
-      } else {
-        const decoded = await decodeAudioToPcm(file, (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        });
-        if (controller.signal.aborted) throw new Error("Cancelled");
-
-        setProgressPct(22);
-        setStageDetail(
-          cacheStatus[offlineModel]
-            ? `Running ${offlineModel.toUpperCase()} offline...`
-            : `Downloading ${offlineModel.toUpperCase()} model (cached after 1st run)...`
-        );
-
-        const sepRes = await offlineClient.separate({
-          channelData: decoded.channelData,
-          sampleRate: decoded.sampleRate,
-          model: offlineModel,
-          preset,
-          sfxGain,
-          loudnorm,
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
-          signal: controller.signal,
-        });
-
-        void refreshCacheStatus();
-        remuxed = await remuxWithCleanPcm(
-          file,
-          sepRes.channelData,
-          sepRes.sampleRate,
-          baseName,
-          (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
+      if (plan.target === "cloud") {
+        try {
+          outcome = await runCloudPipeline();
+        } catch (cloudErr) {
+          if (cloudErr instanceof Error && cloudErr.message === "Cancelled") {
+            throw cloudErr;
           }
-        );
-        engineLabel = `Offline ${sepRes.modelUsed} (${sepRes.backendUsed.toUpperCase()})`;
+          if (processingPref === "auto" && !forceLocal) {
+            setFallbackNotice("Cloud boost was busy — switched to your phone automatically");
+            setProgressPct(8);
+            outcome = await runDevicePipeline(plan.fallbackOfflineModel);
+          } else {
+            setCloudErrorCanRetryLocal(true);
+            throw cloudErr;
+          }
+        }
+      } else {
+        outcome = await runDevicePipeline(plan.offlineModel);
       }
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
-        title: baseName,
-        filename: remuxed.filename,
-        mimeType: remuxed.mimeType,
-        hasVideo: remuxed.hasVideo,
-        sizeBytes: remuxed.blob.size,
-        durationSec: remuxed.durationSec,
-        engine: engineLabel,
-        preset: preset === "speech_sfx" ? "Speech + SFX" : "Speech Only",
+        title,
+        filename: outcome.remuxed.filename,
+        mimeType: outcome.remuxed.mimeType,
+        hasVideo: outcome.remuxed.hasVideo,
+        sizeBytes: outcome.remuxed.blob.size,
+        durationSec: outcome.remuxed.durationSec,
+        engine: outcome.engineLabel,
+        preset: preset === "speech_sfx" ? "Voice + Sound Effects" : "Voice Only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: remuxed.blob,
+        blob: outcome.remuxed.blob,
       };
 
       await saveLibraryItem(newItem);
       await refreshLibrary();
       setProgressPct(100);
-      setStageDetail("Done! Saved to Offline Library.");
+      setStageDetail("Done!");
+      setLastProcessed({ itemId: newItem.id, originalFile: file });
+      setStagedClip(null);
       setPlayingItem(newItem);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
-        setErrorMsg(err instanceof Error ? err.message : "Processing failed.");
+        setErrorMsg(humanizeErrorMessage(err));
       }
     } finally {
       abortRef.current = null;
       setProcessing(false);
+      setActiveTarget(null);
       await wakeLock?.release().catch(() => {});
     }
   };
 
-  const isSelectedOfflineCached = cacheStatus[offlineModel];
+  const anyOfflineCached = cacheStatus.mrx || cacheStatus.tiger;
+  const stageInfo = humanizeStageDetail(stageDetail, progressPct);
+
+  const etaSeconds =
+    progressPct >= 26 && progressPct < 96 && elapsedLive >= 2
+      ? Math.max(1, Math.round((elapsedLive / progressPct) * (100 - progressPct)))
+      : null;
+
+  const optionsSummary = [
+    processingPref === "auto"
+      ? "Auto"
+      : processingPref === "device"
+        ? "On phone"
+        : "Cloud boost",
+    qualityPref === "high" ? "Best quality" : "Balanced",
+    loudnorm ? "Even volume" : "Original volume",
+  ].join(" · ");
 
   return (
-    <div className="min-h-screen bg-[#0c0d10] pb-12 text-zinc-100">
+    <div className="min-h-screen bg-[var(--bg-canvas)] pb-[calc(3rem+env(safe-area-inset-bottom))] text-[var(--ink-primary)]">
       {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/80 bg-[#0c0d10]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-2xl items-center justify-between px-4 py-3">
+      <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/92 backdrop-blur-md">
+        <div className="mx-auto flex max-w-xl items-center justify-between px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top))]">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-              <VolumeX className="h-5 w-5" />
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+              <VolumeX className="h-[18px] w-[18px]" />
             </div>
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-zinc-100">YT Clean</h1>
-              <p className="text-[11px] text-zinc-400">iPhone Offline & ZeroGPU</p>
-            </div>
+            <span className="font-serif-editorial text-lg font-semibold tracking-tight text-[var(--ink-primary)]">
+              YT Clean
+            </span>
           </div>
 
           <div className="flex items-center gap-2">
+            {!isOnline ? (
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"
+              >
+                <WifiOff className="h-3.5 w-3.5" />
+                <span>Offline</span>
+              </button>
+            ) : (
+              anyOfflineCached && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--sage-ink)]"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Ready offline</span>
+                  <span className="sm:hidden">Offline ready</span>
+                </button>
+              )
+            )}
+
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                cacheStatus.mrx || cacheStatus.tiger
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-zinc-800 text-zinc-400 hover:text-zinc-200"
-              }`}
+              onClick={() => setThemePref(resolvedTheme === "dark" ? "light" : "dark")}
+              aria-label="Toggle warm light or dark theme"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
             >
-              {cacheStatus.mrx || cacheStatus.tiger ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Offline Ready
-                </>
+              {resolvedTheme === "dark" ? (
+                <Sun className="h-4 w-4" />
               ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5" />
-                  Cache Model
-                </>
+                <Moon className="h-4 w-4" />
               )}
             </button>
 
@@ -319,7 +548,7 @@ export default function App() {
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label="Settings"
-              className="rounded-xl border border-zinc-800 bg-[#14161b] p-2 text-zinc-300 hover:border-zinc-700 hover:text-white"
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
             >
               <Settings className="h-4 w-4" />
             </button>
@@ -327,205 +556,34 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-2xl space-y-4 px-4 pt-4">
-        {/* Engine Mode Card */}
-        <section className="rounded-3xl border border-zinc-800/90 bg-[#14161b] p-4">
-          <div className="grid grid-cols-2 gap-2 rounded-2xl bg-zinc-900 p-1">
-            <button
-              type="button"
-              onClick={() => setEngineMode("offline")}
-              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition ${
-                engineMode === "offline"
-                  ? "bg-emerald-500 text-zinc-950 shadow"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Cpu className="h-4 w-4" />
-              Offline On-Device
-            </button>
-            <button
-              type="button"
-              onClick={() => setEngineMode("hf_cloud")}
-              className={`flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition ${
-                engineMode === "hf_cloud"
-                  ? "bg-amber-500 text-zinc-950 shadow"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <Cloud className="h-4 w-4" />
-              HF ZeroGPU (H200)
-            </button>
-          </div>
-
-          {/* Sub-options per engine */}
-          {engineMode === "offline" ? (
-            <div className="mt-3 space-y-2.5">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setOfflineModel("mrx")}
-                  className={`rounded-xl border px-3 py-2 text-left transition ${
-                    offlineModel === "mrx"
-                      ? "border-emerald-500/60 bg-emerald-500/10"
-                      : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700"
-                  }`}
-                >
-                  <p className="text-xs font-semibold text-zinc-100">Fast · MRX-DnR</p>
-                  <p className="text-[11px] text-zinc-400">31 MB · ~3× realtime WASM</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOfflineModel("tiger")}
-                  className={`rounded-xl border px-3 py-2 text-left transition ${
-                    offlineModel === "tiger"
-                      ? "border-emerald-500/60 bg-emerald-500/10"
-                      : "border-zinc-800 bg-zinc-900/60 hover:border-zinc-700"
-                  }`}
-                >
-                  <p className="text-xs font-semibold text-zinc-100">HQ · TIGER-DnR</p>
-                  <p className="text-[11px] text-zinc-400">
-                    7.3 MB · {cacheStatus.webgpu ? "WebGPU Metal" : "WASM"}
-                  </p>
-                </button>
-              </div>
-
-              {!isSelectedOfflineCached && (
-                <button
-                  type="button"
-                  disabled={prefetchState.model !== null}
-                  onClick={() => void handlePrefetch(offlineModel)}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-                >
-                  {prefetchState.model === offlineModel ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Caching {offlineModel.toUpperCase()} ({prefetchState.pct}%)...
-                    </>
-                  ) : (
-                    <>
-                      <Download className="h-3.5 w-3.5" />
-                      Download {offlineModel.toUpperCase()} now for Airplane Mode
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="mt-3 space-y-2.5">
-              {preset === "speech_sfx" && (
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setHfModel("bandit_plus")}
-                    className={`rounded-xl border px-3 py-2 text-left transition ${
-                      hfModel === "bandit_plus"
-                        ? "border-amber-500/60 bg-amber-500/10"
-                        : "border-zinc-800 bg-zinc-900/60"
-                    }`}
-                  >
-                    <p className="text-xs font-semibold text-zinc-100">BandIt Plus DnR</p>
-                    <p className="text-[11px] text-zinc-400">Studio Speech + SFX</p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHfModel("dbs_tiger")}
-                    className={`rounded-xl border px-3 py-2 text-left transition ${
-                      hfModel === "dbs_tiger"
-                        ? "border-amber-500/60 bg-amber-500/10"
-                        : "border-zinc-800 bg-zinc-900/60"
-                    }`}
-                  >
-                    <p className="text-xs font-semibold text-zinc-100">DBS-TIGER Turbo</p>
-                    <p className="text-[11px] text-zinc-400">Fastest cloud separation</p>
-                  </button>
-                </div>
-              )}
-
-              {!hfSpaceUrl && (
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="flex w-full items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-200 hover:bg-amber-500/15"
-                >
-                  <span>Connect your free HF ZeroGPU Space URL to use H200</span>
-                  <span className="font-semibold underline">Setup</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Preset + Controls */}
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-zinc-800/80 pt-3">
-            <div className="flex rounded-xl bg-zinc-900 p-1">
-              <button
-                type="button"
-                onClick={() => setPreset("speech_sfx")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  preset === "speech_sfx"
-                    ? "bg-emerald-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Speech + SFX
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreset("speech_only")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  preset === "speech_only"
-                    ? "bg-emerald-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Speech Only
-              </button>
-            </div>
-
-            {preset === "speech_sfx" && (
-              <label className="flex items-center gap-2 rounded-xl bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300">
-                <span>SFX</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1.5}
-                  step={0.1}
-                  value={sfxGain}
-                  onChange={(e) => setSfxGain(Number(e.target.value))}
-                  className="w-16 accent-emerald-500"
-                />
-                <span className="tabular-nums text-zinc-400">{Math.round(sfxGain * 100)}%</span>
-              </label>
-            )}
-
-            <label className="ml-auto flex cursor-pointer items-center gap-1.5 rounded-xl bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                checked={loudnorm}
-                onChange={(e) => setLoudnorm(e.target.checked)}
-                className="accent-emerald-500"
-              />
-              <span>Loudness</span>
-            </label>
-          </div>
+      <main className="mx-auto max-w-xl space-y-6 px-4 pt-6 sm:pt-8">
+        {/* Hero Headline */}
+        <section className="space-y-1.5 px-1">
+          <h1 className="font-serif-editorial text-2xl font-semibold leading-snug tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
+            Remove background music from any video.
+          </h1>
+          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
+            Keeps voices clear while your original video quality stays untouched.
+          </p>
         </section>
 
-        {/* Pick Video Card */}
+        {/* Main Workspace Card */}
         <section
           onDragOver={(e) => {
             e.preventDefault();
-            setDragOver(true);
+            if (!processing) setDragOver(true);
           }}
           onDragLeave={() => setDragOver(false)}
           onDrop={(e) => {
             e.preventDefault();
             setDragOver(false);
             const dropped = e.dataTransfer.files?.[0];
-            if (dropped) void processFile(dropped);
+            if (dropped && !processing) void handleSelectFile(dropped);
           }}
-          className={`rounded-3xl border-2 border-dashed p-6 text-center transition ${
+          className={`rounded-3xl border bg-[var(--bg-card)] p-5 shadow-[var(--shadow-card)] transition sm:p-6 ${
             dragOver
-              ? "border-emerald-400 bg-emerald-500/10"
-              : "border-zinc-800 bg-[#14161b] hover:border-zinc-700"
+              ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+              : "border-[var(--border-hairline)]"
           }`}
         >
           <input
@@ -536,61 +594,437 @@ export default function App() {
             onChange={(e) => {
               const chosen = e.target.files?.[0];
               e.target.value = "";
-              if (chosen) void processFile(chosen);
+              if (chosen) void handleSelectFile(chosen);
             }}
           />
 
           {processing ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-emerald-300">{stageDetail}</span>
-                <span className="tabular-nums text-zinc-400">
-                  {Math.round(progressPct)}% · {elapsedLive.toFixed(1)}s
+            /* State C: Active Processing */
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
+                    {stagedClip?.title || "Your clip"}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
+                    {preset === "speech_sfx" ? "Voice + Sound Effects" : "Voice Only"}
+                  </p>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)]">
+                  {activeTarget === "cloud" ? (
+                    <>
+                      <Cloud className="h-3 w-3 text-[var(--accent)]" />
+                      Cloud boost
+                    </>
+                  ) : (
+                    <>
+                      <Cpu className="h-3 w-3 text-[var(--accent)]" />
+                      On your phone
+                    </>
+                  )}
                 </span>
               </div>
-              <div className="h-2.5 overflow-hidden rounded-full bg-zinc-800">
-                <div
-                  className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-                  style={{ width: `${Math.max(4, progressPct)}%` }}
-                />
+
+              {/* 3-Step Indicator */}
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                {(
+                  [
+                    { num: 1, label: "Read video" },
+                    { num: 2, label: "Remove music" },
+                    { num: 3, label: "Save video" },
+                  ] as const
+                ).map((s) => {
+                  const done = stageInfo.step > s.num;
+                  const active = stageInfo.step === s.num;
+                  return (
+                    <div key={s.num} className="flex items-center gap-1.5">
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold transition ${
+                          done
+                            ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
+                            : active
+                              ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                              : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+                        }`}
+                      >
+                        {done ? <Check className="h-3 w-3" /> : s.num}
+                      </span>
+                      <span
+                        className={`truncate text-xs ${
+                          active
+                            ? "font-semibold text-[var(--ink-primary)]"
+                            : done
+                              ? "font-medium text-[var(--sage-ink)]"
+                              : "text-[var(--ink-muted)]"
+                        }`}
+                      >
+                        {s.label}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
-              <button
-                type="button"
-                onClick={() => abortRef.current?.abort()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-700"
-              >
-                <XCircle className="h-3.5 w-3.5" />
-                Cancel
-              </button>
+
+              {/* Progress Bar */}
+              <div className="space-y-2">
+                <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                    style={{ width: `${Math.max(4, progressPct)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[var(--ink-primary)]">{stageInfo.label}</span>
+                  <span className="tabular-nums text-[var(--ink-secondary)]">
+                    {Math.round(progressPct)}%
+                    {etaSeconds !== null ? ` · ~${etaSeconds}s left` : ` · ${elapsedLive.toFixed(0)}s`}
+                  </span>
+                </div>
+              </div>
+
+              {fallbackNotice && (
+                <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-secondary)]">
+                  {fallbackNotice}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
+                <p className="text-xs text-[var(--ink-muted)]">Keep this screen open until done</p>
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Cancel
+                </button>
+              </div>
             </div>
           ) : (
-            <div className="space-y-3">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex w-full items-center justify-center gap-2.5 rounded-2xl bg-emerald-500 px-5 py-4 text-sm font-bold text-zinc-950 shadow-lg shadow-emerald-500/15 transition hover:bg-emerald-400 active:scale-[0.99]"
-              >
-                <Upload className="h-5 w-5" />
-                Pick Video or Audio from iPhone
-              </button>
-              <p className="text-xs text-zinc-500">
-                MP4, MOV, M4A, MP3, WAV · Video track is copied untouched (zero re-encoding)
-              </p>
+            /* State A (Pick File) or State B (Staged Clip Preview) */
+            <div className="space-y-5">
+              {stagedClip ? (
+                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                        {stagedClip.info.hasVideo ? (
+                          <Film className="h-5 w-5" />
+                        ) : (
+                          <Music className="h-5 w-5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
+                          {stagedClip.title}
+                        </p>
+                        <p className="mt-0.5 text-xs text-[var(--ink-secondary)] tabular-nums">
+                          {formatDuration(stagedClip.info.durationSec) || "Audio/Video"} ·{" "}
+                          {formatBytes(stagedClip.file.size)}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
+                    >
+                      Change
+                    </button>
+                  </div>
+
+                  {stagedPlan && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
+                      <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
+                        {stagedPlan.target === "cloud" ? (
+                          <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        )}
+                        <span>{stagedPlan.summaryNote}</span>
+                      </span>
+                      {stagedClip.info.durationSec > 0 && !stagedPlan.blockedOffline && (
+                        <span className="tabular-nums text-[var(--ink-muted)]">
+                          ~{stagedPlan.estimatedSec}s est.
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {stagedClip.info.durationSec > 300 &&
+                    !hfSpaceUrl &&
+                    processingPref === "auto" && (
+                      <p className="mt-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                        Tip: Longer videos also work faster if you connect a free Cloud Boost Space
+                        in{" "}
+                        <button
+                          type="button"
+                          onClick={() => setSettingsOpen(true)}
+                          className="font-semibold text-[var(--accent)] underline underline-offset-2"
+                        >
+                          Settings
+                        </button>
+                        .
+                      </p>
+                    )}
+                </div>
+              ) : (
+                <div className="space-y-3 text-center">
+                  <button
+                    type="button"
+                    disabled={inspectingFile}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex min-h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-60"
+                  >
+                    {inspectingFile ? (
+                      <>
+                        <Loader2 className="h-5 w-5 animate-spin" />
+                        Checking video…
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-5 w-5" />
+                        Choose Video or Audio
+                      </>
+                    )}
+                  </button>
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    MP4, MOV, M4A, MP3, WAV · Works privately on your iPhone
+                  </p>
+                </div>
+              )}
+
+              {/* What should stay? */}
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-[var(--ink-secondary)]">What should stay?</p>
+                <div className="grid grid-cols-2 gap-2 rounded-2xl bg-[var(--bg-subtle)] p-1">
+                  <button
+                    type="button"
+                    onClick={() => setPreset("speech_sfx")}
+                    className={`min-h-[46px] rounded-xl px-3 py-2 text-left transition ${
+                      preset === "speech_sfx"
+                        ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">Voice + Sound Effects</p>
+                    <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                      Movies, vlogs &amp; clips
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreset("speech_only")}
+                    className={`min-h-[46px] rounded-xl px-3 py-2 text-left transition ${
+                      preset === "speech_only"
+                        ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">Voice Only</p>
+                    <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
+                      Podcasts, talks &amp; speech
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsed Options Disclosure */}
+              <div className="border-t border-[var(--border-hairline)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setOptionsOpen((v) => !v)}
+                  aria-expanded={optionsOpen}
+                  className="flex min-h-[36px] w-full items-center justify-between gap-2 text-left text-xs transition"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
+                    Options
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
+                    <span className="truncate">{optionsSummary}</span>
+                    <ChevronDown
+                      className={`h-4 w-4 shrink-0 transition-transform ${
+                        optionsOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {optionsOpen && (
+                  <div className="mt-3.5 space-y-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                    {/* Processing Location */}
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-[var(--ink-primary)]">
+                        Where to process
+                      </p>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        {(
+                          [
+                            {
+                              id: "auto" as const,
+                              title: "Auto (Best)",
+                              desc: "Picks fastest route",
+                            },
+                            {
+                              id: "device" as const,
+                              title: "On my phone",
+                              desc: "Private & offline",
+                            },
+                            {
+                              id: "cloud" as const,
+                              title: "Cloud boost",
+                              desc: "Free GPU for long clips",
+                            },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setProcessingPref(opt.id)}
+                            className={`rounded-xl border px-3 py-2 text-left transition ${
+                              processingPref === opt.id
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
+                            }`}
+                          >
+                            <p className="text-xs font-semibold text-[var(--ink-primary)]">
+                              {opt.title}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                              {opt.desc}
+                            </p>
+                          </button>
+                        ))}
+                      </div>
+                      {processingPref === "cloud" && !hfSpaceUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setSettingsOpen(true)}
+                          className="text-xs font-semibold text-[var(--accent)] underline underline-offset-2"
+                        >
+                          Connect your free Cloud Boost URL in Settings →
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Quality */}
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-[var(--ink-primary)]">Quality</p>
+                      <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
+                        <button
+                          type="button"
+                          onClick={() => setQualityPref("balanced")}
+                          className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                            qualityPref === "balanced"
+                              ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                              : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                          }`}
+                        >
+                          Balanced (Faster)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQualityPref("high")}
+                          className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                            qualityPref === "high"
+                              ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                              : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                          }`}
+                        >
+                          Best Quality
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sound effects level */}
+                    {preset === "speech_sfx" && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-[var(--ink-primary)]">
+                          Sound effects level
+                        </p>
+                        <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
+                          {(
+                            [
+                              { id: "subtle" as const, label: "Subtle" },
+                              { id: "natural" as const, label: "Natural" },
+                              { id: "louder" as const, label: "Louder" },
+                            ] as const
+                          ).map((lvl) => (
+                            <button
+                              key={lvl.id}
+                              type="button"
+                              onClick={() => setSfxLevel(lvl.id)}
+                              className={`min-h-[34px] rounded-lg text-xs font-medium transition ${
+                                sfxLevel === lvl.id
+                                  ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                              }`}
+                            >
+                              {lvl.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Even out volume */}
+                    <label className="flex cursor-pointer items-center justify-between gap-3 pt-1">
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-primary)]">
+                          Even out volume
+                        </p>
+                        <p className="text-[11px] text-[var(--ink-secondary)]">
+                          Makes quiet voices easier to hear
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={loudnorm}
+                        onChange={(e) => setLoudnorm(e.target.checked)}
+                        className="h-4 w-4 accent-[var(--accent)]"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {stagedClip && (
+                <button
+                  type="button"
+                  disabled={Boolean(stagedPlan?.blockedOffline)}
+                  onClick={() => void startProcessing(false)}
+                  className="inline-flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
+                >
+                  <Sparkles className="h-5 w-5" />
+                  Remove Music
+                </button>
+              )}
             </div>
           )}
 
           {errorMsg && (
-            <div className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-left text-xs text-rose-300">
-              {errorMsg}
+            <div className="mt-4 space-y-2.5 rounded-2xl border border-[var(--error-border)] bg-[var(--error-soft)] p-3.5 text-left text-xs text-[var(--error-ink)]">
+              <p className="leading-relaxed">{errorMsg}</p>
+              {cloudErrorCanRetryLocal && stagedClip && (
+                <button
+                  type="button"
+                  onClick={() => void startProcessing(true)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] shadow-xs"
+                >
+                  <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  Run on my phone instead
+                </button>
+              )}
             </div>
           )}
         </section>
 
-        {/* Offline Library */}
-        <section className="space-y-2.5">
+        {/* Saved Videos */}
+        <section className="space-y-3">
           <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Offline Library ({libraryItems.length})
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+              Saved Videos ({libraryItems.length})
             </h2>
           </div>
           <OfflineLibrary
@@ -605,8 +1039,16 @@ export default function App() {
 
       <PlayerModal
         item={playingItem}
-        originalFile={lastOriginalFile}
+        originalFile={
+          lastProcessed && playingItem && lastProcessed.itemId === playingItem.id
+            ? lastProcessed.originalFile
+            : null
+        }
         onClose={() => setPlayingItem(null)}
+        onCleanAnother={() => {
+          setPlayingItem(null);
+          fileInputRef.current?.click();
+        }}
       />
 
       <SettingsModal
@@ -623,6 +1065,9 @@ export default function App() {
           await clearLibrary();
           await refreshLibrary();
         }}
+        themePref={themePref}
+        onChangeTheme={setThemePref}
+        isOnline={isOnline}
       />
     </div>
   );

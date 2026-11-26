@@ -1,24 +1,41 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#0c0d10" />
+    <meta id="theme-color-meta" name="theme-color" content="#FAF9F5" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="YT Clean" />
-    <meta
-      name="apple-mobile-web-app-status-bar-style"
-      content="black-translucent"
-    />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="apple-touch-icon" href="./icon.svg" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <title>YT Clean — iPhone Music Removal</title>
+    <title>YT Clean — Remove Background Music</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("ytclean_theme") || "light";
+          var resolved =
+            pref === "system"
+              ? window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : pref === "dark"
+                ? "dark"
+                : "light";
+          document.documentElement.dataset.theme = resolved;
+          var meta = document.getElementById("theme-color-meta");
+          if (meta) {
+            meta.setAttribute("content", resolved === "dark" ? "#1B1A18" : "#FAF9F5");
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#0c0d10] text-zinc-100 antialiased selection:bg-emerald-500/30">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
     <script>

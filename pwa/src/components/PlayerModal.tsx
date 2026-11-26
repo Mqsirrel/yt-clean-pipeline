@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Share2, X } from "lucide-react";
+import { Download, RotateCcw, Share2, X } from "lucide-react";
 import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
+import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
 import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
 
 interface Props {
   item: OfflineLibraryItem | null;
   originalFile: File | null;
   onClose: () => void;
+  onCleanAnother?: () => void;
 }
 
-export function PlayerModal({ item, originalFile, onClose }: Props) {
+export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Props) {
   const [mode, setMode] = useState<"clean" | "original">("clean");
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
@@ -22,6 +24,15 @@ export function PlayerModal({ item, originalFile, onClose }: Props) {
   useEffect(() => {
     setMode("clean");
   }, [item?.id]);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [item, onClose]);
 
   useEffect(() => {
     return () => {
@@ -37,8 +48,9 @@ export function PlayerModal({ item, originalFile, onClose }: Props) {
 
   if (!item) return null;
 
-  const canAB = Boolean(origUrl && item.filename.startsWith(originalFile?.name.replace(/\.[^.]+$/, "") || "__none__"));
+  const canAB = Boolean(origUrl);
   const activeUrl = mode === "original" && canAB ? origUrl : cleanUrl;
+  const canNativeShare = typeof navigator !== "undefined" && "share" in navigator;
 
   const switchMode = (next: "clean" | "original") => {
     if (next === mode) return;
@@ -56,49 +68,62 @@ export function PlayerModal({ item, originalFile, onClose }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-xl overflow-hidden rounded-3xl border border-zinc-800 bg-[#14161b] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[#1A1915]/55 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+    >
+      <div className="w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
           <div className="min-w-0 pr-3">
-            <p className="truncate text-sm font-semibold text-zinc-100">{item.title}</p>
-            <p className="text-[11px] text-zinc-400">
-              {item.engine} · {item.preset}
+            <h3 className="font-serif-editorial truncate text-lg font-semibold text-[var(--ink-primary)]">
+              {item.title}
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
+              {formatEngineDisplay(item.engine)} · {formatPresetDisplay(item.preset)}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-2 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            aria-label="Close player"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="p-4">
+        <div className="p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-5">
           {canAB && (
-            <div className="mb-3 flex rounded-xl bg-zinc-900 p-1">
-              <button
-                type="button"
-                onClick={() => switchMode("clean")}
-                className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
-                  mode === "clean"
-                    ? "bg-emerald-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Cleaned (Music Removed)
-              </button>
-              <button
-                type="button"
-                onClick={() => switchMode("original")}
-                className={`flex-1 rounded-lg py-1.5 text-xs font-semibold transition ${
-                  mode === "original"
-                    ? "bg-amber-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                Original
-              </button>
+            <div className="mb-3.5 space-y-1.5">
+              <div className="flex rounded-xl bg-[var(--bg-subtle)] p-1">
+                <button
+                  type="button"
+                  onClick={() => switchMode("clean")}
+                  className={`min-h-[38px] flex-1 rounded-lg text-xs font-semibold transition ${
+                    mode === "clean"
+                      ? "bg-[var(--accent)] text-[var(--accent-ink)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  Music Removed
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode("original")}
+                  className={`min-h-[38px] flex-1 rounded-lg text-xs font-semibold transition ${
+                    mode === "original"
+                      ? "bg-[var(--btn-dark)] text-[var(--btn-dark-ink)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  Original
+                </button>
+              </div>
+              <p className="text-center text-[11px] text-[var(--ink-muted)]">
+                Tap between tracks while playing to hear the difference
+              </p>
             </div>
           )}
 
@@ -110,28 +135,49 @@ export function PlayerModal({ item, originalFile, onClose }: Props) {
               src={activeUrl}
               controls
               playsInline
-              className="max-h-[55vh] w-full rounded-2xl bg-black"
+              className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
             />
           ) : (
-            <audio
-              ref={(el) => {
-                mediaRef.current = el;
-              }}
-              src={activeUrl}
-              controls
-              className="w-full"
-            />
+            <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4">
+              <audio
+                ref={(el) => {
+                  mediaRef.current = el;
+                }}
+                src={activeUrl}
+                controls
+                className="w-full"
+              />
+            </div>
           )}
 
-          <div className="mt-4 flex gap-2">
+          <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
             <button
               type="button"
               onClick={() => void shareOrDownloadItem(item)}
-              className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
+              className="flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)] active:scale-[0.99]"
             >
-              <Share2 className="h-4 w-4" />
-              Save to Photos / Files
+              {canNativeShare ? (
+                <>
+                  <Share2 className="h-4 w-4" />
+                  Save to Photos / Files
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  Download Clean File
+                </>
+              )}
             </button>
+            {onCleanAnother && (
+              <button
+                type="button"
+                onClick={onCleanAnother}
+                className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Clean Another
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeWavBlob, mixAndNormalizeStems, sanitizeStem } from "../audioMath.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "../hfSpace.ts";
+import {
+  SFX_GAIN_MAP,
+  formatEngineDisplay,
+  formatPresetDisplay,
+  humanizeStageDetail,
+  pickRecommendedOfflineModel,
+  resolveProcessingPlan,
+} from "../smartRouter.ts";
 
 describe("audioMath", () => {
   it("mixes speech + sfx with gain and applies peak limiting", () => {
@@ -138,5 +146,112 @@ describe("hfSpace client", () => {
         loudnorm: true,
       })
     ).rejects.toThrow("ZeroGPU quota exceeded");
+  });
+});
+
+describe("smartRouter", () => {
+  it("picks on-device in Auto mode when no Cloud Boost URL is set", () => {
+    const planWebGpu = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_sfx",
+      durationSec: 45,
+      isOnline: true,
+      hasCloudSpace: false,
+      cacheStatus: { mrx: false, tiger: true, webgpu: true },
+    });
+    expect(planWebGpu.target).toBe("device");
+    expect(planWebGpu.offlineModel).toBe("tiger");
+    expect(planWebGpu.blockedOffline).toBe(false);
+
+    const planCpu = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_sfx",
+      durationSec: 45,
+      isOnline: true,
+      hasCloudSpace: false,
+      cacheStatus: { mrx: false, tiger: false, webgpu: false },
+    });
+    expect(planCpu.target).toBe("device");
+    expect(planCpu.offlineModel).toBe("mrx");
+    expect(planCpu.needsFirstTimeDownload).toBe(true);
+  });
+
+  it("prefers cached model while offline and flags when nothing is cached", () => {
+    expect(
+      pickRecommendedOfflineModel({ mrx: true, tiger: false, webgpu: true }, "high", false)
+    ).toBe("mrx");
+
+    const blocked = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_only",
+      durationSec: 30,
+      isOnline: false,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: false, tiger: false, webgpu: false },
+    });
+    expect(blocked.target).toBe("device");
+    expect(blocked.blockedOffline).toBe(true);
+  });
+
+  it("routes long clips or high quality to Cloud Boost when online and connected", () => {
+    const shortBalanced = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_sfx",
+      durationSec: 60,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: false, webgpu: false },
+    });
+    expect(shortBalanced.target).toBe("device");
+
+    const longClip = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_sfx",
+      durationSec: 240,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: false, webgpu: false },
+    });
+    expect(longClip.target).toBe("cloud");
+    expect(longClip.hfPreset).toBe("speech_sfx_turbo");
+
+    const highQuality = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_sfx",
+      durationSec: 30,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: true, webgpu: true },
+    });
+    expect(highQuality.target).toBe("cloud");
+    expect(highQuality.hfPreset).toBe("speech_sfx");
+
+    const voiceOnly = resolveProcessingPlan({
+      mode: "cloud",
+      quality: "high",
+      preset: "speech_only",
+      durationSec: 30,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: false, webgpu: false },
+    });
+    expect(voiceOnly.hfPreset).toBe("speech_only");
+  });
+
+  it("maps SFX levels, progress steps, and legacy badges cleanly", () => {
+    expect(SFX_GAIN_MAP).toEqual({ subtle: 0.6, natural: 1.0, louder: 1.25 });
+    expect(humanizeStageDetail("Inspecting iPhone media file...", 5).step).toBe(1);
+    expect(humanizeStageDetail("Separating chunk 2/5 (MRX · WASM)", 50).step).toBe(2);
+    expect(humanizeStageDetail("Swapping MP4 audio track...", 92).step).toBe(3);
+    expect(formatEngineDisplay("Offline MRX-DnR (INT8) (WASM)")).toBe("On-device");
+    expect(formatEngineDisplay("HF ZeroGPU · NVIDIA H200")).toBe("Cloud boost");
+    expect(formatPresetDisplay("Speech + SFX")).toBe("Voice + Sound Effects");
+    expect(formatPresetDisplay("Speech Only")).toBe("Voice Only");
   });
 });

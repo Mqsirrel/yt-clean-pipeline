@@ -1,12 +1,12 @@
 {
   "name": "YT Clean — Music Removal",
   "short_name": "YT Clean",
-  "description": "Remove background music from iPhone videos offline on-device or via Free HF ZeroGPU.",
+  "description": "Remove background music from videos on your iPhone — works offline.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0c0d10",
-  "theme_color": "#0c0d10",
+  "background_color": "#FAF9F5",
+  "theme_color": "#FAF9F5",
   "icons": [
     {
       "src": "./icon.svg",

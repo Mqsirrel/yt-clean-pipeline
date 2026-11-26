@@ -1,6 +1,20 @@
-import { useState } from "react";
-import { CheckCircle2, Cloud, Cpu, Download, HardDrive, Loader2, Trash2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  Cloud,
+  Download,
+  HardDrive,
+  Loader2,
+  Monitor,
+  Moon,
+  Sun,
+  Trash2,
+  WifiOff,
+  X,
+} from "lucide-react";
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
+import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 
 interface Props {
@@ -14,6 +28,9 @@ interface Props {
   prefetchState: { model: OfflineModelId | null; pct: number };
   storageSummary: { count: number; totalBytes: number };
   onClearLibrary: () => Promise<void>;
+  themePref: ThemePreference;
+  onChangeTheme: (theme: ThemePreference) => void;
+  isOnline: boolean;
 }
 
 export function SettingsModal({
@@ -27,13 +44,47 @@ export function SettingsModal({
   prefetchState,
   storageSummary,
   onClearLibrary,
+  themePref,
+  onChangeTheme,
+  isOnline,
 }: Props) {
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
   const [tokenInput, setTokenInput] = useState(hfToken);
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setUrlInput(hfSpaceUrl);
+      setTokenInput(hfToken);
+      setTestMsg(null);
+      setConfirmClear(false);
+    }
+  }, [open, hfSpaceUrl, hfToken]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = window.setTimeout(() => setConfirmClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClear]);
 
   if (!open) return null;
+
+  const recommendedModel = pickRecommendedOfflineModel(cacheStatus, "balanced", true);
+  const recommendedSize = recommendedModel === "tiger" ? "7.3 MB" : "31 MB";
+  const isAnyOfflineReady = cacheStatus.mrx || cacheStatus.tiger;
+  const isRecommendedReady = cacheStatus[recommendedModel];
 
   const handleTest = async () => {
     setTesting(true);
@@ -53,52 +104,178 @@ export function SettingsModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4">
-      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-zinc-800 bg-[#14161b] p-5 shadow-2xl sm:rounded-3xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-          <h2 className="text-base font-semibold text-zinc-100">Settings & Offline Models</h2>
+    <div
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[#1A1915]/55 p-0 backdrop-blur-xs sm:items-center sm:p-4"
+    >
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] shadow-2xl sm:rounded-3xl sm:pb-6">
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3.5">
+          <h2 className="font-serif-editorial text-lg font-semibold text-[var(--ink-primary)]">
+            Settings
+          </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            aria-label="Close settings"
+            className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Free HF ZeroGPU section */}
-        <div className="mt-4 space-y-3 rounded-2xl border border-zinc-800/80 bg-[#0e1014] p-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <Cloud className="h-4 w-4 text-amber-400" />
-            <span>Free Hugging Face ZeroGPU (H200 / Blackwell)</span>
+        {/* 1. Offline Mode */}
+        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
+              <WifiOff className="h-4 w-4 text-[var(--accent)]" />
+              <span>Offline Mode</span>
+            </div>
+            {isAnyOfflineReady && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--sage-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sage-ink)]">
+                <CheckCircle2 className="h-3 w-3" />
+                Ready offline
+              </span>
+            )}
           </div>
-          <p className="text-xs leading-relaxed text-zinc-400">
-            Deploy <code className="text-zinc-300">hf-space/</code> to your free Hugging Face Space
-            (no credit card), then paste <code className="text-zinc-300">username/space-name</code>{" "}
-            or the full <code className="text-zinc-300">.hf.space</code> URL below.
+
+          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+            Save the audio engine to your phone once so you can remove music anywhere — even in
+            Airplane Mode.
+          </p>
+
+          {!isRecommendedReady ? (
+            <button
+              type="button"
+              disabled={!isOnline || prefetchState.model !== null}
+              onClick={() => void onPrefetchModel(recommendedModel)}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              {prefetchState.model === recommendedModel ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Saving for Airplane Mode ({prefetchState.pct}%)…
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" />
+                  {isOnline
+                    ? `Save for Airplane Mode (${recommendedSize})`
+                    : "Reconnect to Wi-Fi / Data to download"}
+                </>
+              )}
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 rounded-xl bg-[var(--sage-soft)] px-3.5 py-2.5 text-xs font-medium text-[var(--sage-ink)]">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>Your phone is ready for Airplane Mode.</span>
+            </div>
+          )}
+
+          {/* Collapsible technical details for power users */}
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:text-[var(--ink-primary)]"
+            >
+              <span>Advanced model details</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+
+            {advancedOpen && (
+              <div className="mt-2.5 space-y-2 border-t border-[var(--border-hairline)] pt-2.5">
+                <div className="flex items-center justify-between text-[11px] text-[var(--ink-secondary)]">
+                  <span>Hardware acceleration</span>
+                  <span className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 font-medium text-[var(--ink-primary)]">
+                    {cacheStatus.webgpu ? "WebGPU Metal active" : "WASM CPU mode"}
+                  </span>
+                </div>
+                {(
+                  [
+                    {
+                      id: "mrx" as const,
+                      name: "MRX-DnR (Fast CPU)",
+                      size: "31 MB",
+                      cached: cacheStatus.mrx,
+                    },
+                    {
+                      id: "tiger" as const,
+                      name: "TIGER-DnR (HQ / WebGPU)",
+                      size: "7.3 MB",
+                      cached: cacheStatus.tiger,
+                    },
+                  ] as const
+                ).map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex items-center justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2"
+                  >
+                    <div>
+                      <p className="text-xs font-medium text-[var(--ink-primary)]">{m.name}</p>
+                      <p className="text-[11px] text-[var(--ink-secondary)]">
+                        {m.size} · {m.cached ? "Cached" : "Not cached"}
+                      </p>
+                    </div>
+                    {m.cached ? (
+                      <span className="text-[11px] font-medium text-[var(--sage-ink)]">Ready</span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!isOnline || prefetchState.model !== null}
+                        onClick={() => void onPrefetchModel(m.id)}
+                        className="rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      >
+                        {prefetchState.model === m.id ? `${prefetchState.pct}%` : "Cache"}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* 2. Cloud Boost (Optional) */}
+        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
+            <Cloud className="h-4 w-4 text-[var(--accent)]" />
+            <span>Cloud Boost (Optional)</span>
+          </div>
+          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
+            Best for longer videos (10+ min). Connects to your free Hugging Face Space — no credit
+            card needed. Leave blank to always run privately on your phone.
           </p>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-300">Space URL</label>
+            <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+              Space address
+            </label>
             <input
               type="text"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="e.g. mqsirrel/yt-clean-gpu or https://...hf.space"
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              placeholder="user/space-name or https://…hf.space"
+              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-300">
-              HF Read Token <span className="text-zinc-500">(optional · higher daily quota)</span>
+            <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+              Access token{" "}
+              <span className="font-normal text-[var(--ink-muted)]">
+                (optional · higher daily limit)
+              </span>
             </label>
             <input
               type="password"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               placeholder="hf_..."
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
@@ -107,7 +284,7 @@ export function SettingsModal({
               type="button"
               onClick={() => void handleTest()}
               disabled={testing}
-              className="flex items-center gap-1.5 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+              className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
             >
               {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Test Connection
@@ -115,7 +292,7 @@ export function SettingsModal({
             <button
               type="button"
               onClick={handleSave}
-              className="ml-auto rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+              className="ml-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
             >
               Save
             </button>
@@ -123,106 +300,77 @@ export function SettingsModal({
 
           {testMsg && (
             <p
-              className={`text-xs ${testMsg.ok ? "text-emerald-400" : "text-rose-400"}`}
+              className={`rounded-xl px-3 py-2 text-xs ${
+                testMsg.ok
+                  ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
+                  : "bg-[var(--error-soft)] text-[var(--error-ink)]"
+              }`}
             >
               {testMsg.text}
             </p>
           )}
-        </div>
+        </section>
 
-        {/* Offline On-Device Models */}
-        <div className="mt-4 space-y-3 rounded-2xl border border-zinc-800/80 bg-[#0e1014] p-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <Cpu className="h-4 w-4 text-emerald-400" />
-              <span>Offline Airplane-Mode Models</span>
-            </div>
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                cacheStatus.webgpu
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-zinc-800 text-zinc-400"
-              }`}
-            >
-              {cacheStatus.webgpu ? "WebGPU Ready" : "WASM Mode"}
-            </span>
-          </div>
-
-          {(
-            [
-              {
-                id: "mrx" as const,
-                name: "MRX-DnR (Fast · 3× realtime)",
-                size: "31 MB",
-                cached: cacheStatus.mrx,
-              },
-              {
-                id: "tiger" as const,
-                name: "TIGER-DnR (HQ · 7.3 MB · WebGPU)",
-                size: "7.3 MB",
-                cached: cacheStatus.tiger,
-              },
-            ] as const
-          ).map((m) => (
-            <div
-              key={m.id}
-              className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2.5"
-            >
-              <div>
-                <p className="text-xs font-semibold text-zinc-100">{m.name}</p>
-                <p className="text-[11px] text-zinc-500">
-                  {m.size} · {m.cached ? "Cached for offline use" : "Not cached yet"}
-                </p>
-              </div>
-              {m.cached ? (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
-                  <CheckCircle2 className="h-4 w-4" />
-                  Ready
-                </span>
-              ) : (
+        {/* 3. Appearance & Storage */}
+        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <div>
+            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">Appearance</p>
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
+              {(
+                [
+                  { id: "light" as const, label: "Light", Icon: Sun },
+                  { id: "dark" as const, label: "Dark", Icon: Moon },
+                  { id: "system" as const, label: "System", Icon: Monitor },
+                ] as const
+              ).map(({ id, label, Icon }) => (
                 <button
+                  key={id}
                   type="button"
-                  disabled={prefetchState.model !== null}
-                  onClick={() => void onPrefetchModel(m.id)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                  onClick={() => onChangeTheme(id)}
+                  className={`flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium transition ${
+                    themePref === id
+                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
                 >
-                  {prefetchState.model === m.id ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      {prefetchState.pct}%
-                    </>
-                  ) : (
-                    <>
-                      <Download className="h-3.5 w-3.5" />
-                      Cache
-                    </>
-                  )}
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span>{label}</span>
                 </button>
-              )}
+              ))}
             </div>
-          ))}
-        </div>
-
-        {/* Storage Management */}
-        <div className="mt-4 flex items-center justify-between rounded-2xl border border-zinc-800/80 bg-[#0e1014] px-4 py-3">
-          <div className="flex items-center gap-2.5 text-xs text-zinc-300">
-            <HardDrive className="h-4 w-4 text-zinc-400" />
-            <span>
-              Offline Library: {storageSummary.count} item(s) ·{" "}
-              {(storageSummary.totalBytes / (1024 * 1024)).toFixed(1)} MB
-            </span>
           </div>
-          {storageSummary.count > 0 && (
-            <button
-              type="button"
-              onClick={() => void onClearLibrary()}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-500/10"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Clear
-            </button>
-          )}
-        </div>
+
+          <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
+            <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+              <HardDrive className="h-4 w-4 text-[var(--ink-muted)]" />
+              <span>
+                Saved Videos: {storageSummary.count} ·{" "}
+                {(storageSummary.totalBytes / (1024 * 1024)).toFixed(1)} MB
+              </span>
+            </div>
+            {storageSummary.count > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!confirmClear) {
+                    setConfirmClear(true);
+                  } else {
+                    setConfirmClear(false);
+                    void onClearLibrary();
+                  }
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                  confirmClear
+                    ? "bg-[var(--error-soft)] text-[var(--error-ink)]"
+                    : "text-[var(--error-ink)] hover:bg-[var(--error-soft)]"
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {confirmClear ? "Tap to confirm" : "Clear All"}
+              </button>
+            )}
+          </div>
+        </section>
       </div>
     </div>
   );

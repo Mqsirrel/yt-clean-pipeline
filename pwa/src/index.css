@@ -1,14 +1,76 @@
 @import "tailwindcss";
 
+:root {
+  color-scheme: light;
+  --bg-canvas: #FAF9F5;
+  --bg-card: #FFFFFF;
+  --bg-subtle: #F2F0E8;
+  --bg-hover: #EAE6DC;
+  --border-hairline: #E6E2D8;
+  --border-strong: #D5CFC2;
+  --ink-primary: #1A1915;
+  --ink-secondary: #66635B;
+  --ink-muted: #8C887E;
+  --accent: #C96442;
+  --accent-hover: #B55535;
+  --accent-soft: #FBF0EB;
+  --accent-ink: #FFFFFF;
+  --btn-dark: #1A1915;
+  --btn-dark-hover: #2E2C26;
+  --btn-dark-ink: #FAF9F5;
+  --sage-ink: #3D6B4C;
+  --sage-soft: #EDF5EF;
+  --error-ink: #B53D32;
+  --error-soft: #FDF1F0;
+  --error-border: #F3C9C4;
+  --shadow-card: 0 1px 2px rgba(26, 25, 21, 0.04), 0 8px 24px rgba(26, 25, 21, 0.04);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #1B1A18;
+  --bg-card: #242320;
+  --bg-subtle: #2D2B27;
+  --bg-hover: #36342F;
+  --border-hairline: #35332E;
+  --border-strong: #47443D;
+  --ink-primary: #F4F2EC;
+  --ink-secondary: #A5A196;
+  --ink-muted: #7C786E;
+  --accent: #D97757;
+  --accent-hover: #E3886A;
+  --accent-soft: #34241E;
+  --accent-ink: #1B1A18;
+  --btn-dark: #F4F2EC;
+  --btn-dark-hover: #E3DFD5;
+  --btn-dark-ink: #1B1A18;
+  --sage-ink: #7DB88E;
+  --sage-soft: #1F2D24;
+  --error-ink: #E0766B;
+  --error-soft: #33201E;
+  --error-border: #5C322E;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2), 0 10px 28px rgba(0, 0, 0, 0.25);
+}
+
 @layer base {
   html,
   body {
-    background-color: #0c0d10;
-    color: #f4f4f5;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-      "Segoe UI", Roboto, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI",
+      Roboto, sans-serif;
     -webkit-tap-highlight-color: transparent;
+    transition: background-color 180ms ease, color 180ms ease;
   }
+
+  ::selection {
+    background-color: rgba(201, 100, 66, 0.22);
+    color: inherit;
+  }
+}
+
+.font-serif-editorial {
+  font-family: "Iowan Old Style", "New York", ui-serif, Georgia, Cambria, "Times New Roman", serif;
 }
 
 .tabular-nums {

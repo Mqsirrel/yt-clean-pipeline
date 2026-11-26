@@ -1,5 +1,11 @@
+import { useEffect, useState } from "react";
 import { Download, Film, Music, Play, Share2, Trash2 } from "lucide-react";
 import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
+import {
+  formatEngineDisplay,
+  formatPresetDisplay,
+  formatRelativeTime,
+} from "../lib/smartRouter.ts";
 
 interface Props {
   items: OfflineLibraryItem[];
@@ -7,12 +13,13 @@ interface Props {
   onDelete: (id: string) => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+export function formatBytes(bytes: number): string {
+  if (!bytes || !Number.isFinite(bytes)) return "0 KB";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatDuration(sec: number): string {
+export function formatDuration(sec: number): string {
   if (!sec || !Number.isFinite(sec)) return "";
   const total = Math.round(sec);
   const m = Math.floor(total / 60);
@@ -52,82 +59,118 @@ export async function shareOrDownloadItem(item: OfflineLibraryItem): Promise<voi
 }
 
 export function OfflineLibrary({ items, onPlay, onDelete }: Props) {
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmId) return;
+    const timer = window.setTimeout(() => setConfirmId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmId]);
+
   if (items.length === 0) {
     return (
-      <div className="rounded-2xl border border-zinc-800/80 bg-[#14161b] px-4 py-8 text-center">
-        <p className="text-sm font-medium text-zinc-300">No cleaned videos saved yet</p>
-        <p className="mt-1 text-xs text-zinc-500">
-          Processed files stay cached here for Airplane Mode playback and 1-tap Save to Photos / Files.
+      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-8 text-center shadow-[var(--shadow-card)]">
+        <p className="text-sm font-medium text-[var(--ink-primary)]">No saved videos yet</p>
+        <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-[var(--ink-secondary)]">
+          Cleaned videos stay stored privately on your iPhone for offline playback and 1-tap saving
+          to Photos or Files.
         </p>
       </div>
     );
   }
 
+  const canNativeShare = typeof navigator !== "undefined" && "share" in navigator;
+
   return (
     <div className="space-y-3">
-      {items.map((item) => (
-        <div
-          key={item.id}
-          className="rounded-2xl border border-zinc-800/90 bg-[#14161b] p-3.5 transition hover:border-zinc-700"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-400">
-                {item.hasVideo ? <Film className="h-5 w-5" /> : <Music className="h-5 w-5" />}
-              </div>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold text-zinc-100">{item.title}</p>
-                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-zinc-400 tabular-nums">
-                  <span className="rounded-md bg-zinc-800 px-1.5 py-0.5 text-zinc-300">
-                    {item.engine}
-                  </span>
-                  <span>{item.preset}</span>
-                  {item.durationSec > 0 && <span>· {formatDuration(item.durationSec)}</span>}
-                  <span>· {formatBytes(item.sizeBytes)}</span>
-                  {item.elapsedSec > 0 && <span>· {item.elapsedSec.toFixed(1)}s</span>}
+      {items.map((item) => {
+        const isConfirming = confirmId === item.id;
+        const duration = formatDuration(item.durationSec);
+        const relTime = formatRelativeTime(item.createdAt);
+
+        return (
+          <div
+            key={item.id}
+            className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)]"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => onPlay(item)}
+                className="flex min-w-0 flex-1 items-start gap-3 text-left"
+              >
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                  {item.hasVideo ? <Film className="h-5 w-5" /> : <Music className="h-5 w-5" />}
                 </div>
-              </div>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
+                    {item.title}
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--ink-secondary)] tabular-nums">
+                    <span className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]">
+                      {formatEngineDisplay(item.engine)}
+                    </span>
+                    <span>{formatPresetDisplay(item.preset)}</span>
+                    {duration && <span>· {duration}</span>}
+                    <span>· {formatBytes(item.sizeBytes)}</span>
+                    {relTime && <span>· {relTime}</span>}
+                  </div>
+                </div>
+              </button>
+
+              {isConfirming ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmId(null);
+                    onDelete(item.id);
+                  }}
+                  className="shrink-0 rounded-lg border border-[var(--error-border)] bg-[var(--error-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--error-ink)] transition"
+                >
+                  Delete?
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmId(item.id)}
+                  aria-label={`Delete ${item.title}`}
+                  className="shrink-0 rounded-lg p-2 text-[var(--ink-muted)] transition hover:bg-[var(--error-soft)] hover:text-[var(--error-ink)]"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => onDelete(item.id)}
-              aria-label={`Delete ${item.title}`}
-              className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-800 hover:text-rose-400"
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
+            <div className="mt-3.5 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => onPlay(item)}
+                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] active:scale-[0.99]"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                Play
+              </button>
+              <button
+                type="button"
+                onClick={() => void shareOrDownloadItem(item)}
+                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--btn-dark)] px-3 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)] active:scale-[0.99]"
+              >
+                {canNativeShare ? (
+                  <>
+                    <Share2 className="h-3.5 w-3.5" />
+                    Save to Photos / Files
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-3.5 w-3.5" />
+                    Download
+                  </>
+                )}
+              </button>
+            </div>
           </div>
-
-          <div className="mt-3 flex gap-2">
-            <button
-              type="button"
-              onClick={() => onPlay(item)}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 active:scale-[0.99]"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              Play Offline
-            </button>
-            <button
-              type="button"
-              onClick={() => void shareOrDownloadItem(item)}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 active:scale-[0.99]"
-            >
-              {"share" in navigator ? (
-                <>
-                  <Share2 className="h-3.5 w-3.5" />
-                  Save to Photos / Files
-                </>
-              ) : (
-                <>
-                  <Download className="h-3.5 w-3.5" />
-                  Download
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
