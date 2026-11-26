@@ -24,6 +24,12 @@ import { SettingsModal } from "./components/SettingsModal.tsx";
 import { sanitizeStem } from "./lib/audioMath.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "./lib/hfSpace.ts";
 import {
+  LS_LANG,
+  MESSAGES,
+  detectInitialLanguage,
+  type Language,
+} from "./lib/i18n.ts";
+import {
   decodeAudioToPcm,
   extractCompressedAudio,
   inspectMediaFile,
@@ -84,6 +90,9 @@ interface StagedClip {
 }
 
 export default function App() {
+  const [lang, setLang] = useState<Language>(() => detectInitialLanguage());
+  const t = MESSAGES[lang];
+
   const [preset, setPreset] = useState<AudioPreset>("speech_sfx");
   const [processingPref, setProcessingPref] = useState<ProcessingPreference>(() =>
     readEnum(LS_PROC_PREF, ["auto", "device", "cloud"], "auto")
@@ -187,6 +196,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+    document.title = MESSAGES[lang].docTitle;
+    try {
+      localStorage.setItem(LS_LANG, lang);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [lang]);
+
+  useEffect(() => {
     const apply = () => {
       const next = resolveActualTheme(themePref);
       setResolvedTheme(next);
@@ -247,7 +267,7 @@ export default function App() {
       });
       setCacheStatus(next);
     } catch (err) {
-      setErrorMsg(humanizeErrorMessage(err));
+      setErrorMsg(humanizeErrorMessage(err, lang));
     } finally {
       setPrefetchState({ model: null, pct: 0 });
     }
@@ -270,7 +290,7 @@ export default function App() {
         title: sanitizeStem(file.name),
       });
     } catch (err) {
-      setErrorMsg(humanizeErrorMessage(err));
+      setErrorMsg(humanizeErrorMessage(err, lang));
     } finally {
       setInspectingFile(false);
     }
@@ -286,8 +306,9 @@ export default function App() {
       isOnline,
       hasCloudSpace: Boolean(hfSpaceUrl),
       cacheStatus,
+      lang,
     });
-  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hfSpaceUrl, cacheStatus]);
+  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hfSpaceUrl, cacheStatus, lang]);
 
   const startProcessing = async (forceLocal = false) => {
     if (!stagedClip || processing) return;
@@ -300,18 +321,17 @@ export default function App() {
       isOnline,
       hasCloudSpace: Boolean(hfSpaceUrl),
       cacheStatus,
+      lang,
     });
 
     if (plan.target === "cloud" && !hfSpaceUrl) {
       setSettingsOpen(true);
-      setErrorMsg("Connect your free Cloud Boost address in Settings, or switch to On my phone.");
+      setErrorMsg(t.connectCloudError);
       return;
     }
 
     if (plan.blockedOffline) {
-      setErrorMsg(
-        "You're offline and the offline audio engine isn't saved yet. Reconnect once to prepare Airplane Mode."
-      );
+      setErrorMsg(t.blockedOfflineError);
       return;
     }
 
@@ -428,7 +448,7 @@ export default function App() {
             throw cloudErr;
           }
           if (processingPref === "auto" && !forceLocal) {
-            setFallbackNotice("Cloud boost was busy — switched to your phone automatically");
+            setFallbackNotice(t.fallbackNotice);
             setProgressPct(8);
             outcome = await runDevicePipeline(plan.fallbackOfflineModel);
           } else {
@@ -465,7 +485,7 @@ export default function App() {
       setPlayingItem(newItem);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
-        setErrorMsg(humanizeErrorMessage(err));
+        setErrorMsg(humanizeErrorMessage(err, lang));
       }
     } finally {
       abortRef.current = null;
@@ -476,7 +496,7 @@ export default function App() {
   };
 
   const anyOfflineCached = cacheStatus.mrx || cacheStatus.tiger;
-  const stageInfo = humanizeStageDetail(stageDetail, progressPct);
+  const stageInfo = humanizeStageDetail(stageDetail, progressPct, lang);
 
   const etaSeconds =
     progressPct >= 26 && progressPct < 96 && elapsedLive >= 2
@@ -485,12 +505,12 @@ export default function App() {
 
   const optionsSummary = [
     processingPref === "auto"
-      ? "Auto"
+      ? t.summaryAuto
       : processingPref === "device"
-        ? "On phone"
-        : "Cloud boost",
-    qualityPref === "high" ? "Best quality" : "Balanced",
-    loudnorm ? "Even volume" : "Original volume",
+        ? t.summaryDevice
+        : t.summaryCloud,
+    qualityPref === "high" ? t.summaryHighQuality : t.summaryBalanced,
+    loudnorm ? t.summaryEvenVolume : t.summaryOriginalVolume,
   ].join(" · ");
 
   return (
@@ -502,7 +522,10 @@ export default function App() {
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
               <VolumeX className="h-[18px] w-[18px]" />
             </div>
-            <span className="font-serif-editorial text-lg font-semibold tracking-tight text-[var(--ink-primary)]">
+            <span
+              dir="ltr"
+              className="font-serif-editorial text-lg font-semibold tracking-tight text-[var(--ink-primary)]"
+            >
               YT Clean
             </span>
           </div>
@@ -515,7 +538,7 @@ export default function App() {
                 className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"
               >
                 <WifiOff className="h-3.5 w-3.5" />
-                <span>Offline</span>
+                <span>{t.offline}</span>
               </button>
             ) : (
               anyOfflineCached && (
@@ -525,16 +548,25 @@ export default function App() {
                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--sage-ink)]"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Ready offline</span>
-                  <span className="sm:hidden">Offline ready</span>
+                  <span className="hidden sm:inline">{t.readyOffline}</span>
+                  <span className="sm:hidden">{t.readyOfflineShort}</span>
                 </button>
               )
             )}
 
             <button
               type="button"
+              onClick={() => setLang((prev) => (prev === "ar" ? "en" : "ar"))}
+              aria-label={t.switchLangAria}
+              className="flex h-10 min-w-[44px] items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)]"
+            >
+              {t.switchLangLabel}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setThemePref(resolvedTheme === "dark" ? "light" : "dark")}
-              aria-label="Toggle warm light or dark theme"
+              aria-label={t.toggleThemeAria}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
             >
               {resolvedTheme === "dark" ? (
@@ -547,7 +579,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              aria-label="Settings"
+              aria-label={t.settingsAria}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
             >
               <Settings className="h-4 w-4" />
@@ -560,11 +592,9 @@ export default function App() {
         {/* Hero Headline */}
         <section className="space-y-1.5 px-1">
           <h1 className="font-serif-editorial text-2xl font-semibold leading-snug tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
-            Remove background music from any video.
+            {t.headline}
           </h1>
-          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-            Keeps voices clear while your original video quality stays untouched.
-          </p>
+          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">{t.subtitle}</p>
         </section>
 
         {/* Main Workspace Card */}
@@ -604,22 +634,22 @@ export default function App() {
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
-                    {stagedClip?.title || "Your clip"}
+                    {stagedClip?.title || t.yourClip}
                   </p>
                   <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                    {preset === "speech_sfx" ? "Voice + Sound Effects" : "Voice Only"}
+                    {preset === "speech_sfx" ? t.voiceAndSfx : t.voiceOnly}
                   </p>
                 </div>
                 <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)]">
                   {activeTarget === "cloud" ? (
                     <>
                       <Cloud className="h-3 w-3 text-[var(--accent)]" />
-                      Cloud boost
+                      {t.cloudBoost}
                     </>
                   ) : (
                     <>
                       <Cpu className="h-3 w-3 text-[var(--accent)]" />
-                      On your phone
+                      {t.onYourPhone}
                     </>
                   )}
                 </span>
@@ -629,9 +659,9 @@ export default function App() {
               <div className="grid grid-cols-3 gap-2 pt-1">
                 {(
                   [
-                    { num: 1, label: "Read video" },
-                    { num: 2, label: "Remove music" },
-                    { num: 3, label: "Save video" },
+                    { num: 1, label: t.stepRead },
+                    { num: 2, label: t.stepRemove },
+                    { num: 3, label: t.stepSave },
                   ] as const
                 ).map((s) => {
                   const done = stageInfo.step > s.num;
@@ -676,8 +706,10 @@ export default function App() {
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[var(--ink-primary)]">{stageInfo.label}</span>
                   <span className="tabular-nums text-[var(--ink-secondary)]">
-                    {Math.round(progressPct)}%
-                    {etaSeconds !== null ? ` · ~${etaSeconds}s left` : ` · ${elapsedLive.toFixed(0)}s`}
+                    {Math.round(progressPct)}% ·{" "}
+                    {etaSeconds !== null
+                      ? t.etaLeft(etaSeconds)
+                      : t.elapsedSec(Math.round(elapsedLive))}
                   </span>
                 </div>
               </div>
@@ -689,14 +721,14 @@ export default function App() {
               )}
 
               <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
-                <p className="text-xs text-[var(--ink-muted)]">Keep this screen open until done</p>
+                <p className="text-xs text-[var(--ink-muted)]">{t.keepScreenOpen}</p>
                 <button
                   type="button"
                   onClick={() => abortRef.current?.abort()}
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
                 >
                   <XCircle className="h-3.5 w-3.5" />
-                  Cancel
+                  {t.cancel}
                 </button>
               </div>
             </div>
@@ -719,8 +751,8 @@ export default function App() {
                           {stagedClip.title}
                         </p>
                         <p className="mt-0.5 text-xs text-[var(--ink-secondary)] tabular-nums">
-                          {formatDuration(stagedClip.info.durationSec) || "Audio/Video"} ·{" "}
-                          {formatBytes(stagedClip.file.size)}
+                          {formatDuration(stagedClip.info.durationSec) || t.audioOrVideo} ·{" "}
+                          {formatBytes(stagedClip.file.size, lang)}
                         </p>
                       </div>
                     </div>
@@ -729,7 +761,7 @@ export default function App() {
                       onClick={() => fileInputRef.current?.click()}
                       className="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
                     >
-                      Change
+                      {t.change}
                     </button>
                   </div>
 
@@ -745,7 +777,7 @@ export default function App() {
                       </span>
                       {stagedClip.info.durationSec > 0 && !stagedPlan.blockedOffline && (
                         <span className="tabular-nums text-[var(--ink-muted)]">
-                          ~{stagedPlan.estimatedSec}s est.
+                          {t.estSec(stagedPlan.estimatedSec)}
                         </span>
                       )}
                     </div>
@@ -755,16 +787,15 @@ export default function App() {
                     !hfSpaceUrl &&
                     processingPref === "auto" && (
                       <p className="mt-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
-                        Tip: Longer videos also work faster if you connect a free Cloud Boost Space
-                        in{" "}
+                        {t.longVideoTipBefore}
                         <button
                           type="button"
                           onClick={() => setSettingsOpen(true)}
                           className="font-semibold text-[var(--accent)] underline underline-offset-2"
                         >
-                          Settings
+                          {t.settingsLink}
                         </button>
-                        .
+                        {t.longVideoTipAfter}
                       </p>
                     )}
                 </div>
@@ -779,51 +810,49 @@ export default function App() {
                     {inspectingFile ? (
                       <>
                         <Loader2 className="h-5 w-5 animate-spin" />
-                        Checking video…
+                        {t.checkingVideo}
                       </>
                     ) : (
                       <>
                         <Upload className="h-5 w-5" />
-                        Choose Video or Audio
+                        {t.chooseFile}
                       </>
                     )}
                   </button>
-                  <p className="text-xs text-[var(--ink-muted)]">
-                    MP4, MOV, M4A, MP3, WAV · Works privately on your iPhone
-                  </p>
+                  <p className="text-xs text-[var(--ink-muted)]">{t.formatsHint}</p>
                 </div>
               )}
 
               {/* What should stay? */}
               <div className="space-y-2">
-                <p className="text-xs font-medium text-[var(--ink-secondary)]">What should stay?</p>
+                <p className="text-xs font-medium text-[var(--ink-secondary)]">{t.whatShouldStay}</p>
                 <div className="grid grid-cols-2 gap-2 rounded-2xl bg-[var(--bg-subtle)] p-1">
                   <button
                     type="button"
                     onClick={() => setPreset("speech_sfx")}
-                    className={`min-h-[46px] rounded-xl px-3 py-2 text-left transition ${
+                    className={`min-h-[46px] rounded-xl px-3 py-2 text-start transition ${
                       preset === "speech_sfx"
                         ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
                         : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                     }`}
                   >
-                    <p className="text-xs font-semibold">Voice + Sound Effects</p>
+                    <p className="text-xs font-semibold">{t.voiceAndSfx}</p>
                     <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                      Movies, vlogs &amp; clips
+                      {t.voiceAndSfxDesc}
                     </p>
                   </button>
                   <button
                     type="button"
                     onClick={() => setPreset("speech_only")}
-                    className={`min-h-[46px] rounded-xl px-3 py-2 text-left transition ${
+                    className={`min-h-[46px] rounded-xl px-3 py-2 text-start transition ${
                       preset === "speech_only"
                         ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
                         : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                     }`}
                   >
-                    <p className="text-xs font-semibold">Voice Only</p>
+                    <p className="text-xs font-semibold">{t.voiceOnly}</p>
                     <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                      Podcasts, talks &amp; speech
+                      {t.voiceOnlyDesc}
                     </p>
                   </button>
                 </div>
@@ -835,11 +864,11 @@ export default function App() {
                   type="button"
                   onClick={() => setOptionsOpen((v) => !v)}
                   aria-expanded={optionsOpen}
-                  className="flex min-h-[36px] w-full items-center justify-between gap-2 text-left text-xs transition"
+                  className="flex min-h-[36px] w-full items-center justify-between gap-2 text-start text-xs transition"
                 >
                   <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
                     <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
-                    Options
+                    {t.options}
                   </span>
                   <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
                     <span className="truncate">{optionsSummary}</span>
@@ -856,25 +885,25 @@ export default function App() {
                     {/* Processing Location */}
                     <div className="space-y-2">
                       <p className="text-xs font-medium text-[var(--ink-primary)]">
-                        Where to process
+                        {t.whereToProcess}
                       </p>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                         {(
                           [
                             {
                               id: "auto" as const,
-                              title: "Auto (Best)",
-                              desc: "Picks fastest route",
+                              title: t.autoTitle,
+                              desc: t.autoDesc,
                             },
                             {
                               id: "device" as const,
-                              title: "On my phone",
-                              desc: "Private & offline",
+                              title: t.deviceTitle,
+                              desc: t.deviceDesc,
                             },
                             {
                               id: "cloud" as const,
-                              title: "Cloud boost",
-                              desc: "Free GPU for long clips",
+                              title: t.cloudTitle,
+                              desc: t.cloudDesc,
                             },
                           ] as const
                         ).map((opt) => (
@@ -882,7 +911,7 @@ export default function App() {
                             key={opt.id}
                             type="button"
                             onClick={() => setProcessingPref(opt.id)}
-                            className={`rounded-xl border px-3 py-2 text-left transition ${
+                            className={`rounded-xl border px-3 py-2 text-start transition ${
                               processingPref === opt.id
                                 ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                                 : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
@@ -903,14 +932,14 @@ export default function App() {
                           onClick={() => setSettingsOpen(true)}
                           className="text-xs font-semibold text-[var(--accent)] underline underline-offset-2"
                         >
-                          Connect your free Cloud Boost URL in Settings →
+                          {t.connectCloudLink}
                         </button>
                       )}
                     </div>
 
                     {/* Quality */}
                     <div className="space-y-2">
-                      <p className="text-xs font-medium text-[var(--ink-primary)]">Quality</p>
+                      <p className="text-xs font-medium text-[var(--ink-primary)]">{t.quality}</p>
                       <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
                         <button
                           type="button"
@@ -921,7 +950,7 @@ export default function App() {
                               : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                           }`}
                         >
-                          Balanced (Faster)
+                          {t.balanced}
                         </button>
                         <button
                           type="button"
@@ -932,7 +961,7 @@ export default function App() {
                               : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                           }`}
                         >
-                          Best Quality
+                          {t.bestQuality}
                         </button>
                       </div>
                     </div>
@@ -941,14 +970,14 @@ export default function App() {
                     {preset === "speech_sfx" && (
                       <div className="space-y-2">
                         <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          Sound effects level
+                          {t.sfxLevel}
                         </p>
                         <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
                           {(
                             [
-                              { id: "subtle" as const, label: "Subtle" },
-                              { id: "natural" as const, label: "Natural" },
-                              { id: "louder" as const, label: "Louder" },
+                              { id: "subtle" as const, label: t.sfxSubtle },
+                              { id: "natural" as const, label: t.sfxNatural },
+                              { id: "louder" as const, label: t.sfxLouder },
                             ] as const
                           ).map((lvl) => (
                             <button
@@ -972,10 +1001,10 @@ export default function App() {
                     <label className="flex cursor-pointer items-center justify-between gap-3 pt-1">
                       <div>
                         <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          Even out volume
+                          {t.evenVolume}
                         </p>
                         <p className="text-[11px] text-[var(--ink-secondary)]">
-                          Makes quiet voices easier to hear
+                          {t.evenVolumeDesc}
                         </p>
                       </div>
                       <input
@@ -997,14 +1026,14 @@ export default function App() {
                   className="inline-flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
                 >
                   <Sparkles className="h-5 w-5" />
-                  Remove Music
+                  {t.removeMusic}
                 </button>
               )}
             </div>
           )}
 
           {errorMsg && (
-            <div className="mt-4 space-y-2.5 rounded-2xl border border-[var(--error-border)] bg-[var(--error-soft)] p-3.5 text-left text-xs text-[var(--error-ink)]">
+            <div className="mt-4 space-y-2.5 rounded-2xl border border-[var(--error-border)] bg-[var(--error-soft)] p-3.5 text-start text-xs text-[var(--error-ink)]">
               <p className="leading-relaxed">{errorMsg}</p>
               {cloudErrorCanRetryLocal && stagedClip && (
                 <button
@@ -1013,7 +1042,7 @@ export default function App() {
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] shadow-xs"
                 >
                   <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  Run on my phone instead
+                  {t.runLocalInstead}
                 </button>
               )}
             </div>
@@ -1024,11 +1053,12 @@ export default function App() {
         <section className="space-y-3">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
-              Saved Videos ({libraryItems.length})
+              {t.savedVideosTitle(libraryItems.length)}
             </h2>
           </div>
           <OfflineLibrary
             items={libraryItems}
+            lang={lang}
             onPlay={(it) => setPlayingItem(it)}
             onDelete={(id) => {
               void deleteLibraryItem(id).then(() => refreshLibrary());
@@ -1044,6 +1074,7 @@ export default function App() {
             ? lastProcessed.originalFile
             : null
         }
+        lang={lang}
         onClose={() => setPlayingItem(null)}
         onCleanAnother={() => {
           setPlayingItem(null);
@@ -1067,6 +1098,8 @@ export default function App() {
         }}
         themePref={themePref}
         onChangeTheme={setThemePref}
+        lang={lang}
+        onChangeLang={setLang}
         isOnline={isOnline}
       />
     </div>

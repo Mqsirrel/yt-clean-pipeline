@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
+import { MESSAGES, type Language } from "../lib/i18n.ts";
 import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 
@@ -30,6 +31,8 @@ interface Props {
   onClearLibrary: () => Promise<void>;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
+  lang: Language;
+  onChangeLang: (lang: Language) => void;
   isOnline: boolean;
 }
 
@@ -46,6 +49,8 @@ export function SettingsModal({
   onClearLibrary,
   themePref,
   onChangeTheme,
+  lang,
+  onChangeLang,
   isOnline,
 }: Props) {
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
@@ -54,6 +59,8 @@ export function SettingsModal({
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  const t = MESSAGES[lang];
 
   useEffect(() => {
     if (open) {
@@ -82,9 +89,27 @@ export function SettingsModal({
   if (!open) return null;
 
   const recommendedModel = pickRecommendedOfflineModel(cacheStatus, "balanced", true);
-  const recommendedSize = recommendedModel === "tiger" ? "7.3 MB" : "31 MB";
+  const recommendedSize =
+    recommendedModel === "tiger"
+      ? lang === "ar"
+        ? "7.3 م.ب"
+        : "7.3 MB"
+      : lang === "ar"
+        ? "31 م.ب"
+        : "31 MB";
   const isAnyOfflineReady = cacheStatus.mrx || cacheStatus.tiger;
   const isRecommendedReady = cacheStatus[recommendedModel];
+
+  const localizeHealthMessage = (res: { ok: boolean; message: string }) => {
+    if (lang !== "ar") return res.message;
+    const lower = res.message.toLowerCase();
+    if (lower.includes("enter your hf")) return t.spaceEnterUrlMsg;
+    if (lower.includes("/separate endpoint ready")) return t.spaceConnectedMsg;
+    if (res.ok) return t.spaceOnlineMsg;
+    const httpMatch = res.message.match(/HTTP (\d+)/i);
+    if (httpMatch) return t.spaceHttpErrorMsg(Number(httpMatch[1]));
+    return t.spaceUnreachableMsg;
+  };
 
   const handleTest = async () => {
     setTesting(true);
@@ -95,7 +120,7 @@ export function SettingsModal({
       setUrlInput(res.normalizedUrl);
       onSaveHf(res.normalizedUrl, tokenInput.trim());
     }
-    setTestMsg({ ok: res.ok, text: res.message });
+    setTestMsg({ ok: res.ok, text: localizeHealthMessage(res) });
   };
 
   const handleSave = () => {
@@ -113,12 +138,12 @@ export function SettingsModal({
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] shadow-2xl sm:rounded-3xl sm:pb-6">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3.5">
           <h2 className="font-serif-editorial text-lg font-semibold text-[var(--ink-primary)]">
-            Settings
+            {t.settings}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close settings"
+            aria-label={t.closeSettingsAria}
             className="flex h-9 w-9 items-center justify-center rounded-xl text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-4 w-4" />
@@ -130,20 +155,17 @@ export function SettingsModal({
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
               <WifiOff className="h-4 w-4 text-[var(--accent)]" />
-              <span>Offline Mode</span>
+              <span>{t.offlineMode}</span>
             </div>
             {isAnyOfflineReady && (
               <span className="inline-flex items-center gap-1 rounded-full bg-[var(--sage-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sage-ink)]">
                 <CheckCircle2 className="h-3 w-3" />
-                Ready offline
+                {t.readyOffline}
               </span>
             )}
           </div>
 
-          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-            Save the audio engine to your phone once so you can remove music anywhere — even in
-            Airplane Mode.
-          </p>
+          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{t.offlineModeDesc}</p>
 
           {!isRecommendedReady ? (
             <button
@@ -155,32 +177,30 @@ export function SettingsModal({
               {prefetchState.model === recommendedModel ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Saving for Airplane Mode ({prefetchState.pct}%)…
+                  {t.savingForAirplane(prefetchState.pct)}
                 </>
               ) : (
                 <>
                   <Download className="h-4 w-4" />
-                  {isOnline
-                    ? `Save for Airplane Mode (${recommendedSize})`
-                    : "Reconnect to Wi-Fi / Data to download"}
+                  {isOnline ? t.saveForAirplane(recommendedSize) : t.reconnectToDownload}
                 </>
               )}
             </button>
           ) : (
             <div className="flex items-center gap-2 rounded-xl bg-[var(--sage-soft)] px-3.5 py-2.5 text-xs font-medium text-[var(--sage-ink)]">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>Your phone is ready for Airplane Mode.</span>
+              <span>{t.readyForAirplane}</span>
             </div>
           )}
 
-          {/* Collapsible technical details for power users */}
+          {/* Collapsible technical details */}
           <div className="pt-1">
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
               className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:text-[var(--ink-primary)]"
             >
-              <span>Advanced model details</span>
+              <span>{t.advancedModels}</span>
               <ChevronDown
                 className={`h-3.5 w-3.5 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
               />
@@ -189,23 +209,23 @@ export function SettingsModal({
             {advancedOpen && (
               <div className="mt-2.5 space-y-2 border-t border-[var(--border-hairline)] pt-2.5">
                 <div className="flex items-center justify-between text-[11px] text-[var(--ink-secondary)]">
-                  <span>Hardware acceleration</span>
+                  <span>{t.hwAccel}</span>
                   <span className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 font-medium text-[var(--ink-primary)]">
-                    {cacheStatus.webgpu ? "WebGPU Metal active" : "WASM CPU mode"}
+                    {cacheStatus.webgpu ? t.webgpuActive : t.wasmActive}
                   </span>
                 </div>
                 {(
                   [
                     {
                       id: "mrx" as const,
-                      name: "MRX-DnR (Fast CPU)",
-                      size: "31 MB",
+                      name: t.mrxLabel,
+                      size: lang === "ar" ? "31 م.ب" : "31 MB",
                       cached: cacheStatus.mrx,
                     },
                     {
                       id: "tiger" as const,
-                      name: "TIGER-DnR (HQ / WebGPU)",
-                      size: "7.3 MB",
+                      name: t.tigerLabel,
+                      size: lang === "ar" ? "7.3 م.ب" : "7.3 MB",
                       cached: cacheStatus.tiger,
                     },
                   ] as const
@@ -217,11 +237,13 @@ export function SettingsModal({
                     <div>
                       <p className="text-xs font-medium text-[var(--ink-primary)]">{m.name}</p>
                       <p className="text-[11px] text-[var(--ink-secondary)]">
-                        {m.size} · {m.cached ? "Cached" : "Not cached"}
+                        {m.size} · {m.cached ? t.cached : t.notCached}
                       </p>
                     </div>
                     {m.cached ? (
-                      <span className="text-[11px] font-medium text-[var(--sage-ink)]">Ready</span>
+                      <span className="text-[11px] font-medium text-[var(--sage-ink)]">
+                        {t.ready}
+                      </span>
                     ) : (
                       <button
                         type="button"
@@ -229,7 +251,7 @@ export function SettingsModal({
                         onClick={() => void onPrefetchModel(m.id)}
                         className="rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                       >
-                        {prefetchState.model === m.id ? `${prefetchState.pct}%` : "Cache"}
+                        {prefetchState.model === m.id ? `${prefetchState.pct}%` : t.cacheBtn}
                       </button>
                     )}
                   </div>
@@ -243,39 +265,36 @@ export function SettingsModal({
         <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
           <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
             <Cloud className="h-4 w-4 text-[var(--accent)]" />
-            <span>Cloud Boost (Optional)</span>
+            <span>{t.cloudBoostOptional}</span>
           </div>
-          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">
-            Best for longer videos (10+ min). Connects to your free Hugging Face Space — no credit
-            card needed. Leave blank to always run privately on your phone.
-          </p>
+          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{t.cloudBoostDesc}</p>
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-              Space address
+              {t.spaceAddress}
             </label>
             <input
               type="text"
+              dir="ltr"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               placeholder="user/space-name or https://…hf.space"
-              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-              Access token{" "}
-              <span className="font-normal text-[var(--ink-muted)]">
-                (optional · higher daily limit)
-              </span>
+              {t.accessToken}{" "}
+              <span className="font-normal text-[var(--ink-muted)]">{t.accessTokenHint}</span>
             </label>
             <input
               type="password"
+              dir="ltr"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               placeholder="hf_..."
-              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
           </div>
 
@@ -287,14 +306,14 @@ export function SettingsModal({
               className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
             >
               {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              Test Connection
+              {t.testConnection}
             </button>
             <button
               type="button"
               onClick={handleSave}
-              className="ml-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
+              className="ms-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
             >
-              Save
+              {t.save}
             </button>
           </div>
 
@@ -311,16 +330,44 @@ export function SettingsModal({
           )}
         </section>
 
-        {/* 3. Appearance & Storage */}
-        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+        {/* 3. Language, Appearance & Storage */}
+        <section className="mt-4 space-y-3.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
           <div>
-            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">Appearance</p>
+            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">{t.language}</p>
+            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
+              <button
+                type="button"
+                onClick={() => onChangeLang("en")}
+                className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                  lang === "en"
+                    ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                English
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLang("ar")}
+                className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                  lang === "ar"
+                    ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                العربية
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">{t.appearance}</p>
             <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
               {(
                 [
-                  { id: "light" as const, label: "Light", Icon: Sun },
-                  { id: "dark" as const, label: "Dark", Icon: Moon },
-                  { id: "system" as const, label: "System", Icon: Monitor },
+                  { id: "light" as const, label: t.light, Icon: Sun },
+                  { id: "dark" as const, label: t.dark, Icon: Moon },
+                  { id: "system" as const, label: t.system, Icon: Monitor },
                 ] as const
               ).map(({ id, label, Icon }) => (
                 <button
@@ -344,8 +391,10 @@ export function SettingsModal({
             <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
               <HardDrive className="h-4 w-4 text-[var(--ink-muted)]" />
               <span>
-                Saved Videos: {storageSummary.count} ·{" "}
-                {(storageSummary.totalBytes / (1024 * 1024)).toFixed(1)} MB
+                {t.savedVideosStorage(
+                  storageSummary.count,
+                  (storageSummary.totalBytes / (1024 * 1024)).toFixed(1)
+                )}
               </span>
             </div>
             {storageSummary.count > 0 && (
@@ -366,7 +415,7 @@ export function SettingsModal({
                 }`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                {confirmClear ? "Tap to confirm" : "Clear All"}
+                {confirmClear ? t.tapToConfirm : t.clearAll}
               </button>
             )}
           </div>

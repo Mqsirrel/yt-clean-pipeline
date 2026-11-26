@@ -73,6 +73,16 @@
   font-family: "Iowan Old Style", "New York", ui-serif, Georgia, Cambria, "Times New Roman", serif;
 }
 
+html[lang="ar"],
+html[lang="ar"] body {
+  font-family: -apple-system, "SF Arabic", "Geeza Pro", "Segoe UI", Tahoma, sans-serif;
+}
+
+html[lang="ar"] .font-serif-editorial {
+  font-family: -apple-system, "SF Arabic", "Geeza Pro", "Segoe UI", Tahoma, sans-serif;
+  line-height: 1.45;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

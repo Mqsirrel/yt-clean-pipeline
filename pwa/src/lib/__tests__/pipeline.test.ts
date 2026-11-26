@@ -5,6 +5,8 @@ import {
   SFX_GAIN_MAP,
   formatEngineDisplay,
   formatPresetDisplay,
+  formatRelativeTime,
+  humanizeErrorMessage,
   humanizeStageDetail,
   pickRecommendedOfflineModel,
   resolveProcessingPlan,
@@ -253,5 +255,31 @@ describe("smartRouter", () => {
     expect(formatEngineDisplay("HF ZeroGPU · NVIDIA H200")).toBe("Cloud boost");
     expect(formatPresetDisplay("Speech + SFX")).toBe("Voice + Sound Effects");
     expect(formatPresetDisplay("Speech Only")).toBe("Voice Only");
+  });
+
+  it("localizes plans, progress stages, library badges, timestamps, and errors to Arabic", () => {
+    const arPlan = resolveProcessingPlan({
+      mode: "auto",
+      quality: "balanced",
+      preset: "speech_sfx",
+      durationSec: 200,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: false, webgpu: false },
+      lang: "ar",
+    });
+    expect(arPlan.humanEngineLabel).toBe("التسريع السحابي");
+    expect(arPlan.summaryNote).toContain("التسريع السحابي");
+
+    expect(humanizeStageDetail("Inspecting...", 5, "ar").label).toContain("قراءة");
+    expect(humanizeStageDetail("Separating...", 50, "ar").label).toContain("إزالة");
+    expect(humanizeStageDetail("Swapping...", 92, "ar").label).toContain("حفظ");
+
+    expect(formatEngineDisplay("Offline MRX-DnR", "ar")).toBe("على الجهاز");
+    expect(formatEngineDisplay("Cloud boost", "ar")).toBe("التسريع السحابي");
+    expect(formatPresetDisplay("Speech + SFX", "ar")).toBe("الصوت + المؤثرات");
+    expect(formatPresetDisplay("Speech Only", "ar")).toBe("الصوت البشري فقط");
+    expect(formatRelativeTime("2026-11-27T00:00:00Z", Date.parse("2026-11-27T00:00:10Z"), "ar")).toBe("الآن");
+    expect(humanizeErrorMessage(new Error("This file has no audio track."), "ar")).toContain("مسار صوتي");
   });
 });

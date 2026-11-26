@@ -1,4 +1,5 @@
 import type { HFPreset } from "./hfSpace.ts";
+import type { Language } from "./i18n.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 
 export type ProcessingPreference = "auto" | "device" | "cloud";
@@ -21,7 +22,7 @@ export interface RoutingPlan {
   fallbackOfflineModel: OfflineModelId;
   hfPreset: HFPreset;
   estimatedSec: number;
-  humanEngineLabel: "On-device" | "Cloud boost";
+  humanEngineLabel: string;
   summaryNote: string;
   needsFirstTimeDownload: boolean;
   blockedOffline: boolean;
@@ -35,6 +36,7 @@ export interface RoutingInput {
   isOnline: boolean;
   hasCloudSpace: boolean;
   cacheStatus: CacheCheckResult;
+  lang?: Language;
 }
 
 /**
@@ -61,7 +63,16 @@ export function pickRecommendedOfflineModel(
  * without forcing normal users to understand models or GPU backends.
  */
 export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
-  const { mode, quality, preset, durationSec, isOnline, hasCloudSpace, cacheStatus } = input;
+  const {
+    mode,
+    quality,
+    preset,
+    durationSec,
+    isOnline,
+    hasCloudSpace,
+    cacheStatus,
+    lang = "en",
+  } = input;
   const fallbackOfflineModel = pickRecommendedOfflineModel(cacheStatus, quality, isOnline);
   const hfPreset: HFPreset =
     preset === "speech_only"
@@ -100,24 +111,41 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     estimatedSec = Math.max(8, Math.round(durationSec * 0.8 + 4));
   }
 
-  const humanEngineLabel: "On-device" | "Cloud boost" =
-    target === "cloud" ? "Cloud boost" : "On-device";
+  const isAr = lang === "ar";
+  const humanEngineLabel =
+    target === "cloud"
+      ? isAr
+        ? "التسريع السحابي"
+        : "Cloud boost"
+      : isAr
+        ? "على الجهاز"
+        : "On-device";
 
   let summaryNote: string;
   if (blockedOffline) {
-    summaryNote = "Offline engine not saved yet";
+    summaryNote = isAr
+      ? "محرك التشغيل بدون إنترنت غير محفوظ بعد"
+      : "Offline engine not saved yet";
   } else if (target === "cloud") {
     if (mode === "auto" && durationSec > LONG_CLIP_THRESHOLD_SEC) {
-      summaryNote = "Long video — using Cloud boost";
+      summaryNote = isAr
+        ? "فيديو طويل — سيتم استخدام التسريع السحابي"
+        : "Long video — using Cloud boost";
     } else if (mode === "auto" && quality === "high") {
-      summaryNote = "Best quality — using Cloud boost";
+      summaryNote = isAr
+        ? "أعلى جودة — سيتم استخدام التسريع السحابي"
+        : "Best quality — using Cloud boost";
     } else {
-      summaryNote = "Using Cloud boost for faster processing";
+      summaryNote = isAr
+        ? "استخدام التسريع السحابي لسرعة أعلى"
+        : "Using Cloud boost for faster processing";
     }
   } else if (needsFirstTimeDownload) {
-    summaryNote = "Runs privately on your phone (caches once for offline)";
+    summaryNote = isAr
+      ? "يعمل بخصوصية على هاتفك (يُحفظ مرة واحدة بدون نت)"
+      : "Runs privately on your phone (caches once for offline)";
   } else {
-    summaryNote = "Runs privately on your phone";
+    summaryNote = isAr ? "يعمل بخصوصية على هاتفك" : "Runs privately on your phone";
   }
 
   return {
@@ -134,13 +162,15 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
 }
 
 /**
- * Translate internal worker/mediabunny progress messages into 3 calm steps + plain English.
+ * Translate internal worker/mediabunny progress messages into 3 calm steps + plain language.
  */
 export function humanizeStageDetail(
   rawDetail: string,
-  pct: number
+  pct: number,
+  lang: Language = "en"
 ): { step: 1 | 2 | 3; label: string } {
   const lower = (rawDetail || "").toLowerCase();
+  const isAr = lang === "ar";
 
   if (
     pct >= 88 ||
@@ -151,7 +181,10 @@ export function humanizeStageDetail(
     lower.includes("downloading cleaned") ||
     lower.includes("done!")
   ) {
-    return { step: 3, label: "Saving clean audio back to video…" };
+    return {
+      step: 3,
+      label: isAr ? "جارٍ حفظ الصوت النظيف داخل الفيديو…" : "Saving clean audio back to video…",
+    };
   }
 
   if (
@@ -161,80 +194,115 @@ export function humanizeStageDetail(
     lower.includes("decod") ||
     lower.includes("reading")
   ) {
-    return { step: 1, label: "Reading your video…" };
+    return {
+      step: 1,
+      label: isAr ? "جارٍ قراءة الفيديو…" : "Reading your video…",
+    };
   }
 
   if (lower.includes("download") || lower.includes("caching") || lower.includes("cached after")) {
-    return { step: 2, label: "Preparing offline engine (one-time setup)…" };
+    return {
+      step: 2,
+      label: isAr
+        ? "تجهيز المحرك للعمل بدون نت (لأول مرة فقط)…"
+        : "Preparing offline engine (one-time setup)…",
+    };
   }
 
   if (lower.includes("upload") || lower.includes("waking") || lower.includes("sending audio")) {
-    return { step: 2, label: "Sending audio to Cloud boost…" };
+    return {
+      step: 2,
+      label: isAr ? "إرسال الصوت إلى التسريع السحابي…" : "Sending audio to Cloud boost…",
+    };
   }
 
-  return { step: 2, label: "Removing background music…" };
+  return {
+    step: 2,
+    label: isAr ? "جارٍ إزالة الموسيقى الخلفية…" : "Removing background music…",
+  };
 }
 
 /**
  * Normalize legacy or internal engine badges for calm library display.
  */
-export function formatEngineDisplay(rawEngine: string): string {
+export function formatEngineDisplay(rawEngine: string, lang: Language = "en"): string {
   const lower = (rawEngine || "").toLowerCase();
-  if (lower.includes("zerogpu") || lower.includes("cloud") || lower.includes("hf")) {
-    return "Cloud boost";
+  const isAr = lang === "ar";
+  if (lower.includes("zerogpu") || lower.includes("cloud") || lower.includes("hf") || lower.includes("سحاب")) {
+    return isAr ? "التسريع السحابي" : "Cloud boost";
   }
-  return "On-device";
+  return isAr ? "على الجهاز" : "On-device";
 }
 
 /**
  * Normalize legacy preset strings to everyday language.
  */
-export function formatPresetDisplay(rawPreset: string): string {
+export function formatPresetDisplay(rawPreset: string, lang: Language = "en"): string {
   const lower = (rawPreset || "").toLowerCase();
-  if (lower.includes("only") && !lower.includes("sfx")) {
-    return "Voice Only";
+  const isAr = lang === "ar";
+  if ((lower.includes("only") && !lower.includes("sfx")) || lower.includes("البشري فقط")) {
+    return isAr ? "الصوت البشري فقط" : "Voice Only";
   }
-  return "Voice + Sound Effects";
+  return isAr ? "الصوت + المؤثرات" : "Voice + Sound Effects";
 }
 
 /**
  * Format an ISO timestamp as a concise relative date for saved videos.
  */
-export function formatRelativeTime(isoDate: string, nowMs: number = Date.now()): string {
+export function formatRelativeTime(
+  isoDate: string,
+  nowMs: number = Date.now(),
+  lang: Language = "en"
+): string {
   const ts = Date.parse(isoDate);
   if (Number.isNaN(ts)) return "";
+  const isAr = lang === "ar";
   const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 60) return "Just now";
+  if (diffSec < 60) return isAr ? "الآن" : "Just now";
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return isAr ? `منذ ${diffMin} د` : `${diffMin}m ago`;
   const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24) return `${diffHours}h ago`;
+  if (diffHours < 24) return isAr ? `منذ ${diffHours} س` : `${diffHours}h ago`;
   const diffDays = Math.floor(diffHours / 24);
-  if (diffDays === 1) return "Yesterday";
-  return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  if (diffDays === 1) return isAr ? "أمس" : "Yesterday";
+  return new Date(ts).toLocaleDateString(isAr ? "ar-EG" : undefined, {
+    month: "short",
+    day: "numeric",
+  });
 }
 
 /**
  * Convert technical exceptions into clear, actionable messages.
  */
-export function humanizeErrorMessage(err: unknown): string {
+export function humanizeErrorMessage(err: unknown, lang: Language = "en"): string {
   const raw = err instanceof Error ? err.message : String(err || "Something went wrong.");
   const lower = raw.toLowerCase();
+  const isAr = lang === "ar";
 
   if (lower.includes("no audio track") || lower.includes("no primary audio")) {
-    return "This file doesn't seem to have an audio track.";
+    return isAr
+      ? "يبدو أن هذا الملف لا يحتوي على مسار صوتي."
+      : "This file doesn't seem to have an audio track.";
   }
   if (lower.includes("quota")) {
-    return "Free Cloud boost is busy right now. You can run this directly on your phone instead.";
+    return isAr
+      ? "التسريع السحابي المجاني مشغول حاليًا. يمكنك تشغيل المعالجة على جهازك بدلًا من ذلك."
+      : "Free Cloud boost is busy right now. You can run this directly on your phone instead.";
   }
   if (lower.includes("hf ") || lower.includes("space") || lower.includes("sse stream")) {
-    return "Couldn't reach Cloud boost right now. Make sure your Space URL is running or switch to on-device processing.";
+    return isAr
+      ? "تعذر الاتصال بالتسريع السحابي حاليًا. تأكد من تشغيل مساحتك أو بدّل إلى المعالجة على الجهاز."
+      : "Couldn't reach Cloud boost right now. Make sure your Space URL is running or switch to on-device processing.";
   }
   if (lower.includes("webcodecs") || lower.includes("aac/opus")) {
-    return "Your browser couldn't encode the clean audio back into video. Try updating iOS Safari or picking a standard MP4/MOV.";
+    return isAr
+      ? "تعذر على المتصفح حفظ الصوت داخل الفيديو. جرّب تحديث Safari أو اختيار ملف MP4 / MOV قياسي."
+      : "Your browser couldn't encode the clean audio back into video. Try updating iOS Safari or picking a standard MP4/MOV.";
   }
   if (lower.includes("failed to fetch") || lower.includes("networkerror")) {
-    return "No internet connection was available for that step. If you're offline, make sure Offline Mode is prepared in Settings.";
+    return isAr
+      ? "لا يوجد اتصال بالإنترنت لهذه الخطوة. تأكد من تفعيل الوضع بدون نت في الإعدادات."
+      : "No internet connection was available for that step. If you're offline, make sure Offline Mode is prepared in Settings.";
   }
   return raw;
 }

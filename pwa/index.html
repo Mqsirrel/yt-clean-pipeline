@@ -31,6 +31,15 @@
           if (meta) {
             meta.setAttribute("content", resolved === "dark" ? "#1B1A18" : "#FAF9F5");
           }
+          var savedLang = localStorage.getItem("ytclean_lang");
+          var lang =
+            savedLang === "ar" || savedLang === "en"
+              ? savedLang
+              : (navigator.language || "").toLowerCase().indexOf("ar") === 0
+                ? "ar"
+                : "en";
+          document.documentElement.lang = lang;
+          document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
         } catch (e) {}
       })();
     </script>

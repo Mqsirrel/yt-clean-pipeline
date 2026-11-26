@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, RotateCcw, Share2, X } from "lucide-react";
+import { MESSAGES, type Language } from "../lib/i18n.ts";
 import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
 import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
 import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
@@ -7,13 +8,15 @@ import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
 interface Props {
   item: OfflineLibraryItem | null;
   originalFile: File | null;
+  lang: Language;
   onClose: () => void;
   onCleanAnother?: () => void;
 }
 
-export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Props) {
+export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother }: Props) {
   const [mode, setMode] = useState<"clean" | "original">("clean");
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const t = MESSAGES[lang];
 
   const cleanUrl = useMemo(() => (item ? URL.createObjectURL(item.blob) : ""), [item]);
   const origUrl = useMemo(
@@ -76,18 +79,18 @@ export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Pro
     >
       <div className="w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-          <div className="min-w-0 pr-3">
+          <div className="min-w-0 pe-3">
             <h3 className="font-serif-editorial truncate text-lg font-semibold text-[var(--ink-primary)]">
               {item.title}
             </h3>
             <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-              {formatEngineDisplay(item.engine)} · {formatPresetDisplay(item.preset)}
+              {formatEngineDisplay(item.engine, lang)} · {formatPresetDisplay(item.preset, lang)}
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close player"
+            aria-label={t.closePlayerAria}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
           >
             <X className="h-4 w-4" />
@@ -107,7 +110,7 @@ export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Pro
                       : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
-                  Music Removed
+                  {t.musicRemoved}
                 </button>
                 <button
                   type="button"
@@ -118,12 +121,10 @@ export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Pro
                       : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
                   }`}
                 >
-                  Original
+                  {t.original}
                 </button>
               </div>
-              <p className="text-center text-[11px] text-[var(--ink-muted)]">
-                Tap between tracks while playing to hear the difference
-              </p>
+              <p className="text-center text-[11px] text-[var(--ink-muted)]">{t.abHint}</p>
             </div>
           )}
 
@@ -159,12 +160,12 @@ export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Pro
               {canNativeShare ? (
                 <>
                   <Share2 className="h-4 w-4" />
-                  Save to Photos / Files
+                  {t.saveToPhotos}
                 </>
               ) : (
                 <>
                   <Download className="h-4 w-4" />
-                  Download Clean File
+                  {t.downloadClean}
                 </>
               )}
             </button>
@@ -175,7 +176,7 @@ export function PlayerModal({ item, originalFile, onClose, onCleanAnother }: Pro
                 className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
               >
                 <RotateCcw className="h-4 w-4" />
-                Clean Another
+                {t.cleanAnother}
               </button>
             )}
           </div>
