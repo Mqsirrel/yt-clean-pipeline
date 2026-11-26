@@ -31,6 +31,33 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function serveSplitWasm(req) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(req);
+  if (cached) return cached;
+
+  const [r0, r1] = await Promise.all([
+    fetch(`${req.url}.part0`),
+    fetch(`${req.url}.part1`),
+  ]);
+  if (!r0.ok || !r1.ok) {
+    return fetch(req);
+  }
+  const [b0, b1] = await Promise.all([
+    r0.arrayBuffer().then((b) => new Uint8Array(b)),
+    r1.arrayBuffer().then((b) => new Uint8Array(b)),
+  ]);
+  const combined = new Uint8Array(b0.length + b1.length);
+  combined.set(b0, 0);
+  combined.set(b1, b0.length);
+
+  const response = new Response(combined, {
+    headers: { "Content-Type": "application/wasm" },
+  });
+  await cache.put(req, response.clone()).catch(() => {});
+  return response;
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -38,6 +65,11 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes("/gradio_api/")) return;
+
+  if (url.pathname.endsWith("/ort/ort-wasm-simd-threaded.asyncify.wasm")) {
+    event.respondWith(serveSplitWasm(req));
+    return;
+  }
 
   const isHtml =
     req.mode === "navigate" ||

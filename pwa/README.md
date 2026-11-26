@@ -18,11 +18,11 @@ Zero Render. Zero credit card. Pick any video from your iPhone Photos or Files d
 2. In GitHub repo **Settings → Pages → Source**, pick **GitHub Actions**.
 3. [.github/workflows/deploy-pwa.yml](../.github/workflows/deploy-pwa.yml) automatically builds `pwa/` and publishes it to `https://<your-username>.github.io/yt-clean-pipeline/`.
 
-### Option B — Cloudflare Pages
+### Option B — Cloudflare (Workers Static Assets / Pages)
 ```bash
 cd pwa
 npm ci && npm run build
-npx wrangler pages deploy dist --project-name yt-clean
+npx wrangler deploy
 ```
 
 ## 2. Install on iPhone

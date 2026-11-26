@@ -104,6 +104,58 @@ async function prefetchModel(model: OfflineModelId): Promise<void> {
   self.postMessage({ type: "prefetch_done", model });
 }
 
+async function resolveWebGpuWasmPaths(
+  baseUrl: string
+): Promise<{ mjs: string; wasm: string; revoke: () => void }> {
+  const ortBase = `${baseUrl}ort/`;
+  const mjs = `${ortBase}ort-wasm-simd-threaded.asyncify.mjs`;
+  const virtualWasmUrl = `${ortBase}ort-wasm-simd-threaded.asyncify.wasm`;
+
+  const store = typeof caches !== "undefined" ? await caches.open("ytclean-pwa-v1") : null;
+  let bytes: Uint8Array | null = null;
+  if (store) {
+    const hit = await store.match(virtualWasmUrl);
+    if (hit) {
+      bytes = new Uint8Array(await hit.arrayBuffer());
+    }
+  }
+
+  if (!bytes) {
+    const [r0, r1] = await Promise.all([
+      fetch(`${virtualWasmUrl}.part0`),
+      fetch(`${virtualWasmUrl}.part1`),
+    ]);
+    if (!r0.ok || !r1.ok) {
+      throw new Error("Failed to load WebGPU WASM runtime chunks.");
+    }
+    const [b0, b1] = await Promise.all([
+      r0.arrayBuffer().then((b) => new Uint8Array(b)),
+      r1.arrayBuffer().then((b) => new Uint8Array(b)),
+    ]);
+    bytes = new Uint8Array(b0.length + b1.length);
+    bytes.set(b0, 0);
+    bytes.set(b1, b0.length);
+    if (store) {
+      const copy = new Uint8Array(bytes);
+      await store
+        .put(
+          virtualWasmUrl,
+          new Response(copy, { headers: { "Content-Type": "application/wasm" } })
+        )
+        .catch(() => {});
+    }
+  }
+
+  const blobUrl = URL.createObjectURL(
+    new Blob([bytes.buffer as ArrayBuffer], { type: "application/wasm" })
+  );
+  return {
+    mjs,
+    wasm: blobUrl,
+    revoke: () => URL.revokeObjectURL(blobUrl),
+  };
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
@@ -122,26 +174,38 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === "separate") {
       const t0 = performance.now();
-      const wasmPaths = `${msg.baseUrl}ort/`;
+      const wasmPrefix = `${msg.baseUrl}ort/`;
       const useWebGpu = msg.model === "tiger" && (await hasWebGpuAdapter());
       let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
 
-      const runSeparate = (device: "webgpu" | "wasm") =>
-        separate(msg.channelData, {
-          sampleRate: msg.sampleRate,
-          model: msg.model,
-          device,
-          wasmPaths,
-          progress: ({ chunk, totalChunks }) => {
-            const pct = 22 + Math.round((chunk / Math.max(1, totalChunks)) * 64);
-            self.postMessage({
-              type: "progress",
-              id: msg.id,
-              pct,
-              detail: `Separating chunk ${chunk}/${totalChunks} (${msg.model.toUpperCase()} · ${device.toUpperCase()})...`,
-            });
-          },
-        });
+      const runSeparate = async (device: "webgpu" | "wasm") => {
+        let resolvedWasmPaths: string | { mjs: string; wasm: string } = wasmPrefix;
+        let revokeBlob: (() => void) | null = null;
+        if (device === "webgpu") {
+          const wg = await resolveWebGpuWasmPaths(msg.baseUrl);
+          resolvedWasmPaths = { mjs: wg.mjs, wasm: wg.wasm };
+          revokeBlob = wg.revoke;
+        }
+        try {
+          return await separate(msg.channelData, {
+            sampleRate: msg.sampleRate,
+            model: msg.model,
+            device,
+            wasmPaths: resolvedWasmPaths,
+            progress: ({ chunk, totalChunks }) => {
+              const pct = 22 + Math.round((chunk / Math.max(1, totalChunks)) * 64);
+              self.postMessage({
+                type: "progress",
+                id: msg.id,
+                pct,
+                detail: `Separating chunk ${chunk}/${totalChunks} (${msg.model.toUpperCase()} · ${device.toUpperCase()})...`,
+              });
+            },
+          });
+        } finally {
+          revokeBlob?.();
+        }
+      };
 
       let sepResult;
       try {
