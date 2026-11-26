@@ -8,4 +8,4 @@ pydantic-settings>=2.5.0
 python-multipart>=0.0.12
 qrcode[pil]>=8.0
 uvicorn[standard]>=0.32.0
-yt-dlp[default,deno]>=2026.1.0
+yt-dlp[default,deno,curl-cffi]>=2026.1.0

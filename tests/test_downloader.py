@@ -110,3 +110,50 @@ def test_extract_youtube_video_id_and_oembed_probe(monkeypatch) -> None:
     assert entries[0].title == "Crazy Computer Science Concepts"
     assert entries[0].channel == "Lattice"
     assert entries[0].duration_sec == 468.0
+
+
+def test_download_video_single_pass_and_cloud_error_details(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+
+    calls: list[dict] = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            calls.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            assert download is True
+            out = tmp_path / "Nu8wLR4QqSE_720p.mp4"
+            out.write_bytes(b"mp4")
+            return {
+                "id": "Nu8wLR4QqSE",
+                "title": "Test Title",
+                "uploader": "Test Chan",
+                "duration": 100.0,
+                "requested_downloads": [{"filepath": str(out)}],
+            }
+
+    fake_yt_dlp = types.ModuleType("yt_dlp")
+    fake_yt_dlp.YoutubeDL = FakeYDL
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt_dlp)
+    monkeypatch.setenv("YTDLP_PROXY", "http://127.0.0.1:8888")
+
+    progress_events: list[tuple[float, str]] = []
+    res = downloader._download_video_sync(
+        url="https://youtu.be/Nu8wLR4QqSE",
+        video_id="",
+        resolution="720p",
+        cache_dir=tmp_path,
+        progress_cb=lambda p, d: progress_events.append((p, d)),
+    )
+    assert len(calls) == 1
+    assert calls[0]["proxy"] == "http://127.0.0.1:8888"
+    assert res.video_id == "Nu8wLR4QqSE"
+    assert any("Resolving video streams" in d for _, d in progress_events)

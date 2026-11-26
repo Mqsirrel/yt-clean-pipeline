@@ -120,7 +120,7 @@ def _friendly_yt_error(exc: Exception) -> str:
     msg = str(exc)
     lower = msg.lower()
     cookie_tag = f"cookies_file={'active' if _valid_cookie_file() else 'none'}"
-    short_raw = msg.strip().splitlines()[-1][:220] if msg.strip() else ""
+    short_raw = msg.strip().splitlines()[-1][:480] if msg.strip() else ""
     if (
         "sign in to confirm you" in lower
         or "not a bot" in lower
@@ -354,8 +354,29 @@ def _download_video_sync(
         elif status == "finished" and progress_cb:
             progress_cb(99.0, "Merging video & audio streams...")
 
-    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id or "video")
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", video_id or _extract_youtube_video_id(url) or "video")
+    if not video_id and safe_id != "video":
+        cached_pre = _find_cached_file(cache_dir, safe_id, resolution)
+        if cached_pre is not None:
+            if progress_cb:
+                progress_cb(100.0, "Using cached source video")
+            return DownloadedMedia(
+                video_path=cached_pre,
+                video_id=safe_id,
+                title="",
+                channel="",
+                duration_sec=0.0,
+                thumbnail_url="",
+            )
+
     outtmpl = str(cache_dir / f"{safe_id}_{resolution}.%(ext)s")
+
+    _check_cancel()
+    import yt_dlp
+
+    def _reject_live(info: dict, *, incomplete: bool = False) -> None:
+        if info.get("is_live") or info.get("live_status") == "is_live":
+            raise RuntimeError("Active livestreams are not supported.")
 
     ydl_opts: dict = {
         "format": _format_selector(resolution),
@@ -364,45 +385,34 @@ def _download_video_sync(
         "quiet": True,
         "no_warnings": True,
         "progress_hooks": [_hook],
+        "match_filter": _reject_live,
         "concurrent_fragment_downloads": 4,
         "retries": 3,
         "fragment_retries": 3,
+        "socket_timeout": 20,
         "writesubtitles": False,
         "embedsubtitles": False,
         "postprocessors": [],
     }
     if resolution != "audio_only":
         ydl_opts["merge_output_format"] = "mp4/mkv"
+    proxy = os.environ.get("YTDLP_PROXY", "").strip()
+    if proxy:
+        ydl_opts["proxy"] = proxy
+    if CLOUD_MODE:
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+
+            ydl_opts["impersonate"] = ImpersonateTarget("chrome")
+        except Exception:
+            pass
     _apply_cookie_opts(ydl_opts, cookies_browser)
 
-    _check_cancel()
-    import yt_dlp
-
     try:
+        if progress_cb:
+            progress_cb(3.0, "Resolving video streams...")
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if not info:
-                    raise RuntimeError("Could not retrieve video metadata.")
-                if info.get("is_live") or info.get("live_status") == "is_live":
-                    raise RuntimeError("Active livestreams are not supported.")
-
-                real_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(info.get("id") or safe_id))
-                ydl.params["outtmpl"]["default"] = str(
-                    cache_dir / f"{real_id}_{resolution}.%(ext)s"
-                )
-                cached_real = _find_cached_file(cache_dir, real_id, resolution)
-                if cached_real is not None:
-                    return DownloadedMedia(
-                        video_path=cached_real,
-                        video_id=real_id,
-                        title=str(info.get("title") or ""),
-                        channel=str(info.get("uploader") or info.get("channel") or ""),
-                        duration_sec=float(info.get("duration") or 0.0),
-                        thumbnail_url=_best_thumbnail(info),
-                    )
-
-                _check_cancel()
                 info = ydl.extract_info(url, download=True)
         except Exception as primary_exc:
             if not CLOUD_MODE or isinstance(primary_exc, DownloadCancelled):
@@ -412,15 +422,24 @@ def _download_video_sync(
                 "failed to extract any player response" in lower_err
                 or "the page needs to be reloaded" in lower_err
                 or "requested format is not available" in lower_err
+                or "sign in" in lower_err
+                or "not a bot" in lower_err
             ):
                 raise
             logger.warning("Primary cloud download attempt failed (%s); retrying with android_vr client", primary_exc)
-            fallback_opts = {k: v for k, v in ydl_opts.items() if k not in ("cookiefile", "cookiesfrombrowser")}
+            if progress_cb:
+                progress_cb(5.0, "Retrying mobile stream extraction...")
+            fallback_opts = {k: v for k, v in ydl_opts.items() if k not in ("cookiefile", "cookiesfrombrowser", "impersonate")}
             fallback_opts["extractor_args"] = {"youtube": {"player_client": ["android_vr"]}}
-            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+            try:
+                with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            except Exception as fallback_exc:
+                raise RuntimeError(f"{primary_exc} | android_vr fallback: {fallback_exc}") from fallback_exc
 
         _check_cancel()
+        if not info:
+            raise RuntimeError("Could not retrieve video metadata.")
 
         real_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(info.get("id") or safe_id))
         filepath = None
@@ -429,6 +448,8 @@ def _download_video_sync(
             filepath = Path(requested[0]["filepath"])
         if filepath is None or not filepath.is_file():
             filepath = _find_cached_file(cache_dir, real_id, resolution)
+        if filepath is None or not filepath.is_file():
+            filepath = _find_cached_file(cache_dir, safe_id, resolution)
         if filepath is None or not filepath.is_file():
             raise RuntimeError("yt-dlp finished but output file was not found.")
 
