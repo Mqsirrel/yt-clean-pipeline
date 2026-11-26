@@ -1,0 +1,16 @@
+spaces
+gradio>=5.0.0
+torch
+torchaudio
+audio-separator[gpu]
+soundfile
+numpy
+pyyaml
+ml-collections
+einops
+spafe>=0.3.2
+httpx
+rotary-embedding-torch
+huggingface_hub
+safetensors
+git+https://github.com/JusperLee/Dynamic-Band-Splitting.git

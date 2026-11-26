@@ -7,5 +7,9 @@ output/
 vendor/msst/
 frontend/node_modules/
 frontend/dist/
+pwa/node_modules/
+pwa/dist/
+pwa/public/ort/
+*.tsbuildinfo
 .env
 *.log

@@ -1,0 +1,125 @@
+"""Unit tests for hf-space/app.py helpers and Gradio endpoint logic."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import soundfile as sf
+
+HF_APP_PATH = Path(__file__).resolve().parent.parent / "hf-space" / "app.py"
+
+
+def _ensure_gradio_stub() -> None:
+    if "gradio" in sys.modules or importlib.util.find_spec("gradio") is not None:
+        return
+
+    class _Error(Exception):
+        pass
+
+    class _DummyCtx:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def click(self, *args, **kwargs):
+            return None
+
+    gr_stub = types.ModuleType("gradio")
+    gr_stub.Error = _Error  # type: ignore[attr-defined]
+    gr_stub.Blocks = _DummyCtx  # type: ignore[attr-defined]
+    gr_stub.Row = _DummyCtx  # type: ignore[attr-defined]
+    gr_stub.Column = _DummyCtx  # type: ignore[attr-defined]
+    for name in ("Markdown", "File", "Dropdown", "Slider", "Checkbox", "Button", "Audio", "Textbox"):
+        setattr(gr_stub, name, _DummyCtx)
+    sys.modules["gradio"] = gr_stub
+
+
+def _load_hf_app():
+    _ensure_gradio_stub()
+    spec = importlib.util.spec_from_file_location("hf_space_app", HF_APP_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["hf_space_app"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_select_preset_spec_and_mix_stems() -> None:
+    app = _load_hf_app()
+
+    assert app.select_preset_spec("speech_sfx")["mode"] == "bandit"
+    assert app.select_preset_spec("speech_sfx_turbo")["mode"] == "dbs_tiger"
+    assert app.select_preset_spec("speech_only")["mode"] == "roformer"
+
+    speech = np.array([[0.8, -0.8], [0.5, -0.5]], dtype=np.float32)
+    effects = np.array([[0.6, -0.6], [0.2, -0.2]], dtype=np.float32)
+    mixed = app.mix_stems(speech, effects, sfx_gain=1.0)
+    assert mixed.dtype == np.float32
+    assert float(np.max(np.abs(mixed))) <= 0.98
+
+    quiet = app.mix_stems(speech * 0.1, effects, sfx_gain=0.0)
+    assert np.allclose(quiet, speech * 0.1)
+
+
+def test_parse_mean_volume_and_compute_gain_db(tmp_path: Path) -> None:
+    app = _load_hf_app()
+    assert app.parse_mean_volume_db("[Parsed_volumedetect] mean_volume: -24.5 dB") == -24.5
+    assert app.parse_mean_volume_db("no volume info") is None
+
+    dummy = tmp_path / "x.flac"
+    dummy.write_bytes(b"fLaC")
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            ["ffmpeg"], 0, "", "[Parsed_volumedetect_0] mean_volume: -26.0 dB\n"
+        ),
+    ):
+        assert app.compute_gain_db(dummy) == 8.0
+
+    with patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            ["ffmpeg"], 0, "", "[Parsed_volumedetect_0] mean_volume: -45.0 dB\n"
+        ),
+    ):
+        assert app.compute_gain_db(dummy) == 12.0
+
+
+def test_decode_encode_and_separate_mocked(tmp_path: Path) -> None:
+    app = _load_hf_app()
+    sr = 44100
+    t = np.linspace(0, 0.5, int(sr * 0.5), endpoint=False, dtype=np.float32)
+    stereo = np.stack([0.2 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 220 * t)], axis=1)
+    src_wav = tmp_path / "input.wav"
+    sf.write(src_wav, stereo, sr)
+
+    def fake_sep_gpu(in_flac: str, out_flac: str, preset: str, sfx_gain: float) -> tuple[str, str]:
+        data, rate = sf.read(in_flac, dtype="float32")
+        sf.write(out_flac, data, rate, format="FLAC", subtype="PCM_24")
+        return "model_bandit_plus_dnr_sdr_11.47.chpt", "NVIDIA H200"
+
+    with patch.object(app, "_separate_on_gpu", side_effect=fake_sep_gpu):
+        out_m4a_str, meta_json = app.separate(
+            str(src_wav), preset="speech_sfx", sfx_gain=1.0, loudnorm=True
+        )
+
+    out_m4a = Path(out_m4a_str)
+    assert out_m4a.is_file()
+    assert out_m4a.suffix == ".m4a"
+    assert out_m4a.stat().st_size > 1000
+    meta = json.loads(meta_json)
+    assert meta["gpu_name"] == "NVIDIA H200"
+    assert meta["preset"] == "speech_sfx"
+    assert meta["model_used"] == "model_bandit_plus_dnr_sdr_11.47.chpt"

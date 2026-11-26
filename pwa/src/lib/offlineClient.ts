@@ -1,0 +1,165 @@
+import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+
+export interface OfflineSeparateResult {
+  channelData: Float32Array[];
+  sampleRate: number;
+  modelUsed: string;
+  backendUsed: "webgpu" | "wasm";
+  elapsedSec: number;
+}
+
+class OfflineSeparatorClient {
+  private worker: Worker | null = null;
+  private counter = 0;
+
+  private ensureWorker(): Worker {
+    if (!this.worker) {
+      this.worker = new Worker(
+        new URL("../workers/separator.worker.ts", import.meta.url),
+        { type: "module" }
+      );
+    }
+    return this.worker;
+  }
+
+  private getBaseUrl(): string {
+    return new URL("./", window.location.href).href;
+  }
+
+  async checkCache(): Promise<CacheCheckResult> {
+    const worker = this.ensureWorker();
+    return new Promise((resolve, reject) => {
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data?.type === "cache_status") {
+          cleanup();
+          resolve(ev.data.status as CacheCheckResult);
+        } else if (ev.data?.type === "error" && !ev.data?.id) {
+          cleanup();
+          reject(new Error(ev.data.message));
+        }
+      };
+      const onErr = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Worker error"));
+      };
+      const cleanup = () => {
+        worker.removeEventListener("message", onMsg);
+        worker.removeEventListener("error", onErr);
+      };
+      worker.addEventListener("message", onMsg);
+      worker.addEventListener("error", onErr);
+      worker.postMessage({ type: "check_cache" });
+    });
+  }
+
+  async prefetch(
+    model: OfflineModelId,
+    onProgress?: (loaded: number, total: number | null) => void
+  ): Promise<CacheCheckResult> {
+    const worker = this.ensureWorker();
+    return new Promise((resolve, reject) => {
+      let latestStatus: CacheCheckResult | null = null;
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data;
+        if (d?.type === "prefetch_progress" && d.model === model) {
+          onProgress?.(d.loaded, d.total);
+        } else if (d?.type === "cache_status") {
+          latestStatus = d.status as CacheCheckResult;
+          cleanup();
+          resolve(latestStatus);
+        } else if (d?.type === "error" && !d?.id) {
+          cleanup();
+          reject(new Error(d.message));
+        }
+      };
+      const onErr = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Prefetch worker error"));
+      };
+      const cleanup = () => {
+        worker.removeEventListener("message", onMsg);
+        worker.removeEventListener("error", onErr);
+      };
+      worker.addEventListener("message", onMsg);
+      worker.addEventListener("error", onErr);
+      worker.postMessage({ type: "prefetch", model });
+    });
+  }
+
+  async separate(params: {
+    channelData: Float32Array[];
+    sampleRate: number;
+    model: OfflineModelId;
+    preset: "speech_sfx" | "speech_only";
+    sfxGain: number;
+    loudnorm: boolean;
+    onProgress?: (pct: number, detail: string) => void;
+    signal?: AbortSignal;
+  }): Promise<OfflineSeparateResult> {
+    if (params.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
+
+    const worker = this.ensureWorker();
+    const id = `sep_${++this.counter}`;
+    const copies = params.channelData.map((c) => new Float32Array(c));
+    const transfers = copies.map((c) => c.buffer);
+
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        cleanup();
+        this.worker?.terminate();
+        this.worker = null;
+        reject(new Error("Cancelled"));
+      };
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data;
+        if (d?.id !== id) return;
+        if (d.type === "progress") {
+          params.onProgress?.(d.pct, d.detail);
+        } else if (d.type === "done") {
+          cleanup();
+          resolve({
+            channelData: d.channelData,
+            sampleRate: d.sampleRate,
+            modelUsed: d.modelUsed,
+            backendUsed: d.backendUsed,
+            elapsedSec: d.elapsedSec,
+          });
+        } else if (d.type === "error") {
+          cleanup();
+          reject(new Error(d.message || "Offline separation failed"));
+        }
+      };
+      const onErr = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Worker crashed"));
+      };
+      const cleanup = () => {
+        params.signal?.removeEventListener("abort", onAbort);
+        worker.removeEventListener("message", onMsg);
+        worker.removeEventListener("error", onErr);
+      };
+      params.signal?.addEventListener("abort", onAbort, { once: true });
+      worker.addEventListener("message", onMsg);
+      worker.addEventListener("error", onErr);
+
+      worker.postMessage(
+        {
+          type: "separate",
+          id,
+          channelData: copies,
+          sampleRate: params.sampleRate,
+          model: params.model,
+          preset: params.preset,
+          sfxGain: params.sfxGain,
+          loudnorm: params.loudnorm,
+          baseUrl: this.getBaseUrl(),
+        },
+        transfers
+      );
+    });
+  }
+}
+
+export const offlineClient = new OfflineSeparatorClient();
