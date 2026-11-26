@@ -3,11 +3,24 @@ import type { CacheCheckResult, OfflineModelId } from "../workers/separator.work
 export const MODEL_CACHE_NAME = "audio-neural";
 export const PWA_CACHE_NAME = "ytclean-pwa-v1";
 
+export const MODEL_FILES: Record<OfflineModelId, string> = {
+  mrx: "mrx.int8.onnx",
+  tiger: "tiger.int8.onnx",
+};
+
 export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
   mrx: "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
   tiger:
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
 };
+
+export function getSameOriginModelUrl(model: OfflineModelId, baseUrl?: string): string {
+  const base =
+    baseUrl ??
+    (typeof window !== "undefined" ? new URL("./", window.location.href).href : "https://localhost/");
+  const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+  return `${normalizedBase}models/${model}/${MODEL_FILES[model]}`;
+}
 
 export async function detectWebGpuMainThread(): Promise<boolean> {
   try {
@@ -30,20 +43,22 @@ export async function detectWebGpuMainThread(): Promise<boolean> {
   }
 }
 
-export async function checkOfflineCacheStatus(): Promise<CacheCheckResult> {
+export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCheckResult> {
   const webgpu = await detectWebGpuMainThread();
   if (typeof caches === "undefined") {
     return { mrx: false, tiger: false, webgpu };
   }
   try {
     const store = await caches.open(MODEL_CACHE_NAME);
-    const [mrxHit, tigerHit] = await Promise.all([
+    const [mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+      store.match(getSameOriginModelUrl("mrx", baseUrl)),
       store.match(OFFLINE_MODEL_URLS.mrx),
+      store.match(getSameOriginModelUrl("tiger", baseUrl)),
       store.match(OFFLINE_MODEL_URLS.tiger),
     ]);
     return {
-      mrx: Boolean(mrxHit),
-      tiger: Boolean(tigerHit),
+      mrx: Boolean(mrxSame || mrxHosted),
+      tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
     };
   } catch {
@@ -140,8 +155,8 @@ async function cacheSplitWebGpuWasm(pwaStore: Cache, baseUrl: string): Promise<v
 }
 
 /**
- * Download and store both the neural separation model and the ONNX WASM runtime
- * directly on the main thread so Airplane Mode works on iPhone PWAs.
+ * Download and store both the neural separation model (via same-origin /models/ proxy)
+ * and the ONNX WASM runtime directly on the main thread so Airplane Mode works on iPhone PWAs.
  */
 export async function prefetchOfflineBundle(
   model: OfflineModelId,
@@ -158,12 +173,22 @@ export async function prefetchOfflineBundle(
   }
 
   onProgress?.(2);
-  const modelUrl = OFFLINE_MODEL_URLS[model];
+  const baseUrl = new URL("./", window.location.href).href;
+  const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
   const modelStore = await caches.open(MODEL_CACHE_NAME);
-  const existingModel = await modelStore.match(modelUrl);
+  const existingModel = await modelStore.match(sameOriginUrl);
 
   if (!existingModel) {
-    const res = await fetch(modelUrl, { mode: "cors", credentials: "omit" });
+    let res = await fetch(sameOriginUrl, { mode: "same-origin", cache: "no-store" });
+    const ct = res.headers.get("content-type") || "";
+    // Fallback for local vite preview when Cloudflare Worker proxy isn't active
+    if (!res.ok || ct.includes("text/html")) {
+      res = await fetch(OFFLINE_MODEL_URLS[model], {
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+      });
+    }
     if (!res.ok) {
       throw new Error(`Model download failed (${res.status})`);
     }
@@ -173,11 +198,10 @@ export async function prefetchOfflineBundle(
         onProgress?.(pct);
       }
     });
-    await putCleanResponseInCache(modelStore, modelUrl, blob, "application/octet-stream");
+    await putCleanResponseInCache(modelStore, sameOriginUrl, blob, "application/octet-stream");
   }
   onProgress?.(78);
 
-  const baseUrl = new URL("./", window.location.href).href;
   const pwaStore = await caches.open(PWA_CACHE_NAME);
   await Promise.all([
     cacheRuntimeAsset(pwaStore, `${baseUrl}ort/ort-wasm-simd-threaded.mjs`, "text/javascript"),
@@ -198,5 +222,5 @@ export async function prefetchOfflineBundle(
   }
   onProgress?.(100);
 
-  return checkOfflineCacheStatus();
+  return checkOfflineCacheStatus(baseUrl);
 }

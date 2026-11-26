@@ -102,8 +102,7 @@ class OfflineSeparatorClient {
 
     const worker = this.ensureWorker();
     const id = `sep_${++this.counter}`;
-    const copies = params.channelData.map((c) => new Float32Array(c));
-    const transfers = copies.map((c) => c.buffer);
+    const transfers = params.channelData.map((c) => c.buffer);
 
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -148,7 +147,7 @@ class OfflineSeparatorClient {
         {
           type: "separate",
           id,
-          channelData: copies,
+          channelData: params.channelData,
           sampleRate: params.sampleRate,
           model: params.model,
           preset: params.preset,

@@ -11,7 +11,6 @@ import {
   Music,
   Settings,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Upload,
   VolumeX,
@@ -270,7 +269,10 @@ export default function App() {
       });
       setCacheStatus(next);
     } catch (err) {
-      setPrefetchError(humanizeErrorMessage(err, lang));
+      const msg = err instanceof Error ? err.message : "";
+      setPrefetchError(
+        msg.toLowerCase().includes("private") ? msg : t.prefetchFailedMsg
+      );
     } finally {
       setPrefetchState({ model: null, pct: 0 });
     }
@@ -621,10 +623,13 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl space-y-5 px-4 pt-6">
-        <h1 className="font-serif-editorial px-1 text-2xl font-semibold tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
-          {t.headline}
-        </h1>
+      <main className="mx-auto max-w-xl space-y-6 px-4 pt-6 sm:pt-8">
+        <section className="space-y-1.5 px-1">
+          <h1 className="font-serif-editorial text-2xl font-semibold leading-snug tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
+            {t.headline}
+          </h1>
+          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">{t.subtitle}</p>
+        </section>
 
         {/* Main Workspace Card */}
         <section
@@ -792,12 +797,12 @@ export default function App() {
                   </div>
 
                   {stagedPlan && (
-                    <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
                       <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
                         {stagedPlan.target === "cloud" ? (
                           <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
                         ) : (
-                          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
                         )}
                         <span>{stagedPlan.summaryNote}</span>
                       </span>
@@ -1026,9 +1031,8 @@ export default function App() {
                   type="button"
                   disabled={Boolean(stagedPlan?.blockedOffline)}
                   onClick={() => void startProcessing(false)}
-                  className="inline-flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
+                  className="inline-flex min-h-[54px] w-full items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
                 >
-                  <Sparkles className="h-5 w-5" />
                   {t.removeMusic}
                 </button>
               )}

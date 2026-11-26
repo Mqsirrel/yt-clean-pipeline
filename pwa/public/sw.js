@@ -65,6 +65,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes("/gradio_api/")) return;
+  if (url.pathname.startsWith("/models/")) return;
 
   if (url.pathname.endsWith("/ort/ort-wasm-simd-threaded.asyncify.wasm")) {
     event.respondWith(serveSplitWasm(req));

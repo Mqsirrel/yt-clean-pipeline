@@ -169,18 +169,40 @@ export async function decodeAudioToPcm(
       }
 
       if (totalFrames > 0) {
-        const channelData = Array.from({ length: channels }, () => new Float32Array(totalFrames));
+        const durSec = info.durationSec || totalFrames / sampleRate;
+        const downmixMono = durSec > 180 && channels > 1;
+        const outChannels = downmixMono ? 1 : channels;
+        const channelData = Array.from(
+          { length: outChannels },
+          () => new Float32Array(totalFrames)
+        );
         let offset = 0;
-        for (const buf of chunks) {
-          for (let ch = 0; ch < channels; ch++) {
-            channelData[ch].set(buf.getChannelData(ch), offset);
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const buf = chunks[idx];
+          if (downmixMono) {
+            const dst = channelData[0];
+            dst.fill(0, offset, offset + buf.length);
+            const scale = 1 / channels;
+            for (let ch = 0; ch < channels; ch++) {
+              const src = buf.getChannelData(ch);
+              for (let i = 0; i < buf.length; i++) {
+                dst[offset + i] += src[i] * scale;
+              }
+            }
+          } else {
+            for (let ch = 0; ch < channels; ch++) {
+              channelData[ch].set(buf.getChannelData(ch), offset);
+            }
           }
           offset += buf.length;
+          // Release AudioBuffer reference immediately to keep iPhone Safari memory low
+          (chunks as (AudioBuffer | null)[])[idx] = null;
         }
+        chunks.length = 0;
         return {
           channelData,
           sampleRate,
-          durationSec: info.durationSec || totalFrames / sampleRate,
+          durationSec: durSec,
           hasVideo: info.hasVideo,
         };
       }
@@ -196,14 +218,28 @@ export async function decodeAudioToPcm(
   const ctx = new AudioCtx();
   try {
     const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
+    const durSec = info.durationSec || decoded.duration;
+    const downmixMono = durSec > 180 && decoded.numberOfChannels > 1;
     const channelData: Float32Array[] = [];
-    for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
-      channelData.push(new Float32Array(decoded.getChannelData(ch)));
+    if (downmixMono) {
+      const mono = new Float32Array(decoded.length);
+      const scale = 1 / decoded.numberOfChannels;
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        const src = decoded.getChannelData(ch);
+        for (let i = 0; i < decoded.length; i++) {
+          mono[i] += src[i] * scale;
+        }
+      }
+      channelData.push(mono);
+    } else {
+      for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+        channelData.push(new Float32Array(decoded.getChannelData(ch)));
+      }
     }
     return {
       channelData,
       sampleRate: decoded.sampleRate,
-      durationSec: info.durationSec || decoded.duration,
+      durationSec: durSec,
       hasVideo: info.hasVideo,
     };
   } finally {

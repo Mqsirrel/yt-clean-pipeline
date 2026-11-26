@@ -217,6 +217,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             sampleRate: msg.sampleRate,
             model: msg.model,
             device,
+            weights: `${msg.baseUrl}models/`,
             wasmPaths: resolvedWasmPaths,
             progress: ({ chunk, totalChunks }) => {
               const pct = 22 + Math.round((chunk / Math.max(1, totalChunks)) * 64);

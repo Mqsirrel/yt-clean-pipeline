@@ -1,7 +1,9 @@
 {
   "name": "yt-clean",
+  "main": "./worker.ts",
   "compatibility_date": "2026-11-26",
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "binding": "ASSETS"
   }
 }

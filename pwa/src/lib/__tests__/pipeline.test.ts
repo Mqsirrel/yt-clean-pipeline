@@ -11,7 +11,11 @@ import {
   pickRecommendedOfflineModel,
   resolveProcessingPlan,
 } from "../smartRouter.ts";
-import { downloadResponseToBlob, putCleanResponseInCache } from "../offlineCache.ts";
+import {
+  downloadResponseToBlob,
+  getSameOriginModelUrl,
+  putCleanResponseInCache,
+} from "../offlineCache.ts";
 
 describe("audioMath", () => {
   it("mixes speech + sfx with gain and applies peak limiting", () => {
@@ -331,5 +335,14 @@ describe("offlineCache WebKit-safe helpers", () => {
     expect(cachedResp.redirected).toBe(false);
     expect(cachedResp.headers.get("Content-Type")).toBe("application/octet-stream");
     expect(cachedResp.headers.get("Content-Length")).toBe("4");
+  });
+
+  it("builds same-origin model paths matching @audio/neural-separate weights layout", () => {
+    expect(getSameOriginModelUrl("mrx", "https://yt-clean.mqrin.workers.dev/")).toBe(
+      "https://yt-clean.mqrin.workers.dev/models/mrx/mrx.int8.onnx"
+    );
+    expect(getSameOriginModelUrl("tiger", "https://yt-clean.mqrin.workers.dev")).toBe(
+      "https://yt-clean.mqrin.workers.dev/models/tiger/tiger.int8.onnx"
+    );
   });
 });

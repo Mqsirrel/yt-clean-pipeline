@@ -25,6 +25,7 @@ export interface Messages {
   toggleThemeAria: string;
   settingsAria: string;
   headline: string;
+  subtitle: string;
   yourClip: string;
   change: string;
   audioOrVideo: string;
@@ -89,6 +90,7 @@ export interface Messages {
   offlineMode: string;
   saveForOffline: (size: string) => string;
   savingProgress: (pct: number) => string;
+  prefetchFailedMsg: string;
   reconnectToDownload: string;
   readyForAirplane: string;
   advancedModels: string;
@@ -133,6 +135,7 @@ export const MESSAGES: Record<Language, Messages> = {
     toggleThemeAria: "Toggle theme",
     settingsAria: "Settings",
     headline: "Remove music",
+    subtitle: "Original video quality stays untouched.",
     yourClip: "Clip",
     change: "Change",
     audioOrVideo: "Media",
@@ -197,6 +200,7 @@ export const MESSAGES: Record<Language, Messages> = {
     offlineMode: "Offline mode",
     saveForOffline: (size) => `Save for offline (${size})`,
     savingProgress: (pct) => `Saving (${pct}%)…`,
+    prefetchFailedMsg: "Download interrupted. Check connection and try again.",
     reconnectToDownload: "Connect to internet to download",
     readyForAirplane: "Ready for Airplane Mode",
     advancedModels: "Models",
@@ -239,6 +243,7 @@ export const MESSAGES: Record<Language, Messages> = {
     toggleThemeAria: "تبديل المظهر",
     settingsAria: "الإعدادات",
     headline: "إزالة الموسيقى",
+    subtitle: "تبقى جودة الفيديو الأصلية كما هي.",
     yourClip: "المقطع",
     change: "تغيير",
     audioOrVideo: "ملف",
@@ -303,6 +308,7 @@ export const MESSAGES: Record<Language, Messages> = {
     offlineMode: "بدون إنترنت",
     saveForOffline: (size) => `حفظ لوضع الطيران (${size})`,
     savingProgress: (pct) => `جارٍ الحفظ (${pct}%)…`,
+    prefetchFailedMsg: "انقطع التنزيل. تأكد من الاتصال وحاول مرة أخرى.",
     reconnectToDownload: "اتصل بالإنترنت للتنزيل",
     readyForAirplane: "جاهز لوضع الطيران",
     advancedModels: "النماذج",
