@@ -40,7 +40,8 @@ export interface RoutingInput {
 }
 
 /**
- * Pick the best local neural separation model for this phone's capabilities and cache state.
+ * Pick the best local neural separation model for speed vs quality and cache state.
+ * Note: MRX runs ~3x realtime on CPU; TIGER produces cleaner dialogue at higher compute cost.
  */
 export function pickRecommendedOfflineModel(
   cacheStatus: CacheCheckResult,
@@ -52,15 +53,12 @@ export function pickRecommendedOfflineModel(
     if (cacheStatus.mrx && !cacheStatus.tiger) return "mrx";
   }
 
-  if (quality === "high" || cacheStatus.webgpu) {
-    return "tiger";
-  }
-  return "mrx";
+  return quality === "high" ? "tiger" : "mrx";
 }
 
 /**
  * Automatically route a clip between on-device separation and optional Cloud boost
- * without forcing normal users to understand models or GPU backends.
+ * (strictly gated on hasCloudSpace).
  */
 export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   const {
@@ -82,12 +80,12 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
         : "speech_sfx_turbo";
 
   let target: "device" | "cloud";
-  if (mode === "device") {
+  if (!hasCloudSpace || mode === "device") {
     target = "device";
   } else if (mode === "cloud") {
     target = "cloud";
   } else {
-    if (!isOnline || !hasCloudSpace) {
+    if (!isOnline) {
       target = "device";
     } else if (durationSec > LONG_CLIP_THRESHOLD_SEC || quality === "high") {
       target = "cloud";
@@ -103,49 +101,33 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   let estimatedSec: number;
   if (target === "cloud") {
     estimatedSec = Math.max(8, Math.round(durationSec * 0.08 + 8));
-  } else if (fallbackOfflineModel === "tiger" && cacheStatus.webgpu) {
-    estimatedSec = Math.max(4, Math.round(durationSec * 0.18 + 3));
   } else if (fallbackOfflineModel === "mrx") {
-    estimatedSec = Math.max(5, Math.round(durationSec * 0.35 + 3));
+    estimatedSec = Math.max(4, Math.round(durationSec * 0.35 + 3));
+  } else if (cacheStatus.webgpu) {
+    estimatedSec = Math.max(6, Math.round(durationSec * 0.5 + 4));
   } else {
-    estimatedSec = Math.max(8, Math.round(durationSec * 0.8 + 4));
+    estimatedSec = Math.max(10, Math.round(durationSec * 1.4 + 5));
   }
 
   const isAr = lang === "ar";
   const humanEngineLabel =
     target === "cloud"
       ? isAr
-        ? "التسريع السحابي"
+        ? "سحابي"
         : "Cloud boost"
       : isAr
         ? "على الجهاز"
-        : "On-device";
+        : "On device";
 
   let summaryNote: string;
   if (blockedOffline) {
-    summaryNote = isAr
-      ? "محرك التشغيل بدون إنترنت غير محفوظ بعد"
-      : "Offline engine not saved yet";
+    summaryNote = isAr ? "بدون نت — نزّل المحرك من الإعدادات" : "Offline — download engine in Settings";
   } else if (target === "cloud") {
-    if (mode === "auto" && durationSec > LONG_CLIP_THRESHOLD_SEC) {
-      summaryNote = isAr
-        ? "فيديو طويل — سيتم استخدام التسريع السحابي"
-        : "Long video — using Cloud boost";
-    } else if (mode === "auto" && quality === "high") {
-      summaryNote = isAr
-        ? "أعلى جودة — سيتم استخدام التسريع السحابي"
-        : "Best quality — using Cloud boost";
-    } else {
-      summaryNote = isAr
-        ? "استخدام التسريع السحابي لسرعة أعلى"
-        : "Using Cloud boost for faster processing";
-    }
+    summaryNote = isAr ? "التسريع السحابي" : "Cloud boost";
   } else if (needsFirstTimeDownload) {
-    summaryNote = isAr
-      ? "يعمل بخصوصية على هاتفك (يُحفظ مرة واحدة بدون نت)"
-      : "Runs privately on your phone (caches once for offline)";
+    summaryNote = isAr ? "على جهازك · تنزيل مرة واحدة" : "On device · first-time download";
   } else {
-    summaryNote = isAr ? "يعمل بخصوصية على هاتفك" : "Runs privately on your phone";
+    summaryNote = isAr ? "على جهازك" : "On device";
   }
 
   return {
@@ -162,7 +144,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
 }
 
 /**
- * Translate internal worker/mediabunny progress messages into 3 calm steps + plain language.
+ * Translate internal worker/mediabunny progress messages into 3 short steps.
  */
 export function humanizeStageDetail(
   rawDetail: string,
@@ -183,7 +165,7 @@ export function humanizeStageDetail(
   ) {
     return {
       step: 3,
-      label: isAr ? "جارٍ حفظ الصوت النظيف داخل الفيديو…" : "Saving clean audio back to video…",
+      label: isAr ? "حفظ الفيديو…" : "Saving video…",
     };
   }
 
@@ -196,58 +178,56 @@ export function humanizeStageDetail(
   ) {
     return {
       step: 1,
-      label: isAr ? "جارٍ قراءة الفيديو…" : "Reading your video…",
+      label: isAr ? "قراءة الصوت…" : "Reading audio…",
     };
   }
 
   if (lower.includes("download") || lower.includes("caching") || lower.includes("cached after")) {
     return {
       step: 2,
-      label: isAr
-        ? "تجهيز المحرك للعمل بدون نت (لأول مرة فقط)…"
-        : "Preparing offline engine (one-time setup)…",
+      label: isAr ? "تنزيل المحرك (مرة واحدة)…" : "Downloading engine (once)…",
     };
   }
 
   if (lower.includes("upload") || lower.includes("waking") || lower.includes("sending audio")) {
     return {
       step: 2,
-      label: isAr ? "إرسال الصوت إلى التسريع السحابي…" : "Sending audio to Cloud boost…",
+      label: isAr ? "الرفع إلى السحابة…" : "Uploading to cloud…",
     };
   }
 
   return {
     step: 2,
-    label: isAr ? "جارٍ إزالة الموسيقى الخلفية…" : "Removing background music…",
+    label: isAr ? "إزالة الموسيقى…" : "Removing music…",
   };
 }
 
 /**
- * Normalize legacy or internal engine badges for calm library display.
+ * Normalize legacy or internal engine badges for compact library display.
  */
 export function formatEngineDisplay(rawEngine: string, lang: Language = "en"): string {
   const lower = (rawEngine || "").toLowerCase();
   const isAr = lang === "ar";
   if (lower.includes("zerogpu") || lower.includes("cloud") || lower.includes("hf") || lower.includes("سحاب")) {
-    return isAr ? "التسريع السحابي" : "Cloud boost";
+    return isAr ? "سحابي" : "Cloud";
   }
-  return isAr ? "على الجهاز" : "On-device";
+  return isAr ? "على الجهاز" : "On device";
 }
 
 /**
- * Normalize legacy preset strings to everyday language.
+ * Normalize legacy preset strings to short everyday labels.
  */
 export function formatPresetDisplay(rawPreset: string, lang: Language = "en"): string {
   const lower = (rawPreset || "").toLowerCase();
   const isAr = lang === "ar";
-  if ((lower.includes("only") && !lower.includes("sfx")) || lower.includes("البشري فقط")) {
-    return isAr ? "الصوت البشري فقط" : "Voice Only";
+  if ((lower.includes("only") && !lower.includes("sfx")) || lower.includes("فقط")) {
+    return isAr ? "صوت فقط" : "Voice only";
   }
-  return isAr ? "الصوت + المؤثرات" : "Voice + Sound Effects";
+  return isAr ? "صوت + مؤثرات" : "Voice + SFX";
 }
 
 /**
- * Format an ISO timestamp as a concise relative date for saved videos.
+ * Format an ISO timestamp as a concise relative date for saved files.
  */
 export function formatRelativeTime(
   isoDate: string,
@@ -272,7 +252,7 @@ export function formatRelativeTime(
 }
 
 /**
- * Convert technical exceptions into clear, actionable messages.
+ * Convert technical exceptions into clear, short messages.
  */
 export function humanizeErrorMessage(err: unknown, lang: Language = "en"): string {
   const raw = err instanceof Error ? err.message : String(err || "Something went wrong.");
@@ -280,29 +260,27 @@ export function humanizeErrorMessage(err: unknown, lang: Language = "en"): strin
   const isAr = lang === "ar";
 
   if (lower.includes("no audio track") || lower.includes("no primary audio")) {
-    return isAr
-      ? "يبدو أن هذا الملف لا يحتوي على مسار صوتي."
-      : "This file doesn't seem to have an audio track.";
+    return isAr ? "لا يوجد صوت في هذا الملف." : "No audio track found in this file.";
   }
   if (lower.includes("quota")) {
     return isAr
-      ? "التسريع السحابي المجاني مشغول حاليًا. يمكنك تشغيل المعالجة على جهازك بدلًا من ذلك."
-      : "Free Cloud boost is busy right now. You can run this directly on your phone instead.";
+      ? "الحد السحابي ممتلئ الآن. جرّب المعالجة على جهازك."
+      : "Cloud quota reached. Run on your device instead.";
   }
   if (lower.includes("hf ") || lower.includes("space") || lower.includes("sse stream")) {
     return isAr
-      ? "تعذر الاتصال بالتسريع السحابي حاليًا. تأكد من تشغيل مساحتك أو بدّل إلى المعالجة على الجهاز."
-      : "Couldn't reach Cloud boost right now. Make sure your Space URL is running or switch to on-device processing.";
+      ? "تعذر الاتصال بالسحابة. تأكد من الرابط أو عالج الملف على جهازك."
+      : "Could not reach Cloud Boost. Check settings or run on device.";
   }
   if (lower.includes("webcodecs") || lower.includes("aac/opus")) {
     return isAr
-      ? "تعذر على المتصفح حفظ الصوت داخل الفيديو. جرّب تحديث Safari أو اختيار ملف MP4 / MOV قياسي."
-      : "Your browser couldn't encode the clean audio back into video. Try updating iOS Safari or picking a standard MP4/MOV.";
+      ? "المتصفح لم يدعم حفظ الصوت داخل الفيديو. جرّب ملف MP4 أو MOV قياسي."
+      : "Browser could not encode audio to MP4. Try a standard MP4 or MOV file.";
   }
   if (lower.includes("failed to fetch") || lower.includes("networkerror")) {
     return isAr
-      ? "لا يوجد اتصال بالإنترنت لهذه الخطوة. تأكد من تفعيل الوضع بدون نت في الإعدادات."
-      : "No internet connection was available for that step. If you're offline, make sure Offline Mode is prepared in Settings.";
+      ? "لا يوجد اتصال بالإنترنت. للعمل بدون نت احفظ المحرك من الإعدادات أولًا."
+      : "No connection. Save Offline Mode in Settings before going offline.";
   }
   return raw;
 }

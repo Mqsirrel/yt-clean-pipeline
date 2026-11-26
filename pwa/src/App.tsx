@@ -37,6 +37,7 @@ import {
   remuxWithCleanPcm,
   type MediaInspection,
 } from "./lib/media.ts";
+import { checkOfflineCacheStatus, prefetchOfflineBundle } from "./lib/offlineCache.ts";
 import { offlineClient } from "./lib/offlineClient.ts";
 import {
   clearLibrary,
@@ -123,6 +124,8 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
 
+  const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
+
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
@@ -136,6 +139,7 @@ export default function App() {
     model: OfflineModelId | null;
     pct: number;
   }>({ model: null, pct: 0 });
+  const [prefetchError, setPrefetchError] = useState<string | null>(null);
 
   const [stagedClip, setStagedClip] = useState<StagedClip | null>(null);
   const [inspectingFile, setInspectingFile] = useState(false);
@@ -172,10 +176,10 @@ export default function App() {
 
   const refreshCacheStatus = useCallback(async () => {
     try {
-      const st = await offlineClient.checkCache();
+      const st = await checkOfflineCacheStatus();
       setCacheStatus(st);
     } catch {
-      // Ignore worker startup errors in restricted contexts
+      // Ignore cache API errors in restricted contexts
     }
   }, []);
 
@@ -258,16 +262,15 @@ export default function App() {
   };
 
   const handlePrefetch = async (model: OfflineModelId) => {
-    setErrorMsg(null);
+    setPrefetchError(null);
     setPrefetchState({ model, pct: 0 });
     try {
-      const next = await offlineClient.prefetch(model, (loaded, total) => {
-        const pct = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      const next = await prefetchOfflineBundle(model, (pct) => {
         setPrefetchState({ model, pct });
       });
       setCacheStatus(next);
     } catch (err) {
-      setErrorMsg(humanizeErrorMessage(err, lang));
+      setPrefetchError(humanizeErrorMessage(err, lang));
     } finally {
       setPrefetchState({ model: null, pct: 0 });
     }
@@ -304,11 +307,39 @@ export default function App() {
       preset,
       durationSec: stagedClip.info.durationSec,
       isOnline,
-      hasCloudSpace: Boolean(hfSpaceUrl),
+      hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
     });
-  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hfSpaceUrl, cacheStatus, lang]);
+  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
+
+  const fastQualityEstSec = useMemo(() => {
+    if (!stagedClip) return null;
+    return resolveProcessingPlan({
+      mode: processingPref,
+      quality: "balanced",
+      preset,
+      durationSec: stagedClip.info.durationSec,
+      isOnline,
+      hasCloudSpace: hasCloudBoost,
+      cacheStatus,
+      lang,
+    }).estimatedSec;
+  }, [stagedClip, processingPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
+
+  const bestQualityEstSec = useMemo(() => {
+    if (!stagedClip) return null;
+    return resolveProcessingPlan({
+      mode: processingPref,
+      quality: "high",
+      preset,
+      durationSec: stagedClip.info.durationSec,
+      isOnline,
+      hasCloudSpace: hasCloudBoost,
+      cacheStatus,
+      lang,
+    }).estimatedSec;
+  }, [stagedClip, processingPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
 
   const startProcessing = async (forceLocal = false) => {
     if (!stagedClip || processing) return;
@@ -319,12 +350,12 @@ export default function App() {
       preset,
       durationSec: info.durationSec,
       isOnline,
-      hasCloudSpace: Boolean(hfSpaceUrl),
+      hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
     });
 
-    if (plan.target === "cloud" && !hfSpaceUrl) {
+    if (plan.target === "cloud" && !hasCloudBoost) {
       setSettingsOpen(true);
       setErrorMsg(t.connectCloudError);
       return;
@@ -341,7 +372,7 @@ export default function App() {
     setProcessing(true);
     setProgressPct(5);
     setElapsedLive(0);
-    setStageDetail("Reading your video…");
+    setStageDetail("Reading audio…");
     setActiveTarget(plan.target);
 
     const controller = new AbortController();
@@ -371,9 +402,7 @@ export default function App() {
 
       setProgressPct(22);
       setStageDetail(
-        cacheStatus[modelToUse]
-          ? "Removing background music…"
-          : "Preparing offline engine (one-time setup)…"
+        cacheStatus[modelToUse] ? "Removing music…" : "Downloading engine (once)…"
       );
 
       const sepRes = await offlineClient.separate({
@@ -470,7 +499,7 @@ export default function App() {
         sizeBytes: outcome.remuxed.blob.size,
         durationSec: outcome.remuxed.durationSec,
         engine: outcome.engineLabel,
-        preset: preset === "speech_sfx" ? "Voice + Sound Effects" : "Voice Only",
+        preset: preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
         blob: outcome.remuxed.blob,
@@ -503,15 +532,19 @@ export default function App() {
       ? Math.max(1, Math.round((elapsedLive / progressPct) * (100 - progressPct)))
       : null;
 
-  const optionsSummary = [
-    processingPref === "auto"
-      ? t.summaryAuto
-      : processingPref === "device"
-        ? t.summaryDevice
-        : t.summaryCloud,
-    qualityPref === "high" ? t.summaryHighQuality : t.summaryBalanced,
-    loudnorm ? t.summaryEvenVolume : t.summaryOriginalVolume,
-  ].join(" · ");
+  const summaryParts: string[] = [];
+  if (hasCloudBoost) {
+    summaryParts.push(
+      processingPref === "auto"
+        ? t.summaryAuto
+        : processingPref === "device"
+          ? t.summaryDevice
+          : t.summaryCloud
+    );
+  }
+  summaryParts.push(qualityPref === "high" ? t.summaryHighQuality : t.summaryFast);
+  if (loudnorm) summaryParts.push(t.summaryNormalize);
+  const optionsSummary = summaryParts.join(" · ");
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] pb-[calc(3rem+env(safe-area-inset-bottom))] text-[var(--ink-primary)]">
@@ -588,14 +621,10 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl space-y-6 px-4 pt-6 sm:pt-8">
-        {/* Hero Headline */}
-        <section className="space-y-1.5 px-1">
-          <h1 className="font-serif-editorial text-2xl font-semibold leading-snug tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
-            {t.headline}
-          </h1>
-          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">{t.subtitle}</p>
-        </section>
+      <main className="mx-auto max-w-xl space-y-5 px-4 pt-6">
+        <h1 className="font-serif-editorial px-1 text-2xl font-semibold tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
+          {t.headline}
+        </h1>
 
         {/* Main Workspace Card */}
         <section
@@ -629,7 +658,7 @@ export default function App() {
           />
 
           {processing ? (
-            /* State C: Active Processing */
+            /* Active Processing */
             <div className="space-y-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -655,7 +684,6 @@ export default function App() {
                 </span>
               </div>
 
-              {/* 3-Step Indicator */}
               <div className="grid grid-cols-3 gap-2 pt-1">
                 {(
                   [
@@ -695,7 +723,6 @@ export default function App() {
                 })}
               </div>
 
-              {/* Progress Bar */}
               <div className="space-y-2">
                 <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                   <div
@@ -720,8 +747,7 @@ export default function App() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
-                <p className="text-xs text-[var(--ink-muted)]">{t.keepScreenOpen}</p>
+              <div className="flex justify-end border-t border-[var(--border-hairline)] pt-3">
                 <button
                   type="button"
                   onClick={() => abortRef.current?.abort()}
@@ -733,8 +759,8 @@ export default function App() {
               </div>
             </div>
           ) : (
-            /* State A (Pick File) or State B (Staged Clip Preview) */
-            <div className="space-y-5">
+            /* Pick File or Staged Clip */
+            <div className="space-y-4">
               {stagedClip ? (
                 <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
                   <div className="flex items-center justify-between gap-3">
@@ -766,7 +792,7 @@ export default function App() {
                   </div>
 
                   {stagedPlan && (
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
+                    <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
                       <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
                         {stagedPlan.target === "cloud" ? (
                           <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -782,83 +808,55 @@ export default function App() {
                       )}
                     </div>
                   )}
-
-                  {stagedClip.info.durationSec > 300 &&
-                    !hfSpaceUrl &&
-                    processingPref === "auto" && (
-                      <p className="mt-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
-                        {t.longVideoTipBefore}
-                        <button
-                          type="button"
-                          onClick={() => setSettingsOpen(true)}
-                          className="font-semibold text-[var(--accent)] underline underline-offset-2"
-                        >
-                          {t.settingsLink}
-                        </button>
-                        {t.longVideoTipAfter}
-                      </p>
-                    )}
                 </div>
               ) : (
-                <div className="space-y-3 text-center">
-                  <button
-                    type="button"
-                    disabled={inspectingFile}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex min-h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-60"
-                  >
-                    {inspectingFile ? (
-                      <>
-                        <Loader2 className="h-5 w-5 animate-spin" />
-                        {t.checkingVideo}
-                      </>
-                    ) : (
-                      <>
-                        <Upload className="h-5 w-5" />
-                        {t.chooseFile}
-                      </>
-                    )}
-                  </button>
-                  <p className="text-xs text-[var(--ink-muted)]">{t.formatsHint}</p>
-                </div>
+                <button
+                  type="button"
+                  disabled={inspectingFile}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex min-h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-60"
+                >
+                  {inspectingFile ? (
+                    <>
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                      {t.checkingVideo}
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="h-5 w-5" />
+                      {t.chooseFile}
+                    </>
+                  )}
+                </button>
               )}
 
-              {/* What should stay? */}
-              <div className="space-y-2">
-                <p className="text-xs font-medium text-[var(--ink-secondary)]">{t.whatShouldStay}</p>
-                <div className="grid grid-cols-2 gap-2 rounded-2xl bg-[var(--bg-subtle)] p-1">
-                  <button
-                    type="button"
-                    onClick={() => setPreset("speech_sfx")}
-                    className={`min-h-[46px] rounded-xl px-3 py-2 text-start transition ${
-                      preset === "speech_sfx"
-                        ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                    }`}
-                  >
-                    <p className="text-xs font-semibold">{t.voiceAndSfx}</p>
-                    <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                      {t.voiceAndSfxDesc}
-                    </p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreset("speech_only")}
-                    className={`min-h-[46px] rounded-xl px-3 py-2 text-start transition ${
-                      preset === "speech_only"
-                        ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                        : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                    }`}
-                  >
-                    <p className="text-xs font-semibold">{t.voiceOnly}</p>
-                    <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">
-                      {t.voiceOnlyDesc}
-                    </p>
-                  </button>
-                </div>
+              {/* Simple Preset Switcher */}
+              <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[var(--bg-subtle)] p-1">
+                <button
+                  type="button"
+                  onClick={() => setPreset("speech_sfx")}
+                  className={`min-h-[42px] rounded-xl px-3 text-xs font-semibold transition ${
+                    preset === "speech_sfx"
+                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {t.voiceAndSfx}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreset("speech_only")}
+                  className={`min-h-[42px] rounded-xl px-3 text-xs font-semibold transition ${
+                    preset === "speech_only"
+                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
+                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                  }`}
+                >
+                  {t.voiceOnly}
+                </button>
               </div>
 
-              {/* Collapsed Options Disclosure */}
+              {/* Self-Explanatory Options Drawer */}
               <div className="border-t border-[var(--border-hairline)] pt-3">
                 <button
                   type="button"
@@ -881,92 +879,97 @@ export default function App() {
                 </button>
 
                 {optionsOpen && (
-                  <div className="mt-3.5 space-y-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-                    {/* Processing Location */}
-                    <div className="space-y-2">
-                      <p className="text-xs font-medium text-[var(--ink-primary)]">
-                        {t.whereToProcess}
-                      </p>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        {(
-                          [
-                            {
-                              id: "auto" as const,
-                              title: t.autoTitle,
-                              desc: t.autoDesc,
-                            },
-                            {
-                              id: "device" as const,
-                              title: t.deviceTitle,
-                              desc: t.deviceDesc,
-                            },
-                            {
-                              id: "cloud" as const,
-                              title: t.cloudTitle,
-                              desc: t.cloudDesc,
-                            },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setProcessingPref(opt.id)}
-                            className={`rounded-xl border px-3 py-2 text-start transition ${
-                              processingPref === opt.id
-                                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                                : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
-                            }`}
-                          >
-                            <p className="text-xs font-semibold text-[var(--ink-primary)]">
-                              {opt.title}
-                            </p>
-                            <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                              {opt.desc}
-                            </p>
-                          </button>
-                        ))}
+                  <div className="mt-3 space-y-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+                    {/* Processing Location — ONLY visible when HF token + Space URL are saved */}
+                    {hasCloudBoost && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-[var(--ink-primary)]">
+                          {t.whereToProcess}
+                        </p>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          {(
+                            [
+                              { id: "auto" as const, title: t.autoTitle, desc: t.autoDesc },
+                              { id: "device" as const, title: t.deviceTitle, desc: t.deviceDesc },
+                              { id: "cloud" as const, title: t.cloudTitle, desc: t.cloudDesc },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setProcessingPref(opt.id)}
+                              className={`rounded-xl border px-3 py-2 text-start transition ${
+                                processingPref === opt.id
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                  : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
+                              }`}
+                            >
+                              <p className="text-xs font-semibold text-[var(--ink-primary)]">
+                                {opt.title}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                                {opt.desc}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      {processingPref === "cloud" && !hfSpaceUrl && (
-                        <button
-                          type="button"
-                          onClick={() => setSettingsOpen(true)}
-                          className="text-xs font-semibold text-[var(--accent)] underline underline-offset-2"
-                        >
-                          {t.connectCloudLink}
-                        </button>
-                      )}
-                    </div>
+                    )}
 
-                    {/* Quality */}
+                    {/* Quality & Speed (with live time estimate when a clip is staged) */}
                     <div className="space-y-2">
                       <p className="text-xs font-medium text-[var(--ink-primary)]">{t.quality}</p>
-                      <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
+                      <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
                           onClick={() => setQualityPref("balanced")}
-                          className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                          className={`rounded-xl border px-3 py-2 text-start transition ${
                             qualityPref === "balanced"
-                              ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                              : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
                           }`}
                         >
-                          {t.balanced}
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                              {t.fastTitle}
+                            </span>
+                            {fastQualityEstSec !== null && (
+                              <span className="tabular-nums text-[11px] font-medium text-[var(--accent)]">
+                                {t.estSec(fastQualityEstSec)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                            {t.fastDesc}
+                          </p>
                         </button>
                         <button
                           type="button"
                           onClick={() => setQualityPref("high")}
-                          className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
+                          className={`rounded-xl border px-3 py-2 text-start transition ${
                             qualityPref === "high"
-                              ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                              : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
                           }`}
                         >
-                          {t.bestQuality}
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                              {t.bestTitle}
+                            </span>
+                            {bestQualityEstSec !== null && (
+                              <span className="tabular-nums text-[11px] font-medium text-[var(--accent)]">
+                                {t.estSec(bestQualityEstSec)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                            {t.bestDesc}
+                          </p>
                         </button>
                       </div>
                     </div>
 
-                    {/* Sound effects level */}
+                    {/* SFX level */}
                     {preset === "speech_sfx" && (
                       <div className="space-y-2">
                         <p className="text-xs font-medium text-[var(--ink-primary)]">
@@ -975,9 +978,9 @@ export default function App() {
                         <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
                           {(
                             [
-                              { id: "subtle" as const, label: t.sfxSubtle },
-                              { id: "natural" as const, label: t.sfxNatural },
-                              { id: "louder" as const, label: t.sfxLouder },
+                              { id: "subtle" as const, label: t.sfxLow },
+                              { id: "natural" as const, label: t.sfxNormal },
+                              { id: "louder" as const, label: t.sfxHigh },
                             ] as const
                           ).map((lvl) => (
                             <button
@@ -997,7 +1000,7 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Even out volume */}
+                    {/* Normalize volume */}
                     <label className="flex cursor-pointer items-center justify-between gap-3 pt-1">
                       <div>
                         <p className="text-xs font-medium text-[var(--ink-primary)]">
@@ -1049,7 +1052,7 @@ export default function App() {
           )}
         </section>
 
-        {/* Saved Videos */}
+        {/* Saved Files */}
         <section className="space-y-3">
           <div className="flex items-center justify-between px-1">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
@@ -1091,6 +1094,7 @@ export default function App() {
         cacheStatus={cacheStatus}
         onPrefetchModel={handlePrefetch}
         prefetchState={prefetchState}
+        prefetchError={prefetchError}
         storageSummary={storageSummary}
         onClearLibrary={async () => {
           await clearLibrary();

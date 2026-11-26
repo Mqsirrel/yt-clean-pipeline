@@ -82,24 +82,50 @@ async function prefetchModel(model: OfflineModelId): Promise<void> {
     }
   }
 
-  const res = await fetch(url);
+  const res = await fetch(url, { mode: "cors", credentials: "omit" });
   if (!res.ok) {
     throw new Error(`Failed to download ${model} (${res.status})`);
   }
   const total = Number(res.headers.get("content-length")) || null;
-  const cloneForCache = res.clone();
-  const reader = res.body?.getReader();
+  const reader = res.body?.getReader?.();
+  let blob: Blob;
   if (reader) {
+    const chunks: Uint8Array[] = [];
     let loaded = 0;
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      loaded += value.length;
-      self.postMessage({ type: "prefetch_progress", model, loaded, total });
+      if (value && value.length > 0) {
+        chunks.push(value);
+        loaded += value.length;
+        self.postMessage({ type: "prefetch_progress", model, loaded, total });
+      }
     }
+    const parts: BlobPart[] = chunks.map(
+      (c) => c.buffer.slice(c.byteOffset, c.byteOffset + c.byteLength) as ArrayBuffer
+    );
+    blob = new Blob(parts, { type: "application/octet-stream" });
+  } else {
+    blob = await res.blob();
+    self.postMessage({
+      type: "prefetch_progress",
+      model,
+      loaded: blob.size,
+      total: total || blob.size,
+    });
   }
   if (store) {
-    await store.put(url, cloneForCache);
+    await store.put(
+      url,
+      new Response(blob, {
+        status: 200,
+        statusText: "OK",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(blob.size),
+        },
+      })
+    );
   }
   self.postMessage({ type: "prefetch_done", model });
 }

@@ -27,6 +27,7 @@ interface Props {
   cacheStatus: CacheCheckResult;
   onPrefetchModel: (model: OfflineModelId) => Promise<void>;
   prefetchState: { model: OfflineModelId | null; pct: number };
+  prefetchError: string | null;
   storageSummary: { count: number; totalBytes: number };
   onClearLibrary: () => Promise<void>;
   themePref: ThemePreference;
@@ -45,6 +46,7 @@ export function SettingsModal({
   cacheStatus,
   onPrefetchModel,
   prefetchState,
+  prefetchError,
   storageSummary,
   onClearLibrary,
   themePref,
@@ -58,9 +60,11 @@ export function SettingsModal({
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [cloudOpen, setCloudOpen] = useState(() => Boolean(hfSpaceUrl && hfToken));
   const [confirmClear, setConfirmClear] = useState(false);
 
   const t = MESSAGES[lang];
+  const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
 
   useEffect(() => {
     if (open) {
@@ -68,6 +72,7 @@ export function SettingsModal({
       setTokenInput(hfToken);
       setTestMsg(null);
       setConfirmClear(false);
+      setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim()));
     }
   }, [open, hfSpaceUrl, hfToken]);
 
@@ -101,7 +106,6 @@ export function SettingsModal({
   const isRecommendedReady = cacheStatus[recommendedModel];
 
   const localizeHealthMessage = (res: { ok: boolean; message: string }) => {
-    if (lang !== "ar") return res.message;
     const lower = res.message.toLowerCase();
     if (lower.includes("enter your hf")) return t.spaceEnterUrlMsg;
     if (lower.includes("/separate endpoint ready")) return t.spaceConnectedMsg;
@@ -152,7 +156,7 @@ export function SettingsModal({
 
         {/* 1. Offline Mode */}
         <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
               <WifiOff className="h-4 w-4 text-[var(--accent)]" />
               <span>{t.offlineMode}</span>
@@ -165,8 +169,6 @@ export function SettingsModal({
             )}
           </div>
 
-          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{t.offlineModeDesc}</p>
-
           {!isRecommendedReady ? (
             <button
               type="button"
@@ -177,12 +179,12 @@ export function SettingsModal({
               {prefetchState.model === recommendedModel ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  {t.savingForAirplane(prefetchState.pct)}
+                  {t.savingProgress(prefetchState.pct)}
                 </>
               ) : (
                 <>
                   <Download className="h-4 w-4" />
-                  {isOnline ? t.saveForAirplane(recommendedSize) : t.reconnectToDownload}
+                  {isOnline ? t.saveForOffline(recommendedSize) : t.reconnectToDownload}
                 </>
               )}
             </button>
@@ -193,8 +195,14 @@ export function SettingsModal({
             </div>
           )}
 
-          {/* Collapsible technical details */}
-          <div className="pt-1">
+          {prefetchError && (
+            <p className="rounded-xl bg-[var(--error-soft)] px-3 py-2 text-xs text-[var(--error-ink)]">
+              {prefetchError}
+            </p>
+          )}
+
+          {/* Collapsible model details */}
+          <div className="pt-0.5">
             <button
               type="button"
               onClick={() => setAdvancedOpen((v) => !v)}
@@ -219,13 +227,11 @@ export function SettingsModal({
                     {
                       id: "mrx" as const,
                       name: t.mrxLabel,
-                      size: lang === "ar" ? "31 م.ب" : "31 MB",
                       cached: cacheStatus.mrx,
                     },
                     {
                       id: "tiger" as const,
                       name: t.tigerLabel,
-                      size: lang === "ar" ? "7.3 م.ب" : "7.3 MB",
                       cached: cacheStatus.tiger,
                     },
                   ] as const
@@ -237,7 +243,7 @@ export function SettingsModal({
                     <div>
                       <p className="text-xs font-medium text-[var(--ink-primary)]">{m.name}</p>
                       <p className="text-[11px] text-[var(--ink-secondary)]">
-                        {m.size} · {m.cached ? t.cached : t.notCached}
+                        {m.cached ? t.cached : t.notCached}
                       </p>
                     </div>
                     {m.cached ? (
@@ -261,76 +267,7 @@ export function SettingsModal({
           </div>
         </section>
 
-        {/* 2. Cloud Boost (Optional) */}
-        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
-            <Cloud className="h-4 w-4 text-[var(--accent)]" />
-            <span>{t.cloudBoostOptional}</span>
-          </div>
-          <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{t.cloudBoostDesc}</p>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-              {t.spaceAddress}
-            </label>
-            <input
-              type="text"
-              dir="ltr"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="user/space-name or https://…hf.space"
-              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-              {t.accessToken}{" "}
-              <span className="font-normal text-[var(--ink-muted)]">{t.accessTokenHint}</span>
-            </label>
-            <input
-              type="password"
-              dir="ltr"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="hf_..."
-              className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-            />
-          </div>
-
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => void handleTest()}
-              disabled={testing}
-              className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-            >
-              {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              {t.testConnection}
-            </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="ms-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
-            >
-              {t.save}
-            </button>
-          </div>
-
-          {testMsg && (
-            <p
-              className={`rounded-xl px-3 py-2 text-xs ${
-                testMsg.ok
-                  ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
-                  : "bg-[var(--error-soft)] text-[var(--error-ink)]"
-              }`}
-            >
-              {testMsg.text}
-            </p>
-          )}
-        </section>
-
-        {/* 3. Language, Appearance & Storage */}
+        {/* 2. Language, Theme & Storage */}
         <section className="mt-4 space-y-3.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
           <div>
             <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">{t.language}</p>
@@ -419,6 +356,93 @@ export function SettingsModal({
               </button>
             )}
           </div>
+        </section>
+
+        {/* 3. Collapsed Cloud Boost (Optional, hidden until expanded or configured) */}
+        <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <button
+            type="button"
+            onClick={() => setCloudOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 text-start"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
+              <Cloud className="h-4 w-4 text-[var(--accent)]" />
+              <span>{t.cloudBoostOptional}</span>
+              {hasCloudBoost && (
+                <span className="rounded-full bg-[var(--sage-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--sage-ink)]">
+                  {t.cloudActiveBadge}
+                </span>
+              )}
+            </div>
+            <ChevronDown
+              className={`h-4 w-4 text-[var(--ink-secondary)] transition-transform ${
+                cloudOpen ? "rotate-180" : ""
+              }`}
+            />
+          </button>
+
+          {cloudOpen && (
+            <div className="mt-3.5 space-y-3 border-t border-[var(--border-hairline)] pt-3.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+                  {t.spaceAddress}
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="user/space-name or https://…hf.space"
+                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+                  {t.accessToken}
+                </label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="hf_..."
+                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleTest()}
+                  disabled={testing}
+                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                >
+                  {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {t.testConnection}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  className="ms-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
+                >
+                  {t.save}
+                </button>
+              </div>
+
+              {testMsg && (
+                <p
+                  className={`rounded-xl px-3 py-2 text-xs ${
+                    testMsg.ok
+                      ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
+                      : "bg-[var(--error-soft)] text-[var(--error-ink)]"
+                  }`}
+                >
+                  {testMsg.text}
+                </p>
+              )}
+            </div>
+          )}
         </section>
       </div>
     </div>

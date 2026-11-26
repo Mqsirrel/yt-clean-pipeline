@@ -74,11 +74,8 @@ export function OfflineLibrary({ items, lang, onPlay, onDelete }: Props) {
 
   if (items.length === 0) {
     return (
-      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-8 text-center shadow-[var(--shadow-card)]">
-        <p className="text-sm font-medium text-[var(--ink-primary)]">{t.noSavedVideos}</p>
-        <p className="mx-auto mt-1 max-w-sm text-xs leading-relaxed text-[var(--ink-secondary)]">
-          {t.noSavedVideosDesc}
-        </p>
+      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-6 text-center shadow-[var(--shadow-card)]">
+        <p className="text-sm text-[var(--ink-secondary)]">{t.noSavedVideos}</p>
       </div>
     );
   }

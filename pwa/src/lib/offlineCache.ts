@@ -1,0 +1,202 @@
+import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+
+export const MODEL_CACHE_NAME = "audio-neural";
+export const PWA_CACHE_NAME = "ytclean-pwa-v1";
+
+export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
+  mrx: "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
+  tiger:
+    "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
+};
+
+export async function detectWebGpuMainThread(): Promise<boolean> {
+  try {
+    const nav = navigator as Navigator & {
+      gpu?: {
+        requestAdapter: () => Promise<{
+          info?: { isFallbackAdapter?: boolean; architecture?: string };
+        } | null>;
+      };
+    };
+    if (!nav?.gpu) return false;
+    const adapter = await nav.gpu.requestAdapter();
+    if (!adapter) return false;
+    if (adapter.info?.isFallbackAdapter || adapter.info?.architecture === "swiftshader") {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkOfflineCacheStatus(): Promise<CacheCheckResult> {
+  const webgpu = await detectWebGpuMainThread();
+  if (typeof caches === "undefined") {
+    return { mrx: false, tiger: false, webgpu };
+  }
+  try {
+    const store = await caches.open(MODEL_CACHE_NAME);
+    const [mrxHit, tigerHit] = await Promise.all([
+      store.match(OFFLINE_MODEL_URLS.mrx),
+      store.match(OFFLINE_MODEL_URLS.tiger),
+    ]);
+    return {
+      mrx: Boolean(mrxHit),
+      tiger: Boolean(tigerHit),
+      webgpu,
+    };
+  } catch {
+    return { mrx: false, tiger: false, webgpu };
+  }
+}
+
+/**
+ * Construct a clean, non-redirected HTTP 200 Response from a Blob before calling cache.put().
+ * Avoids iOS Safari/PWA WebKit bugs when caching redirected responses alongside getReader().
+ */
+export async function putCleanResponseInCache(
+  store: Cache,
+  cacheKey: string,
+  blob: Blob,
+  contentType: string
+): Promise<void> {
+  const fresh = new Response(blob, {
+    status: 200,
+    statusText: "OK",
+    headers: {
+      "Content-Type": contentType,
+      "Content-Length": String(blob.size),
+    },
+  });
+  await store.put(cacheKey, fresh);
+}
+
+/**
+ * Stream a Response into a Blob with progress reporting and clean fallback when
+ * ReadableStream getReader() is unavailable.
+ */
+export async function downloadResponseToBlob(
+  res: Response,
+  contentType: string,
+  onProgress?: (loaded: number, total: number | null) => void
+): Promise<Blob> {
+  const total = Number(res.headers.get("content-length")) || null;
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const blob = await res.blob();
+    const typed = blob.type === contentType ? blob : new Blob([blob], { type: contentType });
+    onProgress?.(typed.size, total || typed.size);
+    return typed;
+  }
+
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value && value.length > 0) {
+      chunks.push(value);
+      loaded += value.length;
+      onProgress?.(loaded, total);
+    }
+  }
+  const parts: BlobPart[] = chunks.map(
+    (c) => c.buffer.slice(c.byteOffset, c.byteOffset + c.byteLength) as ArrayBuffer
+  );
+  return new Blob(parts, { type: contentType });
+}
+
+async function cacheRuntimeAsset(
+  pwaStore: Cache,
+  url: string,
+  contentType: string
+): Promise<void> {
+  const hit = await pwaStore.match(url);
+  if (hit) return;
+  const res = await fetch(url, { mode: "same-origin" });
+  if (!res.ok) {
+    throw new Error(`Runtime asset failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  await putCleanResponseInCache(pwaStore, url, blob, contentType);
+}
+
+async function cacheSplitWebGpuWasm(pwaStore: Cache, baseUrl: string): Promise<void> {
+  const virtualWasmUrl = `${baseUrl}ort/ort-wasm-simd-threaded.asyncify.wasm`;
+  const hit = await pwaStore.match(virtualWasmUrl);
+  if (hit) return;
+
+  const [r0, r1] = await Promise.all([
+    fetch(`${virtualWasmUrl}.part0`, { mode: "same-origin" }),
+    fetch(`${virtualWasmUrl}.part1`, { mode: "same-origin" }),
+  ]);
+  if (!r0.ok || !r1.ok) {
+    throw new Error("Failed to download WebGPU runtime chunks.");
+  }
+  const [b0, b1] = await Promise.all([r0.blob(), r1.blob()]);
+  const combined = new Blob([b0, b1], { type: "application/wasm" });
+  await putCleanResponseInCache(pwaStore, virtualWasmUrl, combined, "application/wasm");
+}
+
+/**
+ * Download and store both the neural separation model and the ONNX WASM runtime
+ * directly on the main thread so Airplane Mode works on iPhone PWAs.
+ */
+export async function prefetchOfflineBundle(
+  model: OfflineModelId,
+  onProgress?: (pct: number) => void
+): Promise<CacheCheckResult> {
+  if (typeof caches === "undefined") {
+    throw new Error("Offline storage is unavailable in Private Browsing.");
+  }
+
+  try {
+    await navigator.storage?.persist?.().catch(() => false);
+  } catch {
+    // Best effort only
+  }
+
+  onProgress?.(2);
+  const modelUrl = OFFLINE_MODEL_URLS[model];
+  const modelStore = await caches.open(MODEL_CACHE_NAME);
+  const existingModel = await modelStore.match(modelUrl);
+
+  if (!existingModel) {
+    const res = await fetch(modelUrl, { mode: "cors", credentials: "omit" });
+    if (!res.ok) {
+      throw new Error(`Model download failed (${res.status})`);
+    }
+    const blob = await downloadResponseToBlob(res, "application/octet-stream", (loaded, total) => {
+      if (total && total > 0) {
+        const pct = Math.min(75, Math.max(4, Math.round((loaded / total) * 75)));
+        onProgress?.(pct);
+      }
+    });
+    await putCleanResponseInCache(modelStore, modelUrl, blob, "application/octet-stream");
+  }
+  onProgress?.(78);
+
+  const baseUrl = new URL("./", window.location.href).href;
+  const pwaStore = await caches.open(PWA_CACHE_NAME);
+  await Promise.all([
+    cacheRuntimeAsset(pwaStore, `${baseUrl}ort/ort-wasm-simd-threaded.mjs`, "text/javascript"),
+    cacheRuntimeAsset(pwaStore, `${baseUrl}ort/ort-wasm-simd-threaded.wasm`, "application/wasm"),
+  ]);
+  onProgress?.(90);
+
+  const webgpu = await detectWebGpuMainThread();
+  if (model === "tiger" && webgpu) {
+    await Promise.all([
+      cacheRuntimeAsset(
+        pwaStore,
+        `${baseUrl}ort/ort-wasm-simd-threaded.asyncify.mjs`,
+        "text/javascript"
+      ),
+      cacheSplitWebGpuWasm(pwaStore, baseUrl),
+    ]);
+  }
+  onProgress?.(100);
+
+  return checkOfflineCacheStatus();
+}

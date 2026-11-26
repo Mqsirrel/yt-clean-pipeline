@@ -11,6 +11,7 @@ import {
   pickRecommendedOfflineModel,
   resolveProcessingPlan,
 } from "../smartRouter.ts";
+import { downloadResponseToBlob, putCleanResponseInCache } from "../offlineCache.ts";
 
 describe("audioMath", () => {
   it("mixes speech + sfx with gain and applies peak limiting", () => {
@@ -152,9 +153,9 @@ describe("hfSpace client", () => {
 });
 
 describe("smartRouter", () => {
-  it("picks on-device in Auto mode when no Cloud Boost URL is set", () => {
-    const planWebGpu = resolveProcessingPlan({
-      mode: "auto",
+  it("forces on-device even if mode is cloud when no HF token/space is saved", () => {
+    const planFast = resolveProcessingPlan({
+      mode: "cloud",
       quality: "balanced",
       preset: "speech_sfx",
       durationSec: 45,
@@ -162,22 +163,22 @@ describe("smartRouter", () => {
       hasCloudSpace: false,
       cacheStatus: { mrx: false, tiger: true, webgpu: true },
     });
-    expect(planWebGpu.target).toBe("device");
-    expect(planWebGpu.offlineModel).toBe("tiger");
-    expect(planWebGpu.blockedOffline).toBe(false);
+    expect(planFast.target).toBe("device");
+    expect(planFast.offlineModel).toBe("mrx");
+    expect(planFast.blockedOffline).toBe(false);
 
-    const planCpu = resolveProcessingPlan({
+    const planBest = resolveProcessingPlan({
       mode: "auto",
-      quality: "balanced",
+      quality: "high",
       preset: "speech_sfx",
       durationSec: 45,
       isOnline: true,
       hasCloudSpace: false,
-      cacheStatus: { mrx: false, tiger: false, webgpu: false },
+      cacheStatus: { mrx: true, tiger: false, webgpu: false },
     });
-    expect(planCpu.target).toBe("device");
-    expect(planCpu.offlineModel).toBe("mrx");
-    expect(planCpu.needsFirstTimeDownload).toBe(true);
+    expect(planBest.target).toBe("device");
+    expect(planBest.offlineModel).toBe("tiger");
+    expect(planBest.needsFirstTimeDownload).toBe(true);
   });
 
   it("prefers cached model while offline and flags when nothing is cached", () => {
@@ -251,13 +252,13 @@ describe("smartRouter", () => {
     expect(humanizeStageDetail("Inspecting iPhone media file...", 5).step).toBe(1);
     expect(humanizeStageDetail("Separating chunk 2/5 (MRX · WASM)", 50).step).toBe(2);
     expect(humanizeStageDetail("Swapping MP4 audio track...", 92).step).toBe(3);
-    expect(formatEngineDisplay("Offline MRX-DnR (INT8) (WASM)")).toBe("On-device");
-    expect(formatEngineDisplay("HF ZeroGPU · NVIDIA H200")).toBe("Cloud boost");
-    expect(formatPresetDisplay("Speech + SFX")).toBe("Voice + Sound Effects");
-    expect(formatPresetDisplay("Speech Only")).toBe("Voice Only");
+    expect(formatEngineDisplay("Offline MRX-DnR (INT8) (WASM)")).toBe("On device");
+    expect(formatEngineDisplay("HF ZeroGPU · NVIDIA H200")).toBe("Cloud");
+    expect(formatPresetDisplay("Speech + SFX")).toBe("Voice + SFX");
+    expect(formatPresetDisplay("Speech Only")).toBe("Voice only");
   });
 
-  it("localizes plans, progress stages, library badges, timestamps, and errors to Arabic", () => {
+  it("localizes plans, progress stages, library badges, timestamps, and errors to Arabic without word films", () => {
     const arPlan = resolveProcessingPlan({
       mode: "auto",
       quality: "balanced",
@@ -268,18 +269,67 @@ describe("smartRouter", () => {
       cacheStatus: { mrx: true, tiger: false, webgpu: false },
       lang: "ar",
     });
-    expect(arPlan.humanEngineLabel).toBe("التسريع السحابي");
-    expect(arPlan.summaryNote).toContain("التسريع السحابي");
+    expect(arPlan.humanEngineLabel).toBe("سحابي");
+    expect(arPlan.summaryNote).toBe("التسريع السحابي");
 
     expect(humanizeStageDetail("Inspecting...", 5, "ar").label).toContain("قراءة");
     expect(humanizeStageDetail("Separating...", 50, "ar").label).toContain("إزالة");
     expect(humanizeStageDetail("Swapping...", 92, "ar").label).toContain("حفظ");
 
     expect(formatEngineDisplay("Offline MRX-DnR", "ar")).toBe("على الجهاز");
-    expect(formatEngineDisplay("Cloud boost", "ar")).toBe("التسريع السحابي");
-    expect(formatPresetDisplay("Speech + SFX", "ar")).toBe("الصوت + المؤثرات");
-    expect(formatPresetDisplay("Speech Only", "ar")).toBe("الصوت البشري فقط");
+    expect(formatEngineDisplay("Cloud boost", "ar")).toBe("سحابي");
+    expect(formatPresetDisplay("Speech + SFX", "ar")).toBe("صوت + مؤثرات");
+    expect(formatPresetDisplay("Speech Only", "ar")).toBe("صوت فقط");
     expect(formatRelativeTime("2026-11-27T00:00:00Z", Date.parse("2026-11-27T00:00:10Z"), "ar")).toBe("الآن");
-    expect(humanizeErrorMessage(new Error("This file has no audio track."), "ar")).toContain("مسار صوتي");
+    expect(humanizeErrorMessage(new Error("This file has no audio track."), "ar")).toContain("لا يوجد صوت");
+  });
+});
+
+describe("offlineCache WebKit-safe helpers", () => {
+  it("streams response body to typed Blob and falls back to res.blob()", async () => {
+    const streamRes = new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array([1, 2]));
+          c.enqueue(new Uint8Array([3, 4, 5]));
+          c.close();
+        },
+      }),
+      { headers: { "Content-Length": "5" } }
+    );
+    const seen: number[] = [];
+    const blobA = await downloadResponseToBlob(streamRes, "application/octet-stream", (loaded) =>
+      seen.push(loaded)
+    );
+    expect(blobA.size).toBe(5);
+    expect(seen).toEqual([2, 5]);
+
+    const fallbackRes = new Response(new Uint8Array([9, 8, 7]));
+    Object.defineProperty(fallbackRes, "body", { value: null });
+    const blobB = await downloadResponseToBlob(fallbackRes, "application/wasm");
+    expect(blobB.size).toBe(3);
+    expect(blobB.type).toBe("application/wasm");
+  });
+
+  it("writes a fresh non-redirected Response into Cache API", async () => {
+    const put = vi.fn().mockResolvedValue(undefined);
+    const fakeStore = { put } as unknown as Cache;
+    const blob = new Blob([new Uint8Array([10, 20, 30, 40])], {
+      type: "application/octet-stream",
+    });
+
+    await putCleanResponseInCache(
+      fakeStore,
+      "https://huggingface.co/audiojs/mrx/resolve/x/mrx.int8.onnx",
+      blob,
+      "application/octet-stream"
+    );
+
+    expect(put).toHaveBeenCalledTimes(1);
+    const [, cachedResp] = put.mock.calls[0] as [string, Response];
+    expect(cachedResp.status).toBe(200);
+    expect(cachedResp.redirected).toBe(false);
+    expect(cachedResp.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(cachedResp.headers.get("Content-Length")).toBe("4");
   });
 });
