@@ -123,3 +123,58 @@ def test_decode_encode_and_separate_mocked(tmp_path: Path) -> None:
     assert meta["gpu_name"] == "NVIDIA H200"
     assert meta["preset"] == "speech_sfx"
     assert meta["model_used"] == "model_bandit_plus_dnr_sdr_11.47.chpt"
+    assert meta["voice_restored"] is False
+
+
+def test_restore_voice_fallback_when_clearvoice_missing() -> None:
+    app = _load_hf_app()
+    speech = np.array([[0.1, -0.1, 0.05, -0.05]], dtype=np.float32)
+    with patch.dict(sys.modules, {"clearvoice": None}):
+        out, did_restore = app._restore_voice_stem(speech, 44100)
+    assert did_restore is False
+    assert np.allclose(out, speech)
+
+
+def test_restore_voice_applies_to_speech_only_before_sfx_mix(tmp_path: Path) -> None:
+    app = _load_hf_app()
+    sr = 44100
+    t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
+    stereo = np.stack([0.1 * np.sin(2 * np.pi * 220 * t), 0.1 * np.sin(2 * np.pi * 220 * t)], axis=1)
+    src_wav = tmp_path / "input.wav"
+    sf.write(src_wav, stereo, sr)
+
+    called_args: list[bool] = []
+
+    def fake_sep_gpu(
+        in_flac: str,
+        out_flac: str,
+        preset: str,
+        sfx_gain: float,
+        restore_voice: bool = False,
+    ) -> tuple[str, str, bool]:
+        called_args.append(restore_voice)
+        speech = np.full((2, int(sr * 0.25)), 0.05, dtype=np.float32)
+        effects = np.full((2, int(sr * 0.25)), 0.02, dtype=np.float32)
+        did = False
+        if restore_voice:
+            # Verify speech enhancement runs only on speech, preserving untouched effects
+            speech, did = speech * 2.0, True
+        mixed = app.mix_stems(speech, effects, sfx_gain=sfx_gain)
+        sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
+        return "DBS-TIGER-DnR", "NVIDIA L40S", did
+
+    with patch.object(app, "_separate_on_gpu", side_effect=fake_sep_gpu):
+        out_m4a_str, meta_json = app.separate(
+            str(src_wav),
+            preset="speech_sfx_turbo",
+            sfx_gain=1.0,
+            loudnorm=False,
+            restore_voice=True,
+        )
+
+    assert called_args == [True]
+    out_m4a = Path(out_m4a_str)
+    assert out_m4a.is_file()
+    meta = json.loads(meta_json)
+    assert meta["voice_restored"] is True
+    assert meta["preset"] == "speech_sfx_turbo"

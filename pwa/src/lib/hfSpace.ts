@@ -8,6 +8,7 @@ export interface HFSeparateParams {
   preset: HFPreset;
   sfxGain: number;
   loudnorm: boolean;
+  restoreVoice?: boolean;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
 }
@@ -17,6 +18,7 @@ export interface HFSeparateResult {
   modelUsed: string;
   gpuName: string;
   elapsedSec: number;
+  voiceRestored?: boolean;
 }
 
 /**
@@ -126,24 +128,33 @@ export async function separateOnHFSpace(
     throw new Error("HF Space upload did not return a temporary file path.");
   }
 
-  // 2) Enqueue ZeroGPU prediction
+  // 2) Enqueue ZeroGPU prediction (with legacy 4-arg fallback if Space wasn't redeployed yet)
   params.onProgress?.(32, "Waking ZeroGPU (H200 / Blackwell)...");
-  const callRes = await fetch(`${baseUrl}/gradio_api/call/separate`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-    },
-    body: JSON.stringify({
-      data: [
-        { path: serverPath, meta: { _type: "gradio.FileData" } },
-        params.preset,
-        params.sfxGain,
-        params.loudnorm,
-      ],
-    }),
-    signal: params.signal,
-  });
+  const submitCall = (includeRestoreVoice: boolean) => {
+    const payload: unknown[] = [
+      { path: serverPath, meta: { _type: "gradio.FileData" } },
+      params.preset,
+      params.sfxGain,
+      params.loudnorm,
+    ];
+    if (includeRestoreVoice) {
+      payload.push(true);
+    }
+    return fetch(`${baseUrl}/gradio_api/call/separate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
+      body: JSON.stringify({ data: payload }),
+      signal: params.signal,
+    });
+  };
+
+  let callRes = await submitCall(Boolean(params.restoreVoice));
+  if (!callRes.ok && params.restoreVoice && (callRes.status === 400 || callRes.status === 422)) {
+    callRes = await submitCall(false);
+  }
   if (!callRes.ok) {
     const errText = await callRes.text().catch(() => callRes.statusText);
     throw new Error(`HF call failed (${callRes.status}): ${errText.slice(0, 200)}`);
@@ -207,7 +218,12 @@ export async function separateOnHFSpace(
     | string
     | null;
   const metaRaw = typeof completedData[1] === "string" ? completedData[1] : "{}";
-  let meta: { model_used?: string; gpu_name?: string; elapsed_sec?: number } = {};
+  let meta: {
+    model_used?: string;
+    gpu_name?: string;
+    elapsed_sec?: number;
+    voice_restored?: boolean;
+  } = {};
   try {
     meta = JSON.parse(metaRaw);
   } catch {
@@ -249,5 +265,6 @@ export async function separateOnHFSpace(
     modelUsed: meta.model_used || params.preset,
     gpuName: meta.gpu_name || "ZeroGPU",
     elapsedSec: Number(meta.elapsed_sec || 0),
+    voiceRestored: Boolean(meta.voice_restored),
   };
 }

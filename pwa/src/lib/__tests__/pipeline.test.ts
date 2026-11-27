@@ -1,13 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ALL_FORMATS, BlobSource, Input } from "mediabunny";
 import {
   applySoftBleedGateInPlace,
+  applyStreamingGainInPlace,
   applySubBassHighPassInPlace,
   crossfadeWindowInto,
   encodeWavBlob,
   mixAndNormalizeStems,
   resampleLinear,
   sanitizeStem,
+  spliceCrossfadeChunk,
 } from "../audioMath.ts";
+import { remuxWithCleanM4a } from "../media.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "../hfSpace.ts";
 import {
   SFX_GAIN_MAP,
@@ -402,5 +410,168 @@ describe("offlineCache WebKit-safe helpers", () => {
     expect(getSameOriginModelUrl("tiger", "https://yt-clean.mqrin.workers.dev")).toBe(
       "https://yt-clean.mqrin.workers.dev/models/tiger/tiger.int8.onnx"
     );
+  });
+});
+
+describe("streaming audioMath & dual-track / HF upgrades", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("splices streaming crossfade chunks with exact unity gain and final flush", () => {
+    const chunkA = [new Float32Array(500).fill(1.0)];
+    const chunkB = [new Float32Array(500).fill(1.0)];
+    const r1 = spliceCrossfadeChunk(null, chunkA, 100, false);
+    expect(r1.emit[0].length).toBe(400);
+    expect(r1.nextTail?.[0].length).toBe(100);
+
+    const r2 = spliceCrossfadeChunk(r1.nextTail, chunkB, 100, true);
+    expect(r2.nextTail).toBeNull();
+    expect(r2.emit[0].length).toBe(500);
+
+    for (let i = 0; i < r1.emit[0].length; i++) {
+      expect(r1.emit[0][i]).toBeCloseTo(1.0, 5);
+    }
+    for (let i = 0; i < r2.emit[0].length; i++) {
+      expect(r2.emit[0][i]).toBeCloseTo(1.0, 5);
+    }
+  });
+
+  it("levels quiet streaming windows smoothly with peak protection", () => {
+    const quiet = [new Float32Array(8000).fill(0.01)];
+    const state = { currentGain: 1 };
+    applyStreamingGainInPlace(quiet, state, true, 44100);
+    expect(state.currentGain).toBeGreaterThan(2.5);
+    expect(quiet[0][quiet[0].length - 1]).toBeGreaterThan(0.025);
+    expect(quiet[0][quiet[0].length - 1]).toBeLessThanOrEqual(0.96);
+
+    const hot = [new Float32Array(2000).fill(0.95)];
+    applyStreamingGainInPlace(hot, { currentGain: 4 }, true, 44100);
+    for (const v of hot[0]) {
+      expect(Math.abs(v)).toBeLessThanOrEqual(0.96);
+    }
+  });
+
+  it("forwards restoreVoice to HF Space and falls back cleanly on 422", async () => {
+    const encoder = new TextEncoder();
+    const ssePayload = `event: complete\ndata: ${JSON.stringify([
+      { url: "/gradio_api/file=/tmp/clean.m4a" },
+      JSON.stringify({
+        model_used: "model_bandit_plus_dnr_sdr_11.47.chpt",
+        gpu_name: "NVIDIA H200",
+        voice_restored: true,
+        elapsed_sec: 2.1,
+      }),
+    ])}\n\n`;
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(["/tmp/in.m4a"]), { status: 200 }))
+      // First 5-arg call rejected with 422 (simulating older HF Space), retries with 4-arg call
+      .mockResolvedValueOnce(new Response("Extra input", { status: 422 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ event_id: "evt_rv" }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(ssePayload));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200 }));
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await separateOnHFSpace({
+      spaceUrl: "alice/yt-clean",
+      audioBlob: new Blob([new Uint8Array([5])], { type: "audio/mp4" }),
+      filename: "clip.m4a",
+      preset: "speech_sfx",
+      sfxGain: 1.0,
+      loudnorm: true,
+      restoreVoice: true,
+    });
+
+    expect(res.voiceRestored).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const firstCallBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    const retryCallBody = JSON.parse(String(fetchMock.mock.calls[2][1]?.body));
+    expect(firstCallBody.data).toHaveLength(5);
+    expect(firstCallBody.data[4]).toBe(true);
+    expect(retryCallBody.data).toHaveLength(4);
+  });
+
+  it("muxes Dual-Track MP4 with Track 1 Clean (default) and Track 2 Original", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ytclean-dual-"));
+    try {
+      const origMp4 = join(dir, "orig.mp4");
+      const cleanM4a = join(dir, "clean.m4a");
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=64x64:d=0.4",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=f=440:d=0.4",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-shortest",
+          origMp4,
+        ],
+        { stdio: "ignore" }
+      );
+      execFileSync(
+        "ffmpeg",
+        [
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=f=880:d=0.4",
+          "-c:a",
+          "aac",
+          cleanM4a,
+        ],
+        { stdio: "ignore" }
+      );
+
+      const origFile = new File([readFileSync(origMp4)], "orig.mp4", { type: "video/mp4" });
+      const cleanBlob = new Blob([readFileSync(cleanM4a)], { type: "audio/mp4" });
+
+      const dual = await remuxWithCleanM4a(origFile, cleanBlob, "demo", undefined, {
+        dualTrack: true,
+      });
+
+      const inspectInput = new Input({
+        formats: ALL_FORMATS,
+        source: new BlobSource(dual.blob),
+      });
+      try {
+        const audioTracks = await inspectInput.getAudioTracks();
+        const videoTracks = await inspectInput.getVideoTracks();
+        expect(videoTracks).toHaveLength(1);
+        expect(audioTracks).toHaveLength(2);
+        expect(audioTracks[0].name).toBe("Clean");
+        expect(audioTracks[1].name).toBe("Original");
+        expect(audioTracks[0].disposition.default).toBe(true);
+        expect(audioTracks[1].disposition.default).toBe(false);
+      } finally {
+        inspectInput.dispose();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,0 +1,490 @@
+import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from "mediabunny";
+import {
+  applyStreamingGainInPlace,
+  resampleLinear,
+  spliceCrossfadeChunk,
+  type StreamingGainState,
+} from "./audioMath.ts";
+import { offlineClient } from "./offlineClient.ts";
+
+export type LiveCleanStatus = "idle" | "buffering" | "playing" | "paused" | "error";
+
+interface LiveChunk {
+  id: number;
+  startSec: number;
+  endSec: number;
+  buffer: AudioBuffer;
+}
+
+export interface LiveCleanEngineOptions {
+  file: File;
+  mediaEl: HTMLMediaElement;
+  durationSec: number;
+  preset: "speech_sfx" | "speech_only";
+  sfxGain: number;
+  loudnorm: boolean;
+  onStatusChange?: (status: LiveCleanStatus, errMsg?: string) => void;
+}
+
+const LIVE_SAMPLE_RATE = 44100;
+const LIVE_WIN_SEC = 4.5;
+const LIVE_OVERLAP_SEC = 0.5;
+const LIVE_LOOKAHEAD_SEC = 9.0;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Coordinates real-time lookahead music removal for <video>/<audio> playback using a muted
+ * media clock + persistent on-device MRX worker + scheduled Web Audio AudioBuffers.
+ */
+export class LiveCleanEngine {
+  private readonly file: File;
+  private readonly mediaEl: HTMLMediaElement;
+  private readonly preset: "speech_sfx" | "speech_only";
+  private readonly sfxGain: number;
+  private readonly loudnorm: boolean;
+  private readonly onStatusChange?: (status: LiveCleanStatus, errMsg?: string) => void;
+
+  private audioCtx: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private input: Input | null = null;
+
+  private mode: "clean" | "original" = "clean";
+  private status: LiveCleanStatus = "idle";
+  private disposed = false;
+  private seekGen = 0;
+  private nextChunkId = 1;
+  private pumpCursorSec = 0;
+  private reachedEof = false;
+  private userWantsPlay = false;
+  private autoPausedForBuffer = false;
+
+  private chunks: LiveChunk[] = [];
+  private activeSources = new Map<number, AudioBufferSourceNode>();
+  private syncTimer: number | null = null;
+  private currentAbort: AbortController | null = null;
+
+  constructor(opts: LiveCleanEngineOptions) {
+    this.file = opts.file;
+    this.mediaEl = opts.mediaEl;
+    this.preset = opts.preset;
+    this.sfxGain = opts.sfxGain;
+    this.loudnorm = opts.loudnorm;
+    this.onStatusChange = opts.onStatusChange;
+
+    this.mediaEl.muted = true;
+    this.attachMediaListeners();
+    this.syncTimer = window.setInterval(() => this.tickSync(), 140);
+  }
+
+  private setStatus(next: LiveCleanStatus, errMsg?: string) {
+    if (this.disposed) return;
+    if (this.status === next && !errMsg) return;
+    this.status = next;
+    this.onStatusChange?.(next, errMsg);
+  }
+
+  /** Must be called inside a user interaction gesture on iOS Safari. */
+  unlockAudio(): void {
+    if (this.disposed) return;
+    if (!this.audioCtx) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      try {
+        this.audioCtx = new Ctx({ sampleRate: LIVE_SAMPLE_RATE });
+      } catch {
+        this.audioCtx = new Ctx();
+      }
+      this.gainNode = this.audioCtx.createGain();
+      this.gainNode.gain.value = this.mode === "clean" ? 1 : 0;
+      this.gainNode.connect(this.audioCtx.destination);
+    }
+    if (this.audioCtx.state === "suspended") {
+      void this.audioCtx.resume().catch(() => {});
+    }
+  }
+
+  start(): void {
+    this.unlockAudio();
+    this.userWantsPlay = true;
+    this.restartPipeline(Math.max(0, this.mediaEl.currentTime || 0));
+  }
+
+  setMode(next: "clean" | "original"): void {
+    if (this.disposed || next === this.mode) return;
+    this.mode = next;
+    if (next === "original") {
+      this.stopAllScheduledSources();
+      if (this.gainNode) this.gainNode.gain.value = 0;
+      this.mediaEl.muted = false;
+      if (this.autoPausedForBuffer && this.userWantsPlay) {
+        this.autoPausedForBuffer = false;
+        void this.mediaEl.play().catch(() => {});
+      }
+      this.setStatus(this.mediaEl.paused ? "paused" : "playing");
+    } else {
+      this.unlockAudio();
+      this.mediaEl.muted = true;
+      if (this.gainNode) this.gainNode.gain.value = 1;
+      this.tickSync();
+    }
+  }
+
+  private onPlay = () => {
+    this.unlockAudio();
+    this.userWantsPlay = true;
+    this.autoPausedForBuffer = false;
+    this.tickSync();
+  };
+
+  private onPause = () => {
+    if (!this.autoPausedForBuffer) {
+      this.userWantsPlay = false;
+      this.setStatus("paused");
+    }
+    this.stopAllScheduledSources();
+  };
+
+  private onSeeking = () => {
+    this.stopAllScheduledSources();
+    const t = Math.max(0, this.mediaEl.currentTime || 0);
+    this.restartPipeline(t);
+  };
+
+  private onRateChange = () => {
+    this.stopAllScheduledSources();
+    this.tickSync();
+  };
+
+  private attachMediaListeners(): void {
+    this.mediaEl.addEventListener("play", this.onPlay);
+    this.mediaEl.addEventListener("pause", this.onPause);
+    this.mediaEl.addEventListener("seeking", this.onSeeking);
+    this.mediaEl.addEventListener("ratechange", this.onRateChange);
+  }
+
+  private detachMediaListeners(): void {
+    this.mediaEl.removeEventListener("play", this.onPlay);
+    this.mediaEl.removeEventListener("pause", this.onPause);
+    this.mediaEl.removeEventListener("seeking", this.onSeeking);
+    this.mediaEl.removeEventListener("ratechange", this.onRateChange);
+  }
+
+  private stopAllScheduledSources(): void {
+    for (const src of this.activeSources.values()) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+    }
+    this.activeSources.clear();
+  }
+
+  private restartPipeline(fromSec: number): void {
+    this.seekGen += 1;
+    const gen = this.seekGen;
+    this.currentAbort?.abort();
+    this.stopAllScheduledSources();
+    this.chunks = [];
+    this.reachedEof = false;
+    this.pumpCursorSec = Math.max(0, fromSec);
+
+    if (this.mode === "clean" && this.userWantsPlay) {
+      this.setStatus("buffering");
+    }
+    void this.pumpLoop(gen, Math.max(0, fromSec));
+  }
+
+  private hasCoverageAt(tSec: number): boolean {
+    return this.chunks.some((c) => tSec >= c.startSec - 0.05 && tSec < c.endSec - 0.05);
+  }
+
+  private evictOldChunks(nowSec: number): void {
+    const cutoff = nowSec - 2.0;
+    this.chunks = this.chunks.filter((c) => c.endSec >= cutoff);
+  }
+
+  private scheduleReadyChunks(): void {
+    if (!this.audioCtx || !this.gainNode || this.mode !== "clean" || this.mediaEl.paused) {
+      return;
+    }
+
+    const nowMedia = this.mediaEl.currentTime;
+    const rate = this.mediaEl.playbackRate || 1;
+    const nowCtx = this.audioCtx.currentTime;
+
+    for (const chunk of this.chunks) {
+      if (this.activeSources.has(chunk.id)) continue;
+      if (chunk.endSec <= nowMedia + 0.02) continue;
+
+      const deltaMedia = chunk.startSec - nowMedia;
+      let whenCtx = nowCtx;
+      let offsetSec = 0;
+
+      if (deltaMedia >= 0) {
+        whenCtx = nowCtx + deltaMedia / rate;
+      } else {
+        offsetSec = -deltaMedia;
+      }
+
+      if (offsetSec >= chunk.buffer.duration - 0.01) continue;
+
+      const src = this.audioCtx.createBufferSource();
+      src.buffer = chunk.buffer;
+      src.playbackRate.value = rate;
+      src.connect(this.gainNode);
+      src.onended = () => {
+        if (this.activeSources.get(chunk.id) === src) {
+          this.activeSources.delete(chunk.id);
+        }
+        try {
+          src.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
+      try {
+        src.start(whenCtx, offsetSec);
+        this.activeSources.set(chunk.id, src);
+      } catch {
+        // Ignore timing race if element just paused
+      }
+    }
+  }
+
+  private tickSync(): void {
+    if (this.disposed) return;
+    const nowMedia = this.mediaEl.currentTime || 0;
+    this.evictOldChunks(nowMedia);
+
+    if (this.mode === "original") {
+      return;
+    }
+
+    if (this.autoPausedForBuffer && this.userWantsPlay) {
+      if (this.hasCoverageAt(nowMedia + 0.08) || this.reachedEof) {
+        this.autoPausedForBuffer = false;
+        this.setStatus("playing");
+        void this.mediaEl.play().catch(() => {});
+      }
+      return;
+    }
+
+    if (this.mediaEl.paused) return;
+
+    const covered = this.hasCoverageAt(nowMedia + 0.08);
+    if (!covered && !this.reachedEof && !this.mediaEl.ended) {
+      this.autoPausedForBuffer = true;
+      this.stopAllScheduledSources();
+      this.mediaEl.pause();
+      this.setStatus("buffering");
+      return;
+    }
+
+    this.setStatus("playing");
+    this.scheduleReadyChunks();
+  }
+
+  private async pumpLoop(gen: number, seekSec: number): Promise<void> {
+    const abort = new AbortController();
+    this.currentAbort = abort;
+
+    const input = new Input({
+      formats: ALL_FORMATS,
+      source: new BlobSource(this.file),
+    });
+    this.input = input;
+
+    try {
+      const audioTrack = await input.getPrimaryAudioTrack();
+      if (!audioTrack || !(await audioTrack.canDecode())) {
+        throw new Error("Live audio decoding is unsupported for this file.");
+      }
+
+      const sink = new AudioBufferSink(audioTrack);
+      const windowFrames = Math.round(LIVE_WIN_SEC * LIVE_SAMPLE_RATE);
+      const overlapFrames = Math.round(LIVE_OVERLAP_SEC * LIVE_SAMPLE_RATE);
+      const stepFrames = Math.max(1, windowFrames - overlapFrames);
+
+      const pendingMono: Float32Array[] = [];
+      let pendingFrames = 0;
+      const tailState: {
+        raw: Float32Array | null;
+        clean: Float32Array[] | null;
+      } = { raw: null, clean: null };
+      let emitStartSec: number | null = null;
+      const gainState: StreamingGainState = { currentGain: 1 };
+
+      const takeMonoFrames = (count: number): Float32Array => {
+        const out = new Float32Array(count);
+        let written = 0;
+        while (written < count && pendingMono.length > 0) {
+          const head = pendingMono[0];
+          const take = Math.min(count - written, head.length);
+          out.set(head.subarray(0, take), written);
+          written += take;
+          if (take < head.length) {
+            pendingMono[0] = head.subarray(take);
+          } else {
+            pendingMono.shift();
+          }
+        }
+        pendingFrames -= count;
+        return out;
+      };
+
+      const pushAudioBufferChunk = (pcmMono: Float32Array) => {
+        if (!pcmMono.length || !this.audioCtx || gen !== this.seekGen || this.disposed) {
+          return;
+        }
+        const ab = this.audioCtx.createBuffer(1, pcmMono.length, LIVE_SAMPLE_RATE);
+        ab.copyToChannel(new Float32Array(pcmMono), 0);
+        const startSec = emitStartSec ?? seekSec;
+        const durSec = pcmMono.length / LIVE_SAMPLE_RATE;
+        const endSec = startSec + durSec;
+        emitStartSec = endSec;
+        this.pumpCursorSec = endSec;
+
+        this.chunks.push({
+          id: this.nextChunkId++,
+          startSec,
+          endSec,
+          buffer: ab,
+        });
+        this.tickSync();
+      };
+
+      const processLiveSlice = async (freshMono: Float32Array, isLast: boolean) => {
+        while (
+          !this.disposed &&
+          gen === this.seekGen &&
+          this.pumpCursorSec - (this.mediaEl.currentTime || 0) > LIVE_LOOKAHEAD_SEC
+        ) {
+          await sleep(200);
+        }
+        if (this.disposed || gen !== this.seekGen || abort.signal.aborted) return;
+
+        let sliceMono = freshMono;
+        if (tailState.raw && tailState.raw.length > 0) {
+          const combined = new Float32Array(tailState.raw.length + freshMono.length);
+          combined.set(tailState.raw, 0);
+          combined.set(freshMono, tailState.raw.length);
+          sliceMono = combined;
+        }
+
+        if (!isLast && sliceMono.length > 0) {
+          const take = Math.min(sliceMono.length, overlapFrames);
+          tailState.raw = new Float32Array(sliceMono.subarray(sliceMono.length - take));
+        } else {
+          tailState.raw = null;
+        }
+
+        const sep = await offlineClient.separateChunk({
+          channelData: [sliceMono],
+          sampleRate: LIVE_SAMPLE_RATE,
+          model: "mrx",
+          preset: this.preset,
+          sfxGain: this.sfxGain,
+          loudnorm: false,
+          postCleanup: true,
+          signal: abort.signal,
+        });
+
+        if (this.disposed || gen !== this.seekGen) return;
+
+        const { emit, nextTail } = spliceCrossfadeChunk(
+          tailState.clean,
+          sep.channelData,
+          overlapFrames,
+          isLast
+        );
+        tailState.clean = nextTail;
+
+        if ((emit[0]?.length ?? 0) > 0) {
+          applyStreamingGainInPlace(emit, gainState, this.loudnorm, LIVE_SAMPLE_RATE);
+          pushAudioBufferChunk(emit[0]);
+        }
+      };
+
+      for await (const wrapped of sink.buffers(seekSec)) {
+        if (this.disposed || gen !== this.seekGen || abort.signal.aborted) break;
+
+        const buf = wrapped.buffer;
+        if (emitStartSec === null) {
+          emitStartSec = Math.max(0, wrapped.timestamp);
+          this.pumpCursorSec = emitStartSec;
+        }
+
+        const bufCh = buf.numberOfChannels;
+        const mono = new Float32Array(buf.length);
+        const scale = 1 / bufCh;
+        for (let ch = 0; ch < bufCh; ch++) {
+          const src = buf.getChannelData(ch);
+          for (let i = 0; i < buf.length; i++) {
+            mono[i] += src[i] * scale;
+          }
+        }
+        const resampled = resampleLinear(mono, buf.sampleRate, LIVE_SAMPLE_RATE);
+        pendingMono.push(resampled);
+        pendingFrames += resampled.length;
+
+        const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
+        while (pendingFrames >= neededFresh + overlapFrames) {
+          const batch = takeMonoFrames(tailState.raw === null ? windowFrames : stepFrames);
+          await processLiveSlice(batch, false);
+          if (this.disposed || gen !== this.seekGen) break;
+        }
+      }
+
+      if (!this.disposed && gen === this.seekGen && !abort.signal.aborted) {
+        if (pendingFrames > 0) {
+          const rest = takeMonoFrames(pendingFrames);
+          await processLiveSlice(rest, true);
+        } else if (tailState.clean && (tailState.clean[0]?.length ?? 0) > 0) {
+          applyStreamingGainInPlace(
+            tailState.clean,
+            gainState,
+            this.loudnorm,
+            LIVE_SAMPLE_RATE
+          );
+          pushAudioBufferChunk(tailState.clean[0]);
+          tailState.clean = null;
+        }
+        this.reachedEof = true;
+        this.tickSync();
+      }
+    } catch (err) {
+      if (abort.signal.aborted || this.disposed || gen !== this.seekGen) return;
+      if (err instanceof Error && err.message === "Cancelled") return;
+      this.setStatus("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.input === input) {
+        this.input = null;
+      }
+      input.dispose();
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.seekGen += 1;
+    this.currentAbort?.abort();
+    if (this.syncTimer !== null) {
+      window.clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    this.detachMediaListeners();
+    this.stopAllScheduledSources();
+    this.chunks = [];
+    this.input?.dispose();
+    this.input = null;
+    void this.audioCtx?.close().catch(() => {});
+    this.audioCtx = null;
+    this.gainNode = null;
+    void offlineClient.releaseSession().catch(() => {});
+  }
+}

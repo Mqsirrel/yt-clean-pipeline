@@ -10,6 +10,7 @@ import {
   Moon,
   Music,
   Play,
+  Radio,
   Settings,
   SlidersHorizontal,
   Sun,
@@ -19,6 +20,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { LiveWatchModal } from "./components/LiveWatchModal.tsx";
 import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
 import { PlayerModal } from "./components/PlayerModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
@@ -35,8 +37,9 @@ import {
   extractCompressedAudio,
   inspectMediaFile,
   remuxWithCleanM4a,
-  remuxWithCleanPcm,
+  streamSeparateAndRemux,
   type MediaInspection,
+  type RemuxResult,
 } from "./lib/media.ts";
 import { checkOfflineCacheStatus, prefetchOfflineBundle } from "./lib/offlineCache.ts";
 import { offlineClient } from "./lib/offlineClient.ts";
@@ -67,6 +70,8 @@ const LS_PROC_PREF = "ytclean_proc_pref";
 const LS_QUALITY_PREF = "ytclean_quality_pref";
 const LS_SFX_LEVEL = "ytclean_sfx_level";
 const LS_LOUDNORM = "ytclean_loudnorm";
+const LS_DUAL_TRACK = "ytclean_dual_track";
+const LS_RESTORE_VOICE = "ytclean_restore_voice";
 
 function readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -112,6 +117,21 @@ export default function App() {
       return true;
     }
   });
+  const [dualTrack, setDualTrack] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LS_DUAL_TRACK) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [restoreVoice, setRestoreVoice] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LS_RESTORE_VOICE) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [liveWatchOpen, setLiveWatchOpen] = useState(false);
   const [themePref, setThemePref] = useState<ThemePreference>(() =>
     readEnum(LS_THEME, ["light", "dark", "system"], "light")
   );
@@ -252,10 +272,12 @@ export default function App() {
       localStorage.setItem(LS_QUALITY_PREF, qualityPref);
       localStorage.setItem(LS_SFX_LEVEL, sfxLevel);
       localStorage.setItem(LS_LOUDNORM, String(loudnorm));
+      localStorage.setItem(LS_DUAL_TRACK, String(dualTrack));
+      localStorage.setItem(LS_RESTORE_VOICE, String(restoreVoice));
     } catch {
       // Ignore storage quota errors
     }
-  }, [processingPref, qualityPref, sfxLevel, loudnorm]);
+  }, [processingPref, qualityPref, sfxLevel, loudnorm, dualTrack, restoreVoice]);
 
   useEffect(() => {
     if (!processing) return;
@@ -298,6 +320,7 @@ export default function App() {
     setCloudErrorCanRetryLocal(false);
     setFallbackNotice(null);
     setPreviewAudio(null);
+    setLiveWatchOpen(false);
     setInspectingFile(true);
     try {
       const info = await inspectMediaFile(file);
@@ -450,24 +473,18 @@ export default function App() {
 
     const runDevicePipeline = async (modelToUse: OfflineModelId) => {
       setActiveTarget("device");
-      const decoded = await decodeAudioToPcm(file, (pct, detail) => {
-        setProgressPct(pct);
-        setStageDetail(detail);
-      });
-      if (controller.signal.aborted) throw new Error("Cancelled");
-
-      setProgressPct(22);
+      setProgressPct(10);
       setStageDetail(
-        cacheStatus[modelToUse] ? "Removing music…" : "Downloading engine (once)…"
+        cacheStatus[modelToUse] ? "Reading audio…" : "Downloading engine (once)…"
       );
-
-      const sepRes = await offlineClient.separate({
-        channelData: decoded.channelData,
-        sampleRate: decoded.sampleRate,
+      const remuxed = await streamSeparateAndRemux({
+        file,
+        baseName: title,
         model: modelToUse,
         preset,
         sfxGain,
         loudnorm,
+        dualTrack,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -476,16 +493,6 @@ export default function App() {
       });
 
       void refreshCacheStatus();
-      const remuxed = await remuxWithCleanPcm(
-        file,
-        sepRes.channelData,
-        sepRes.sampleRate,
-        title,
-        (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        }
-      );
       return { remuxed, engineLabel: "On-device" as const };
     };
 
@@ -505,6 +512,7 @@ export default function App() {
         preset: plan.hfPreset,
         sfxGain,
         loudnorm,
+        restoreVoice: hasCloudBoost && restoreVoice,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -512,16 +520,22 @@ export default function App() {
         signal: controller.signal,
       });
 
-      const remuxed = await remuxWithCleanM4a(file, hfRes.cleanBlob, title, (pct, detail) => {
-        setProgressPct(pct);
-        setStageDetail(detail);
-      });
+      const remuxed = await remuxWithCleanM4a(
+        file,
+        hfRes.cleanBlob,
+        title,
+        (pct, detail) => {
+          setProgressPct(pct);
+          setStageDetail(detail);
+        },
+        { dualTrack }
+      );
       return { remuxed, engineLabel: "Cloud boost" as const };
     };
 
     try {
       let outcome: {
-        remuxed: Awaited<ReturnType<typeof remuxWithCleanPcm>>;
+        remuxed: RemuxResult;
         engineLabel: "On-device" | "Cloud boost";
       };
 
@@ -602,6 +616,7 @@ export default function App() {
   }
   summaryParts.push(qualityPref === "high" ? t.summaryHighQuality : t.summaryFast);
   if (loudnorm) summaryParts.push(t.summaryNormalize);
+  if (dualTrack) summaryParts.push(t.summaryDualTrack);
   const optionsSummary = summaryParts.join(" · ");
 
   return (
@@ -1078,6 +1093,44 @@ export default function App() {
                         className="h-4 w-4 accent-[var(--accent)]"
                       />
                     </label>
+
+                    {/* Dual-track MP4 */}
+                    <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-primary)]">
+                          {t.dualTrackLabel}
+                        </p>
+                        <p className="text-[11px] text-[var(--ink-secondary)]">
+                          {t.dualTrackDesc}
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={dualTrack}
+                        onChange={(e) => setDualTrack(e.target.checked)}
+                        className="h-4 w-4 accent-[var(--accent)]"
+                      />
+                    </label>
+
+                    {/* Restore voice clarity — ONLY visible when HF token + Space URL are saved */}
+                    {hasCloudBoost && (
+                      <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+                        <div>
+                          <p className="text-xs font-medium text-[var(--ink-primary)]">
+                            {t.restoreVoiceLabel}
+                          </p>
+                          <p className="text-[11px] text-[var(--ink-secondary)]">
+                            {t.restoreVoiceDesc}
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={restoreVoice}
+                          onChange={(e) => setRestoreVoice(e.target.checked)}
+                          className="h-4 w-4 accent-[var(--accent)]"
+                        />
+                      </label>
+                    )}
                   </div>
                 )}
               </div>
@@ -1128,32 +1181,43 @@ export default function App() {
               )}
 
               {stagedClip && (
-                <div className="flex flex-col gap-2.5 sm:flex-row">
-                  {stagedClip.info.durationSec > 20 && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
-                      onClick={() => void handleQuickPreview()}
-                      className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-sm font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:w-44"
+                      onClick={() => setLiveWatchOpen(true)}
+                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
-                      {previewLoading ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          <span>{t.previewing}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                          <span>{t.preview10s}</span>
-                        </>
-                      )}
+                      <Radio className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t.watchLiveClean}</span>
                     </button>
-                  )}
+                    {stagedClip.info.durationSec > 20 && (
+                      <button
+                        type="button"
+                        disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
+                        onClick={() => void handleQuickPreview()}
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      >
+                        {previewLoading ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>{t.previewing}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-3.5 w-3.5 fill-current" />
+                            <span>{t.preview10s}</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
                     disabled={Boolean(stagedPlan?.blockedOffline) || previewLoading}
                     onClick={() => void startProcessing(false)}
-                    className="inline-flex min-h-[52px] flex-1 items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
+                    className="inline-flex min-h-[52px] w-full items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
                   >
                     {t.removeMusic}
                   </button>
@@ -1196,6 +1260,23 @@ export default function App() {
           />
         </section>
       </main>
+
+      <LiveWatchModal
+        open={liveWatchOpen}
+        file={stagedClip?.file ?? null}
+        title={stagedClip?.title ?? t.yourClip}
+        hasVideo={Boolean(stagedClip?.info.hasVideo)}
+        durationSec={stagedClip?.info.durationSec ?? 0}
+        preset={preset}
+        sfxGain={SFX_GAIN_MAP[sfxLevel]}
+        loudnorm={loudnorm}
+        lang={lang}
+        onClose={() => setLiveWatchOpen(false)}
+        onSaveCleanCopy={() => {
+          setLiveWatchOpen(false);
+          void startProcessing(false);
+        }}
+      />
 
       <PlayerModal
         item={playingItem}

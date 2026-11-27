@@ -101,7 +101,7 @@ export function resampleLinear(
 
 /**
  * Overlap-add a processed window into destination channels using complementary linear ramps
- * so 60-second windows stitch with exact unity gain (1.0) across boundaries.
+ * so windows stitch with exact unity gain (1.0) across boundaries.
  */
 export function crossfadeWindowInto(
   dest: Float32Array[],
@@ -130,6 +130,129 @@ export function crossfadeWindowInto(
       dst[startFrame + i] += src[i] * w;
     }
   }
+}
+
+/**
+ * Blend the leading overlap with the previous window's tail using complementary linear ramps
+ * (exact unity gain = 1.0) and emit everything except the trailing overlap tail unless isLast.
+ * Keeps peak crossfade memory bounded to ~1 second of PCM between streaming windows.
+ */
+export function spliceCrossfadeChunk(
+  prevTail: Float32Array[] | null,
+  currentChunk: Float32Array[],
+  overlapFrames: number,
+  isLast: boolean
+): { emit: Float32Array[]; nextTail: Float32Array[] | null } {
+  const numChannels = currentChunk.length;
+  if (numChannels === 0) {
+    return { emit: [], nextTail: null };
+  }
+
+  const len = currentChunk[0].length;
+  const ov = Math.max(0, Math.min(overlapFrames, prevTail?.[0]?.length ?? 0, len));
+
+  if (prevTail && ov > 0) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const dst = currentChunk[ch];
+      const tail = prevTail[Math.min(ch, prevTail.length - 1)];
+      for (let i = 0; i < ov; i++) {
+        const wCur = (i + 0.5) / ov;
+        const wPrev = 1 - wCur;
+        dst[i] = tail[i] * wPrev + dst[i] * wCur;
+      }
+    }
+  }
+
+  if (isLast) {
+    return { emit: currentChunk, nextTail: null };
+  }
+
+  if (overlapFrames <= 0) {
+    return { emit: currentChunk, nextTail: null };
+  }
+
+  if (len <= overlapFrames) {
+    const nextTail = currentChunk.map((ch) => new Float32Array(ch));
+    const emit = currentChunk.map(() => new Float32Array(0));
+    return { emit, nextTail };
+  }
+
+  const emitFrames = len - overlapFrames;
+  const emit = currentChunk.map((ch) => ch.subarray(0, emitFrames));
+  const nextTail = currentChunk.map((ch) => new Float32Array(ch.subarray(emitFrames, len)));
+  return { emit, nextTail };
+}
+
+export interface StreamingGainState {
+  currentGain: number;
+}
+
+/**
+ * Smooth, bounded per-window loudness leveler for long streaming exports so peak RAM stays
+ * flat without requiring a full-file second pass.
+ */
+export function applyStreamingGainInPlace(
+  channels: Float32Array[],
+  state: StreamingGainState,
+  enabled: boolean,
+  sampleRate = 44100
+): void {
+  const numChannels = channels.length;
+  const len = channels[0]?.length ?? 0;
+  if (!enabled || numChannels === 0 || len === 0) return;
+
+  let sumSq = 0;
+  let totalSamples = 0;
+  for (let ch = 0; ch < numChannels; ch++) {
+    const arr = channels[ch];
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      sumSq += v * v;
+    }
+    totalSamples += arr.length;
+  }
+  if (totalSamples === 0) return;
+
+  const rms = Math.sqrt(sumSq / totalSamples);
+  let targetGain = state.currentGain;
+  if (rms > 1e-6) {
+    const meanDb = 20 * Math.log10(rms);
+    if (meanDb > -70) {
+      const gainDb = Math.max(-6, Math.min(12, -18 - meanDb));
+      targetGain = Math.pow(10, gainDb / 20);
+    }
+  }
+
+  const startGain = state.currentGain;
+  const endGain = startGain * 0.35 + targetGain * 0.65;
+  const rampFrames = Math.max(1, Math.min(len, Math.round(sampleRate * 0.2)));
+
+  let peak = 0;
+  for (let ch = 0; ch < numChannels; ch++) {
+    const arr = channels[ch];
+    for (let i = 0; i < arr.length; i++) {
+      const g =
+        i < rampFrames
+          ? startGain + (endGain - startGain) * ((i + 1) / rampFrames)
+          : endGain;
+      const v = arr[i] * g;
+      arr[i] = v;
+      const abs = v < 0 ? -v : v;
+      if (abs > peak) peak = abs;
+    }
+  }
+
+  if (peak > 0.96) {
+    const limScale = 0.95 / peak;
+    for (let ch = 0; ch < numChannels; ch++) {
+      const arr = channels[ch];
+      for (let i = 0; i < arr.length; i++) {
+        arr[i] = Math.tanh(arr[i] * limScale) * 0.96;
+      }
+    }
+  }
+
+  state.currentGain = endGain;
 }
 
 /** Combine dialogue and optional SFX stems with soft limiting, optional cleanup, and loudness norm. */

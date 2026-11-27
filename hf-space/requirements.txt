@@ -13,4 +13,5 @@ httpx
 rotary-embedding-torch
 huggingface_hub
 safetensors
+clearvoice
 git+https://github.com/JusperLee/Dynamic-Band-Splitting.git

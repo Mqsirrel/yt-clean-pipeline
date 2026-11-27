@@ -224,7 +224,78 @@ def _setup_msst_imports(msst_root: Path) -> None:
         _sys.path.insert(0, str(msst_root))
 
 
-def _run_bandit_gpu(input_flac: Path, out_flac: Path, sfx_gain: float) -> str:
+def _restore_voice_stem(
+    speech: np.ndarray,
+    sr: int,
+    work_dir: Path | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Optionally polish speech stem with ClearerVoice (MossFormer2_SE_48K) before SFX remix.
+
+    Expects `speech` shaped (channels, samples) or (samples,) float32. Returns
+    `(restored_speech, did_restore)` and safely falls back to the input stem on error.
+    """
+    if speech.size == 0:
+        return speech, False
+
+    was_1d = speech.ndim == 1
+    arr = np.atleast_2d(np.asarray(speech, dtype=np.float32))
+    num_ch, orig_len = arr.shape
+
+    try:
+        import soundfile as sf
+        import torch
+        import torchaudio
+        from clearvoice import ClearVoice  # type: ignore[import-not-found]
+    except Exception:
+        return speech, False
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ytclean_cv_", dir=str(work_dir) if work_dir else None))
+    try:
+        if "clearvoice_se" not in _MODEL_STATE:
+            _MODEL_STATE["clearvoice_se"] = ClearVoice(
+                task="speech_enhancement",
+                model_names=["MossFormer2_SE_48K"],
+            )
+        cv = _MODEL_STATE["clearvoice_se"]
+
+        target_sr = 48000
+        t_arr = torch.from_numpy(arr.copy())
+        if sr != target_sr:
+            t_48k = torchaudio.functional.resample(t_arr, sr, target_sr)
+        else:
+            t_48k = t_arr
+
+        restored_channels: list[torch.Tensor] = []
+        for ch in range(num_ch):
+            in_wav = tmp_dir / f"speech_ch{ch}.wav"
+            sf.write(in_wav, t_48k[ch].cpu().numpy(), target_sr, subtype="FLOAT")
+            out_raw = cv(input_path=str(in_wav), online_write=False)
+            out_np = np.asarray(out_raw, dtype=np.float32)
+            if out_np.ndim > 1:
+                out_np = out_np.reshape(-1)
+            t_out = torch.from_numpy(out_np).unsqueeze(0)
+            if sr != target_sr:
+                t_out = torchaudio.functional.resample(t_out, target_sr, sr)
+            restored_channels.append(t_out.squeeze(0))
+
+        min_len = min(orig_len, *(c.shape[-1] for c in restored_channels))
+        out_stack = np.zeros((num_ch, orig_len), dtype=np.float32)
+        for ch, c in enumerate(restored_channels):
+            out_stack[ch, :min_len] = c[:min_len].cpu().numpy()
+
+        return (out_stack[0] if was_1d else out_stack), True
+    except Exception:
+        return speech, False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _run_bandit_gpu(
+    input_flac: Path,
+    out_flac: Path,
+    sfx_gain: float,
+    restore_voice: bool = False,
+) -> tuple[str, bool]:
     import httpx
     import soundfile as sf
     import torch
@@ -348,13 +419,24 @@ def _run_bandit_gpu(input_flac: Path, out_flac: Path, sfx_gain: float) -> str:
         torch.cuda.empty_cache()
 
     stems = {name: result_np[idx] for idx, name in enumerate(stems_order)}
-    mixed = mix_stems(stems["speech"], stems["effects"], sfx_gain=sfx_gain)
+    speech_stem = stems["speech"]
+    voice_restored = False
+    if restore_voice:
+        speech_stem, voice_restored = _restore_voice_stem(
+            speech_stem, sr, work_dir=out_flac.parent
+        )
+    mixed = mix_stems(speech_stem, stems["effects"], sfx_gain=sfx_gain)
     sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
     gc.collect()
-    return BANDIT_MODEL_NAME
+    return BANDIT_MODEL_NAME, voice_restored
 
 
-def _run_dbs_tiger_gpu(input_flac: Path, out_flac: Path, sfx_gain: float) -> str:
+def _run_dbs_tiger_gpu(
+    input_flac: Path,
+    out_flac: Path,
+    sfx_gain: float,
+    restore_voice: bool = False,
+) -> tuple[str, bool]:
     import soundfile as sf
     import torch
     from dbs.models import DBSTIGER
@@ -436,13 +518,23 @@ def _run_dbs_tiger_gpu(input_flac: Path, out_flac: Path, sfx_gain: float) -> str
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    mixed = mix_stems(result_np[2], result_np[1], sfx_gain=sfx_gain)
+    speech_stem = result_np[2]
+    voice_restored = False
+    if restore_voice:
+        speech_stem, voice_restored = _restore_voice_stem(
+            speech_stem, sr, work_dir=out_flac.parent
+        )
+    mixed = mix_stems(speech_stem, result_np[1], sfx_gain=sfx_gain)
     sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
     gc.collect()
-    return "DBS-TIGER-DnR"
+    return "DBS-TIGER-DnR", voice_restored
 
 
-def _run_roformer_gpu(input_flac: Path, out_flac: Path) -> str:
+def _run_roformer_gpu(
+    input_flac: Path,
+    out_flac: Path,
+    restore_voice: bool = False,
+) -> tuple[str, bool]:
     import logging
     import torch
     from audio_separator.separator import Separator
@@ -487,9 +579,22 @@ def _run_roformer_gpu(input_flac: Path, out_flac: Path) -> str:
                 break
     if vocals_file is None:
         raise RuntimeError(f"audio-separator produced no vocals file: {files}")
-    shutil.move(str(vocals_file), str(out_flac))
+    voice_restored = False
+    if restore_voice:
+        import soundfile as sf
+
+        data, sr = sf.read(vocals_file, dtype="float32", always_2d=True)
+        restored, voice_restored = _restore_voice_stem(
+            data.T, sr, work_dir=out_flac.parent
+        )
+        if voice_restored:
+            sf.write(out_flac, np.atleast_2d(restored).T, sr, format="FLAC", subtype="PCM_24")
+        else:
+            shutil.move(str(vocals_file), str(out_flac))
+    else:
+        shutil.move(str(vocals_file), str(out_flac))
     shutil.rmtree(tmp_out, ignore_errors=True)
-    return ROFORMER_MODEL_NAME
+    return ROFORMER_MODEL_NAME, voice_restored
 
 
 @spaces.GPU(duration=90)
@@ -498,7 +603,8 @@ def _separate_on_gpu(
     out_flac_str: str,
     preset: str,
     sfx_gain: float,
-) -> tuple[str, str]:
+    restore_voice: bool = False,
+) -> tuple[str, str, bool]:
     import torch
 
     spec = select_preset_spec(preset)
@@ -507,12 +613,18 @@ def _separate_on_gpu(
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
 
     if spec["mode"] == "dbs_tiger":
-        model_used = _run_dbs_tiger_gpu(input_flac, out_flac, sfx_gain)
+        model_used, voice_restored = _run_dbs_tiger_gpu(
+            input_flac, out_flac, sfx_gain, restore_voice=restore_voice
+        )
     elif spec["mode"] == "roformer":
-        model_used = _run_roformer_gpu(input_flac, out_flac)
+        model_used, voice_restored = _run_roformer_gpu(
+            input_flac, out_flac, restore_voice=restore_voice
+        )
     else:
-        model_used = _run_bandit_gpu(input_flac, out_flac, sfx_gain)
-    return model_used, gpu_name
+        model_used, voice_restored = _run_bandit_gpu(
+            input_flac, out_flac, sfx_gain, restore_voice=restore_voice
+        )
+    return model_used, gpu_name, voice_restored
 
 
 def separate(
@@ -520,6 +632,7 @@ def separate(
     preset: str = "speech_sfx",
     sfx_gain: float = 1.0,
     loudnorm: bool = True,
+    restore_voice: bool = False,
 ) -> tuple[str, str]:
     """Separate music from speech/SFX and return (clean.m4a path, metadata JSON)."""
     if not audio_file or not Path(audio_file).is_file():
@@ -532,9 +645,19 @@ def separate(
     clean_m4a = work_dir / "clean.m4a"
 
     decode_to_flac_44k(Path(audio_file), input_flac)
-    model_used, gpu_name = _separate_on_gpu(
-        str(input_flac), str(clean_flac), preset, float(sfx_gain)
-    )
+    if restore_voice:
+        res = _separate_on_gpu(
+            str(input_flac), str(clean_flac), preset, float(sfx_gain), True
+        )
+    else:
+        res = _separate_on_gpu(
+            str(input_flac), str(clean_flac), preset, float(sfx_gain)
+        )
+    if len(res) == 3:
+        model_used, gpu_name, voice_restored = res
+    else:
+        model_used, gpu_name = res  # Backward-compatible unpack for 2-tuple stubs
+        voice_restored = False
     encode_m4a_192k(clean_flac, clean_m4a, loudnorm=bool(loudnorm))
     input_flac.unlink(missing_ok=True)
     clean_flac.unlink(missing_ok=True)
@@ -543,6 +666,7 @@ def separate(
         "model_used": model_used,
         "gpu_name": gpu_name,
         "preset": preset,
+        "voice_restored": bool(voice_restored),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     return str(clean_m4a), json.dumps(meta)
@@ -564,6 +688,9 @@ def build_demo() -> gr.Blocks:
                 )
                 sfx_gain_in = gr.Slider(0.0, 1.5, value=1.0, step=0.05, label="SFX Gain")
                 loudnorm_in = gr.Checkbox(value=True, label="Normalize Loudness (-18 dB)")
+                restore_voice_in = gr.Checkbox(
+                    value=False, label="Restore Voice Clarity (MossFormer2)"
+                )
                 run_btn = gr.Button("Remove Music", variant="primary")
         with gr.Row():
             audio_out = gr.Audio(label="Cleaned Audio (.m4a)", type="filepath")
@@ -571,7 +698,7 @@ def build_demo() -> gr.Blocks:
 
         run_btn.click(
             fn=separate,
-            inputs=[audio_in, preset_in, sfx_gain_in, loudnorm_in],
+            inputs=[audio_in, preset_in, sfx_gain_in, loudnorm_in, restore_voice_in],
             outputs=[audio_out, meta_out],
             api_name="separate",
         )

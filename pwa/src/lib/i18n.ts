@@ -126,6 +126,17 @@ export interface Messages {
   spaceEnterUrlMsg: string;
   spaceHttpErrorMsg: (status: number) => string;
   spaceUnreachableMsg: string;
+  watchLiveClean: string;
+  liveModalTitle: string;
+  liveBuffering: string;
+  liveReady: string;
+  liveHint: string;
+  saveCleanCopy: string;
+  dualTrackLabel: string;
+  dualTrackDesc: string;
+  restoreVoiceLabel: string;
+  restoreVoiceDesc: string;
+  summaryDualTrack: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -240,6 +251,17 @@ export const MESSAGES: Record<Language, Messages> = {
     spaceEnterUrlMsg: "Enter Space URL first.",
     spaceHttpErrorMsg: (status) => `Error HTTP ${status}`,
     spaceUnreachableMsg: "Unreachable",
+    watchLiveClean: "Watch live",
+    liveModalTitle: "Watch live clean",
+    liveBuffering: "Buffering clean audio…",
+    liveReady: "Live clean",
+    liveHint: "Plays in real time on device. Tap Save to export a file.",
+    saveCleanCopy: "Save clean copy",
+    dualTrackLabel: "Dual-track MP4",
+    dualTrackDesc: "Keep Original as Track 2 (switch in VLC/QuickTime)",
+    restoreVoiceLabel: "Restore voice clarity",
+    restoreVoiceDesc: "Cloud MossFormer2 voice polish",
+    summaryDualTrack: "Dual track",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -352,5 +374,16 @@ export const MESSAGES: Record<Language, Messages> = {
     spaceEnterUrlMsg: "أدخل رابط المساحة أولًا.",
     spaceHttpErrorMsg: (status) => `خطأ HTTP ${status}`,
     spaceUnreachableMsg: "تعذر الاتصال",
+    watchLiveClean: "مشاهدة مباشرة",
+    liveModalTitle: "مشاهدة بدون موسيقى",
+    liveBuffering: "تجهيز الصوت النظيف…",
+    liveReady: "مباشر · نظيف",
+    liveHint: "يعمل مباشرة على جهازك. اضغط حفظ لتصدير الملف.",
+    saveCleanCopy: "حفظ نسخة نظيفة",
+    dualTrackLabel: "ملف بمسارين صوت",
+    dualTrackDesc: "النظيف افتراضيًا + الأصلي كمسار ثانٍ",
+    restoreVoiceLabel: "تحسين وضوح الصوت",
+    restoreVoiceDesc: "تنقية الصوت بالسحابة (MossFormer2)",
+    summaryDualTrack: "مساران",
   },
 };

@@ -1,5 +1,10 @@
 /// <reference lib="webworker" />
-import separate, { models, REVISIONS } from "@audio/neural-separate";
+import { load as neuralLoad, type Session as NeuralSession } from "@audio/neural-runtime";
+import separate, {
+  models,
+  REVISIONS,
+  type Session as SeparateSession,
+} from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
 
 export type OfflineModelId = "mrx" | "tiger";
@@ -13,6 +18,19 @@ export interface CacheCheckResult {
 type WorkerRequest =
   | { type: "check_cache" }
   | { type: "prefetch"; model: OfflineModelId }
+  | { type: "release_session" }
+  | {
+      type: "separate_chunk";
+      id: string;
+      channelData: Float32Array[];
+      sampleRate: number;
+      model: OfflineModelId;
+      preset: "speech_sfx" | "speech_only";
+      sfxGain: number;
+      loudnorm: boolean;
+      postCleanup?: boolean;
+      baseUrl: string;
+    }
   | {
       type: "separate";
       id: string;
@@ -25,15 +43,48 @@ type WorkerRequest =
       baseUrl: string;
     };
 
-const WINDOW_SEC = 60;
-const OVERLAP_SEC = 2;
+const WINDOW_SEC = 24;
+const OVERLAP_SEC = 1;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+let activeSession: {
+  key: string;
+  real: NeuralSession;
+  revokeBlob: (() => void) | null;
+} | null = null;
+
+function releaseActiveSession(): void {
+  if (!activeSession) return;
+  try {
+    activeSession.real.free();
+  } catch {
+    // Ignore double-free errors
+  }
+  try {
+    activeSession.revokeBlob?.();
+  } catch {
+    // Ignore URL revoke errors
+  }
+  activeSession = null;
+}
 
 function getHostedModelUrl(model: OfflineModelId): string {
   const preset = models[model];
   const rev = REVISIONS[model];
   return `https://huggingface.co/${preset.repo}/resolve/${rev}/${preset.file}`;
+}
+
+function getSameOriginModelUrl(model: OfflineModelId, baseUrl: string): string {
+  const preset = models[model];
+  const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  return `${normalizedBase}models/${model}/${preset.file}`;
+}
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function hasWebGpuAdapter(): Promise<boolean> {
@@ -63,15 +114,101 @@ async function checkCacheStatus(): Promise<CacheCheckResult> {
     return { mrx: false, tiger: false, webgpu };
   }
   const store = await caches.open("audio-neural");
-  const [mrxHit, tigerHit] = await Promise.all([
+  const baseUrl = new URL("../", self.location.href).href;
+  const [mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+    store.match(getSameOriginModelUrl("mrx", baseUrl)),
     store.match(getHostedModelUrl("mrx")),
+    store.match(getSameOriginModelUrl("tiger", baseUrl)),
     store.match(getHostedModelUrl("tiger")),
   ]);
   return {
-    mrx: Boolean(mrxHit),
-    tiger: Boolean(tigerHit),
+    mrx: Boolean(mrxSame || mrxHosted),
+    tiger: Boolean(tigerSame || tigerHosted),
     webgpu,
   };
+}
+
+async function fetchModelBytesSafe(
+  model: OfflineModelId,
+  baseUrl: string
+): Promise<Uint8Array> {
+  const expectedSha = models[model].sha256;
+  const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
+  const hostedUrl = getHostedModelUrl(model);
+  const store = typeof caches !== "undefined" ? await caches.open("audio-neural") : null;
+
+  if (store) {
+    const hitSame = await store.match(sameOriginUrl);
+    const hitHosted = hitSame ? null : await store.match(hostedUrl);
+    const hit = hitSame || hitHosted;
+    const hitKey = hitSame ? sameOriginUrl : hostedUrl;
+    if (hit) {
+      const bytes = new Uint8Array(await hit.arrayBuffer());
+      if (!expectedSha || (await computeSha256Hex(bytes)) === expectedSha) {
+        return bytes;
+      }
+      await store.delete(hitKey).catch(() => {});
+    }
+  }
+
+  let res = await fetch(sameOriginUrl, { mode: "same-origin" }).catch(() => null);
+  const ct = res?.headers.get("content-type") || "";
+  if (!res || !res.ok || ct.includes("text/html")) {
+    res = await fetch(hostedUrl, { mode: "cors", credentials: "omit" });
+  }
+  if (!res.ok) {
+    throw new Error(`Failed to download ${model} (${res.status})`);
+  }
+
+  // Never call res.clone() inside Worker on iOS Safari; read into Uint8Array once.
+  let bytes: Uint8Array;
+  const reader = res.body?.getReader?.();
+  if (reader) {
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length > 0) {
+        chunks.push(value);
+        loaded += value.length;
+      }
+    }
+    bytes = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      bytes.set(c, offset);
+      offset += c.length;
+    }
+  } else {
+    bytes = new Uint8Array(await res.arrayBuffer());
+  }
+
+  if (expectedSha) {
+    const actual = await computeSha256Hex(bytes);
+    if (actual !== expectedSha) {
+      throw new Error(`Model checksum mismatch for ${model}`);
+    }
+  }
+
+  if (store) {
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "application/octet-stream" });
+    await store
+      .put(
+        sameOriginUrl,
+        new Response(blob, {
+          status: 200,
+          statusText: "OK",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(blob.size),
+          },
+        })
+      )
+      .catch(() => {});
+  }
+
+  return bytes;
 }
 
 async function prefetchModel(model: OfflineModelId): Promise<void> {
@@ -143,15 +280,19 @@ async function resolveWebGpuWasmPaths(
   const virtualWasmUrl = `${ortBase}ort-wasm-simd-threaded.asyncify.wasm`;
 
   const store = typeof caches !== "undefined" ? await caches.open("ytclean-pwa-v1") : null;
-  let bytes: Uint8Array | null = null;
+  let blob: Blob | null = null;
   if (store) {
     const hit = await store.match(virtualWasmUrl);
     if (hit) {
-      bytes = new Uint8Array(await hit.arrayBuffer());
+      const cachedBlob = await hit.blob();
+      blob =
+        cachedBlob.type === "application/wasm"
+          ? cachedBlob
+          : new Blob([cachedBlob], { type: "application/wasm" });
     }
   }
 
-  if (!bytes) {
+  if (!blob) {
     const [r0, r1] = await Promise.all([
       fetch(`${virtualWasmUrl}.part0`),
       fetch(`${virtualWasmUrl}.part1`),
@@ -159,32 +300,106 @@ async function resolveWebGpuWasmPaths(
     if (!r0.ok || !r1.ok) {
       throw new Error("Failed to load WebGPU WASM runtime chunks.");
     }
-    const [b0, b1] = await Promise.all([
-      r0.arrayBuffer().then((b) => new Uint8Array(b)),
-      r1.arrayBuffer().then((b) => new Uint8Array(b)),
-    ]);
-    bytes = new Uint8Array(b0.length + b1.length);
-    bytes.set(b0, 0);
-    bytes.set(b1, b0.length);
+    const [b0, b1] = await Promise.all([r0.blob(), r1.blob()]);
+    blob = new Blob([b0, b1], { type: "application/wasm" });
     if (store) {
-      const copy = new Uint8Array(bytes);
       await store
         .put(
           virtualWasmUrl,
-          new Response(copy, { headers: { "Content-Type": "application/wasm" } })
+          new Response(blob, {
+            status: 200,
+            statusText: "OK",
+            headers: {
+              "Content-Type": "application/wasm",
+              "Content-Length": String(blob.size),
+            },
+          })
         )
         .catch(() => {});
     }
   }
 
-  const blobUrl = URL.createObjectURL(
-    new Blob([bytes.buffer as ArrayBuffer], { type: "application/wasm" })
-  );
+  const blobUrl = URL.createObjectURL(blob);
   return {
     mjs,
     wasm: blobUrl,
     revoke: () => URL.revokeObjectURL(blobUrl),
   };
+}
+
+function wrapPersistentSession(real: NeuralSession): SeparateSession {
+  return {
+    inputs: real.inputs.map((i) => ({
+      name: i.name,
+      dims: i.dims?.map((d) => (typeof d === "number" ? d : -1)),
+    })),
+    outputs: real.outputs.map((o) => ({ name: o.name })),
+    run: (feeds) =>
+      real.run(feeds as Parameters<NeuralSession["run"]>[0]) as ReturnType<
+        SeparateSession["run"]
+      >,
+    // No-op free so separate() keeps the ONNX session alive across streaming chunks/windows.
+    free() {},
+  };
+}
+
+async function getOrCreateSession(
+  model: OfflineModelId,
+  device: "webgpu" | "wasm",
+  baseUrl: string
+): Promise<SeparateSession> {
+  const key = `${model}:${device}:${baseUrl}`;
+  if (activeSession?.key === key) {
+    return wrapPersistentSession(activeSession.real);
+  }
+
+  releaseActiveSession();
+
+  let wasmPaths: string | { mjs: string; wasm: string } = `${baseUrl}ort/`;
+  let revokeBlob: (() => void) | null = null;
+  if (device === "webgpu") {
+    const wg = await resolveWebGpuWasmPaths(baseUrl);
+    wasmPaths = { mjs: wg.mjs, wasm: wg.wasm };
+    revokeBlob = wg.revoke;
+  }
+
+  try {
+    const modelBytes = await fetchModelBytesSafe(model, baseUrl);
+    const real = await neuralLoad(modelBytes, {
+      backend: device,
+      sessionOptions: { enableCpuMemArena: false, enableMemPattern: false },
+      wasmPaths,
+    });
+    activeSession = { key, real, revokeBlob };
+    return wrapPersistentSession(real);
+  } catch (err) {
+    revokeBlob?.();
+    throw err;
+  }
+}
+
+async function runModelSliceWithPersistentSession(params: {
+  sliceData: Float32Array[];
+  sampleRate: number;
+  model: OfflineModelId;
+  device: "webgpu" | "wasm";
+  targets: string[];
+  baseUrl: string;
+  onChunkProgress?: (chunk: number, totalChunks: number) => void;
+}) {
+  const chunkOpts = params.model === "mrx" ? { chunk: 4, overlap: 0.5 } : {};
+  return separate(params.sliceData, {
+    sampleRate: params.sampleRate,
+    model: params.model,
+    device: params.device,
+    targets: params.targets,
+    ...chunkOpts,
+    weights: `${params.baseUrl}models/`,
+    session: () => getOrCreateSession(params.model, params.device, params.baseUrl),
+    progress: params.onChunkProgress
+      ? ({ chunk, totalChunks }) => params.onChunkProgress?.(chunk, totalChunks)
+      : undefined,
+  });
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -203,41 +418,75 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
-    if (msg.type === "separate") {
-      const t0 = performance.now();
-      const wasmPrefix = `${msg.baseUrl}ort/`;
+    if (msg.type === "release_session") {
+      releaseActiveSession();
+      self.postMessage({ type: "session_released" });
+      return;
+    }
+
+    if (msg.type === "separate_chunk") {
       const useWebGpu = msg.model === "tiger" && (await hasWebGpuAdapter());
       let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
       const targets = msg.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
-      const chunkOpts = msg.model === "mrx" ? { chunk: 8, overlap: 1 } : {};
 
-      const runWindow = async (
-        device: "webgpu" | "wasm",
-        sliceData: Float32Array[],
-        onChunkProgress: (chunk: number, totalChunks: number) => void
-      ) => {
-        let resolvedWasmPaths: string | { mjs: string; wasm: string } = wasmPrefix;
-        let revokeBlob: (() => void) | null = null;
-        if (device === "webgpu") {
-          const wg = await resolveWebGpuWasmPaths(msg.baseUrl);
-          resolvedWasmPaths = { mjs: wg.mjs, wasm: wg.wasm };
-          revokeBlob = wg.revoke;
-        }
-        try {
-          return await separate(sliceData, {
+      let sepResult;
+      try {
+        sepResult = await runModelSliceWithPersistentSession({
+          sliceData: msg.channelData,
+          sampleRate: msg.sampleRate,
+          model: msg.model,
+          device: backendUsed,
+          targets,
+          baseUrl: msg.baseUrl,
+        });
+      } catch (err) {
+        if (backendUsed === "webgpu") {
+          backendUsed = "wasm";
+          sepResult = await runModelSliceWithPersistentSession({
+            sliceData: msg.channelData,
             sampleRate: msg.sampleRate,
             model: msg.model,
-            device,
+            device: "wasm",
             targets,
-            ...chunkOpts,
-            weights: `${msg.baseUrl}models/`,
-            wasmPaths: resolvedWasmPaths,
-            progress: ({ chunk, totalChunks }) => onChunkProgress(chunk, totalChunks),
+            baseUrl: msg.baseUrl,
           });
-        } finally {
-          revokeBlob?.();
+        } else {
+          throw err;
         }
-      };
+      }
+
+      const finalChannels = mixAndNormalizeStems(
+        sepResult.stems.dialogue,
+        sepResult.stems.effects ?? null,
+        {
+          preset: msg.preset,
+          sfxGain: msg.sfxGain,
+          loudnorm: msg.loudnorm,
+          inPlace: true,
+          postCleanup: msg.postCleanup ?? true,
+          sampleRate: msg.sampleRate,
+        }
+      );
+
+      const transfers = finalChannels.map((c) => c.buffer);
+      self.postMessage(
+        {
+          type: "chunk_done",
+          id: msg.id,
+          channelData: finalChannels,
+          sampleRate: msg.sampleRate,
+          backendUsed,
+        },
+        transfers
+      );
+      return;
+    }
+
+    if (msg.type === "separate") {
+      const t0 = performance.now();
+      const useWebGpu = msg.model === "tiger" && (await hasWebGpuAdapter());
+      let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
+      const targets = msg.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
 
       const separateWithFallback = async (
         sliceData: Float32Array[],
@@ -258,7 +507,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         };
 
         try {
-          return await runWindow(backendUsed, sliceData, reportChunk);
+          return await runModelSliceWithPersistentSession({
+            sliceData,
+            sampleRate: msg.sampleRate,
+            model: msg.model,
+            device: backendUsed,
+            targets,
+            baseUrl: msg.baseUrl,
+            onChunkProgress: reportChunk,
+          });
         } catch (err) {
           if (backendUsed === "webgpu") {
             backendUsed = "wasm";
@@ -268,112 +525,122 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
               pct: Math.round(basePct),
               detail: "Removing music…",
             });
-            return await runWindow("wasm", sliceData, reportChunk);
+            return await runModelSliceWithPersistentSession({
+              sliceData,
+              sampleRate: msg.sampleRate,
+              model: msg.model,
+              device: "wasm",
+              targets,
+              baseUrl: msg.baseUrl,
+              onChunkProgress: reportChunk,
+            });
           }
           throw err;
         }
       };
 
-      const totalFrames = msg.channelData[0]?.length ?? 0;
-      const numChannels = msg.channelData.length;
-      const windowFrames = Math.round(WINDOW_SEC * msg.sampleRate);
-      const overlapFrames = Math.round(OVERLAP_SEC * msg.sampleRate);
+      try {
+        const totalFrames = msg.channelData[0]?.length ?? 0;
+        const numChannels = msg.channelData.length;
+        const windowFrames = Math.round(WINDOW_SEC * msg.sampleRate);
+        const overlapFrames = Math.round(OVERLAP_SEC * msg.sampleRate);
 
-      let finalChannels: Float32Array[];
+        let finalChannels: Float32Array[];
 
-      if (totalFrames <= windowFrames + overlapFrames) {
-        const sepResult = await separateWithFallback(msg.channelData, 0, 1);
-        finalChannels = mixAndNormalizeStems(
-          sepResult.stems.dialogue,
-          sepResult.stems.effects ?? null,
-          {
-            preset: msg.preset,
-            sfxGain: msg.sfxGain,
-            loudnorm: msg.loudnorm,
-            inPlace: true,
-            postCleanup: true,
-            sampleRate: msg.sampleRate,
-          }
-        );
-      } else {
-        // Bounded-RAM 60-second windowed processing so long videos never crash older iPhones
-        const step = Math.max(1, windowFrames - overlapFrames);
-        const starts: number[] = [];
-        for (let s = 0; s < totalFrames; s += step) {
-          starts.push(s);
-          if (s + windowFrames >= totalFrames) break;
-        }
-
-        finalChannels = Array.from(
-          { length: numChannels },
-          () => new Float32Array(totalFrames)
-        );
-
-        for (let w = 0; w < starts.length; w++) {
-          const start = starts[w];
-          const end = Math.min(totalFrames, start + windowFrames);
-          const sliceData = msg.channelData.map((ch) => ch.subarray(start, end));
-
-          const sepResult = await separateWithFallback(sliceData, w, starts.length);
-          const mixedWindow = mixAndNormalizeStems(
+        if (totalFrames <= windowFrames + overlapFrames) {
+          const sepResult = await separateWithFallback(msg.channelData, 0, 1);
+          finalChannels = mixAndNormalizeStems(
             sepResult.stems.dialogue,
             sepResult.stems.effects ?? null,
             {
               preset: msg.preset,
               sfxGain: msg.sfxGain,
-              loudnorm: false,
+              loudnorm: msg.loudnorm,
               inPlace: true,
               postCleanup: true,
               sampleRate: msg.sampleRate,
             }
           );
+        } else {
+          const step = Math.max(1, windowFrames - overlapFrames);
+          const starts: number[] = [];
+          for (let s = 0; s < totalFrames; s += step) {
+            starts.push(s);
+            if (s + windowFrames >= totalFrames) break;
+          }
 
-          const fadeIn = w > 0 ? overlapFrames : 0;
-          const fadeOut = w < starts.length - 1 ? overlapFrames : 0;
-          crossfadeWindowInto(finalChannels, mixedWindow, start, fadeIn, fadeOut);
+          finalChannels = Array.from(
+            { length: numChannels },
+            () => new Float32Array(totalFrames)
+          );
 
-          // Brief yield lets WebKit GC freed ONNX heap and keeps iPhone cooler + Cancel instant
-          if (w < starts.length - 1) {
-            await sleep(20);
+          for (let w = 0; w < starts.length; w++) {
+            const start = starts[w];
+            const end = Math.min(totalFrames, start + windowFrames);
+            const sliceData = msg.channelData.map((ch) => ch.subarray(start, end));
+
+            const sepResult = await separateWithFallback(sliceData, w, starts.length);
+            const mixedWindow = mixAndNormalizeStems(
+              sepResult.stems.dialogue,
+              sepResult.stems.effects ?? null,
+              {
+                preset: msg.preset,
+                sfxGain: msg.sfxGain,
+                loudnorm: false,
+                inPlace: true,
+                postCleanup: true,
+                sampleRate: msg.sampleRate,
+              }
+            );
+
+            const fadeIn = w > 0 ? overlapFrames : 0;
+            const fadeOut = w < starts.length - 1 ? overlapFrames : 0;
+            crossfadeWindowInto(finalChannels, mixedWindow, start, fadeIn, fadeOut);
+
+            if (w < starts.length - 1) {
+              await sleep(20);
+            }
+          }
+
+          for (let ch = 0; ch < msg.channelData.length; ch++) {
+            msg.channelData[ch] = new Float32Array(0);
+          }
+
+          if (msg.loudnorm) {
+            finalChannels = mixAndNormalizeStems(finalChannels, null, {
+              preset: "speech_only",
+              sfxGain: 0,
+              loudnorm: true,
+              inPlace: true,
+              postCleanup: false,
+              sampleRate: msg.sampleRate,
+            });
           }
         }
 
-        // Release input PCM buffers before final loudness pass
-        for (let ch = 0; ch < msg.channelData.length; ch++) {
-          msg.channelData[ch] = new Float32Array(0);
-        }
-
-        if (msg.loudnorm) {
-          finalChannels = mixAndNormalizeStems(finalChannels, null, {
-            preset: "speech_only",
-            sfxGain: 0,
-            loudnorm: true,
-            inPlace: true,
-            postCleanup: false,
+        const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+        const transfers = finalChannels.map((c) => c.buffer);
+        self.postMessage(
+          {
+            type: "done",
+            id: msg.id,
+            channelData: finalChannels,
             sampleRate: msg.sampleRate,
-          });
-        }
+            modelUsed: msg.model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
+            backendUsed,
+            elapsedSec,
+          },
+          transfers
+        );
+      } finally {
+        releaseActiveSession();
       }
-
-      const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
-      const transfers = finalChannels.map((c) => c.buffer);
-      self.postMessage(
-        {
-          type: "done",
-          id: msg.id,
-          channelData: finalChannels,
-          sampleRate: msg.sampleRate,
-          modelUsed: msg.model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
-          backendUsed,
-          elapsedSec,
-        },
-        transfers
-      );
     }
   } catch (err) {
     self.postMessage({
       type: "error",
-      id: msg.type === "separate" ? msg.id : undefined,
+      id:
+        msg.type === "separate" || msg.type === "separate_chunk" ? msg.id : undefined,
       message: err instanceof Error ? err.message : String(err),
     });
   }

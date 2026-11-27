@@ -8,6 +8,12 @@ export interface OfflineSeparateResult {
   elapsedSec: number;
 }
 
+export interface OfflineChunkResult {
+  channelData: Float32Array[];
+  sampleRate: number;
+  backendUsed: "webgpu" | "wasm";
+}
+
 class OfflineSeparatorClient {
   private worker: Worker | null = null;
   private counter = 0;
@@ -83,6 +89,97 @@ class OfflineSeparatorClient {
       worker.addEventListener("message", onMsg);
       worker.addEventListener("error", onErr);
       worker.postMessage({ type: "prefetch", model });
+    });
+  }
+
+  async releaseSession(): Promise<void> {
+    const worker = this.worker;
+    if (!worker) return;
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        worker.removeEventListener("message", onMsg);
+        resolve();
+      }, 1000);
+      const onMsg = (ev: MessageEvent) => {
+        if (ev.data?.type === "session_released") {
+          window.clearTimeout(timer);
+          worker.removeEventListener("message", onMsg);
+          resolve();
+        }
+      };
+      worker.addEventListener("message", onMsg);
+      worker.postMessage({ type: "release_session" });
+    });
+  }
+
+  async separateChunk(params: {
+    channelData: Float32Array[];
+    sampleRate: number;
+    model: OfflineModelId;
+    preset: "speech_sfx" | "speech_only";
+    sfxGain: number;
+    loudnorm?: boolean;
+    postCleanup?: boolean;
+    signal?: AbortSignal;
+  }): Promise<OfflineChunkResult> {
+    if (params.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
+
+    const worker = this.ensureWorker();
+    const id = `chk_${++this.counter}`;
+    const transfers = params.channelData.map((c) => c.buffer);
+
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        cleanup();
+        this.worker?.terminate();
+        this.worker = null;
+        reject(new Error("Cancelled"));
+      };
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data;
+        if (d?.id !== id) return;
+        if (d.type === "chunk_done") {
+          cleanup();
+          resolve({
+            channelData: d.channelData,
+            sampleRate: d.sampleRate,
+            backendUsed: d.backendUsed,
+          });
+        } else if (d.type === "error") {
+          cleanup();
+          reject(new Error(d.message || "Chunk separation failed"));
+        }
+      };
+      const onErr = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || "Worker crashed"));
+      };
+      const cleanup = () => {
+        params.signal?.removeEventListener("abort", onAbort);
+        worker.removeEventListener("message", onMsg);
+        worker.removeEventListener("error", onErr);
+      };
+      params.signal?.addEventListener("abort", onAbort, { once: true });
+      worker.addEventListener("message", onMsg);
+      worker.addEventListener("error", onErr);
+
+      worker.postMessage(
+        {
+          type: "separate_chunk",
+          id,
+          channelData: params.channelData,
+          sampleRate: params.sampleRate,
+          model: params.model,
+          preset: params.preset,
+          sfxGain: params.sfxGain,
+          loudnorm: Boolean(params.loudnorm),
+          postCleanup: params.postCleanup ?? true,
+          baseUrl: this.getBaseUrl(),
+        },
+        transfers
+      );
     });
   }
 
