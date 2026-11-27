@@ -7,6 +7,7 @@
     "postinstall": "node scripts/copy-ort-wasm.mjs",
     "dev": "vite",
     "build": "node scripts/copy-ort-wasm.mjs && tsc -b && vite build",
+    "verify:dist": "node scripts/verify-dist.mjs",
     "preview": "vite preview",
     "test": "vitest run"
   },

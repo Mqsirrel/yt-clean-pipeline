@@ -1,0 +1,89 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const root = resolve(__dirname, "..");
+const distDir = join(root, "dist");
+const MAX_ASSET_BYTES = 24 * 1024 * 1024; // Strict < 25 MiB Cloudflare Workers limit
+
+function fail(msg) {
+  console.error(`[verify-dist] FAILED: ${msg}`);
+  process.exit(1);
+}
+
+if (!existsSync(distDir)) {
+  fail("dist/ directory does not exist. Run npm run build first.");
+}
+
+const walk = (dir) => {
+  const files = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...walk(abs));
+    } else {
+      files.push(abs);
+    }
+  }
+  return files;
+};
+
+const allFiles = walk(distDir);
+for (const file of allFiles) {
+  const size = statSync(file).size;
+  if (size > MAX_ASSET_BYTES) {
+    fail(`Asset exceeds 24 MiB limit (${size} bytes): ${file}`);
+  }
+}
+
+const assetsDir = join(distDir, "assets");
+const assetFiles = existsSync(assetsDir) ? readdirSync(assetsDir) : [];
+for (const f of assetFiles) {
+  if (!/stub/i.test(f) && (/ort\.webgl/i.test(f) || /roformer/i.test(f))) {
+    fail(`Unused bundle chunk leaked into dist/assets/: ${f}`);
+  }
+}
+
+const manifestPath = join(distDir, "precache-manifest.json");
+if (!existsSync(manifestPath)) {
+  fail("dist/precache-manifest.json was not generated.");
+}
+
+const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+if (!/^ytclean-pwa-[0-9a-f]{8}$/.test(manifest.cacheName || "")) {
+  fail(`Invalid cacheName in precache-manifest.json: ${manifest.cacheName}`);
+}
+
+const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
+const hasWorker = assets.some((a) => /separator\.worker-.*\.js$/.test(a));
+const hasOrtWasm = assets.some((a) => /ort\.wasm\.bundle\.min-.*\.js$/.test(a));
+if (!hasWorker || !hasOrtWasm) {
+  fail(
+    `precache-manifest.json missing critical runtime chunks (worker=${hasWorker}, ortWasm=${hasOrtWasm}).`
+  );
+}
+
+for (const rel of assets) {
+  if (rel === "./") continue;
+  const target = join(distDir, rel.replace(/^\.\//, ""));
+  if (!existsSync(target)) {
+    fail(`Precache entry does not exist on disk: ${rel}`);
+  }
+}
+
+const swPath = join(distDir, "sw.js");
+if (!existsSync(swPath)) {
+  fail("dist/sw.js is missing.");
+}
+const swContent = readFileSync(swPath, "utf8");
+if (swContent.includes("__PRECACHE_VERSION__") || swContent.includes("/*__PRECACHE_ASSETS__*/")) {
+  fail("dist/sw.js still contains unreplaced precache placeholders.");
+}
+if (!swContent.includes(manifest.cacheName)) {
+  fail(`dist/sw.js does not contain cacheName ${manifest.cacheName}.`);
+}
+
+console.log(
+  `[verify-dist] OK: ${allFiles.length} dist files <= 24 MiB, 0 webgl/roformer leaks, cache ${manifest.cacheName} (${assets.length} precached entries).`
+);

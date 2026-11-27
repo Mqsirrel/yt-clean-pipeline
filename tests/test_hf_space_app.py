@@ -178,3 +178,103 @@ def test_restore_voice_applies_to_speech_only_before_sfx_mix(tmp_path: Path) -> 
     meta = json.loads(meta_json)
     assert meta["voice_restored"] is True
     assert meta["preset"] == "speech_sfx_turbo"
+
+
+def test_estimate_gpu_duration_scales_and_clamps(tmp_path: Path) -> None:
+    app = _load_hf_app()
+    sr = 44100
+    short_flac = tmp_path / "short.flac"
+    sf.write(short_flac, np.zeros((sr * 2, 2), dtype=np.float32), sr)
+
+    assert app.estimate_gpu_duration(str(short_flac), preset="speech_sfx_turbo") == 45
+    assert app.estimate_gpu_duration(str(short_flac), preset="speech_sfx", restore_voice=True) >= 75
+
+    long_mock = types.SimpleNamespace(duration=1500.0)
+    with patch("soundfile.info", return_value=long_mock):
+        assert app.estimate_gpu_duration("fake.flac", preset="speech_sfx", restore_voice=True) == 240
+
+
+def test_cleanup_expired_work_dirs_and_roformer_lock(tmp_path: Path) -> None:
+    import os
+    import threading
+    import time
+
+    app = _load_hf_app()
+
+    stale = tmp_path / "ytclean_hf_old"
+    fresh = tmp_path / "ytclean_hf_new"
+    other = tmp_path / "keep_other"
+    stale.mkdir()
+    fresh.mkdir()
+    other.mkdir()
+    old_ts = time.time() - 3600
+    os.utime(stale, (old_ts, old_ts))
+
+    removed = app.cleanup_expired_work_dirs(max_age_sec=600.0, base_dir=tmp_path)
+    assert removed == 1
+    assert not stale.exists()
+    assert fresh.exists()
+    assert other.exists()
+
+    # Verify per-engine lock serializes concurrent _run_roformer_gpu calls
+    active = 0
+    max_active = 0
+    counter_lock = threading.Lock()
+
+    class _FakeSep:
+        def __init__(self, *args, **kwargs):
+            self.output_dir = kwargs.get("output_dir", "")
+
+        def load_model(self, *args, **kwargs):
+            return None
+
+        def separate(self, path: str):
+            nonlocal active, max_active
+            with counter_lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.05)
+            out_file = Path(self.output_dir) / "test_(Vocals).flac"
+            sf.write(out_file, np.zeros((100, 2), dtype=np.float32), 44100)
+            with counter_lock:
+                active -= 1
+            return [str(out_file)]
+
+    orig_state = app._MODEL_STATE.pop("roformer_sep", None)
+    fake_as_mod = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = _FakeSep  # type: ignore[attr-defined]
+    fake_as_mod.separator = fake_sep_mod  # type: ignore[attr-defined]
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    try:
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "audio_separator": fake_as_mod,
+                "audio_separator.separator": fake_sep_mod,
+            },
+        ):
+            errs: list[BaseException] = []
+
+            def worker(idx: int) -> None:
+                try:
+                    app._run_roformer_gpu(
+                        tmp_path / f"in_{idx}.flac",
+                        tmp_path / f"out_{idx}.flac",
+                    )
+                except BaseException as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            assert not errs
+            assert max_active == 1
+    finally:
+        app._MODEL_STATE.pop("roformer_sep", None)
+        if orig_state is not None:
+            app._MODEL_STATE["roformer_sep"] = orig_state

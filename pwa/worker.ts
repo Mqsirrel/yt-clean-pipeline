@@ -16,12 +16,42 @@ const MODEL_UPSTREAMS: Record<string, string> = {
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
 };
 
+function applyIsolationAndCorsHeaders(
+  url: URL,
+  assetResponse: Response
+): Response {
+  const ct = assetResponse.headers.get("content-type") || "";
+  const isHtml =
+    ct.includes("text/html") || url.pathname === "/" || url.pathname === "/index.html";
+  const isRuntimeOrAsset =
+    url.pathname.startsWith("/ort/") || url.pathname.startsWith("/assets/");
+
+  if (!isHtml && !isRuntimeOrAsset) {
+    return assetResponse;
+  }
+
+  const headers = new Headers(assetResponse.headers);
+  if (isHtml) {
+    headers.set("Cross-Origin-Opener-Policy", "same-origin");
+    headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+  }
+  if (isRuntimeOrAsset) {
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  }
+  return new Response(assetResponse.body, {
+    status: assetResponse.status,
+    statusText: assetResponse.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const upstreamUrl = MODEL_UPSTREAMS[url.pathname];
     if (!upstreamUrl) {
-      return env.ASSETS.fetch(request);
+      const assetResponse = await env.ASSETS.fetch(request);
+      return applyIsolationAndCorsHeaders(url, assetResponse);
     }
 
     if (request.method !== "GET" && request.method !== "HEAD") {
@@ -45,6 +75,7 @@ export default {
     const headers = new Headers();
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
     const contentLength = upstream.headers.get("content-length");
     if (contentLength) headers.set("Content-Length", contentLength);

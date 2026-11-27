@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -33,7 +34,7 @@ except ImportError:  # Allows importing and unit-testing locally without ZeroGPU
 
     class _SpacesStub:
         @staticmethod
-        def GPU(duration: int = 90):
+        def GPU(duration: Any = 90):
             def _decorator(fn):
                 return fn
 
@@ -56,6 +57,64 @@ ROFORMER_MODEL_NAME = "vocals_mel_band_roformer.ckpt"
 DBS_TIGER_MODEL_ID = "JusperLee/DBS-TIGER-DnR"
 
 _MODEL_STATE: dict[str, Any] = {}
+_MODEL_LOCKS: dict[str, threading.Lock] = {
+    "bandit": threading.Lock(),
+    "dbs_tiger": threading.Lock(),
+    "roformer": threading.Lock(),
+    "clearvoice": threading.Lock(),
+}
+
+
+def cleanup_expired_work_dirs(
+    max_age_sec: float = 1800.0,
+    base_dir: Path | None = None,
+) -> int:
+    """Remove stale ytclean_hf_* temp directories so long-lived Spaces don't fill /tmp."""
+    root = base_dir or Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    for entry in root.glob("ytclean_hf_*"):
+        if not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime <= cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def estimate_gpu_duration(
+    input_flac_str: str,
+    out_flac_str: str = "",
+    preset: str = "speech_sfx",
+    sfx_gain: float = 1.0,
+    restore_voice: bool = False,
+) -> int:
+    """Scale ZeroGPU lease time from actual clip duration and chosen neural pipeline."""
+    del out_flac_str, sfx_gain
+    dur_sec = 60.0
+    try:
+        import soundfile as sf
+
+        dur_sec = float(sf.info(input_flac_str).duration)
+    except Exception:
+        dur_sec = 60.0
+
+    spec = select_preset_spec(preset)
+    mode = spec["mode"]
+    if mode == "dbs_tiger":
+        est = dur_sec * 0.12 + 35.0
+    elif mode == "roformer":
+        est = dur_sec * 0.22 + 45.0
+    else:
+        est = dur_sec * 0.25 + 45.0
+
+    if restore_voice:
+        est += 30.0
+
+    return max(45, min(240, int(round(est))))
 
 
 def select_preset_spec(preset: str) -> dict[str, str]:
@@ -251,39 +310,40 @@ def _restore_voice_stem(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="ytclean_cv_", dir=str(work_dir) if work_dir else None))
     try:
-        if "clearvoice_se" not in _MODEL_STATE:
-            _MODEL_STATE["clearvoice_se"] = ClearVoice(
-                task="speech_enhancement",
-                model_names=["MossFormer2_SE_48K"],
-            )
-        cv = _MODEL_STATE["clearvoice_se"]
+        with _MODEL_LOCKS["clearvoice"]:
+            if "clearvoice_se" not in _MODEL_STATE:
+                _MODEL_STATE["clearvoice_se"] = ClearVoice(
+                    task="speech_enhancement",
+                    model_names=["MossFormer2_SE_48K"],
+                )
+            cv = _MODEL_STATE["clearvoice_se"]
 
-        target_sr = 48000
-        t_arr = torch.from_numpy(arr.copy())
-        if sr != target_sr:
-            t_48k = torchaudio.functional.resample(t_arr, sr, target_sr)
-        else:
-            t_48k = t_arr
-
-        restored_channels: list[torch.Tensor] = []
-        for ch in range(num_ch):
-            in_wav = tmp_dir / f"speech_ch{ch}.wav"
-            sf.write(in_wav, t_48k[ch].cpu().numpy(), target_sr, subtype="FLOAT")
-            out_raw = cv(input_path=str(in_wav), online_write=False)
-            out_np = np.asarray(out_raw, dtype=np.float32)
-            if out_np.ndim > 1:
-                out_np = out_np.reshape(-1)
-            t_out = torch.from_numpy(out_np).unsqueeze(0)
+            target_sr = 48000
+            t_arr = torch.from_numpy(arr.copy())
             if sr != target_sr:
-                t_out = torchaudio.functional.resample(t_out, target_sr, sr)
-            restored_channels.append(t_out.squeeze(0))
+                t_48k = torchaudio.functional.resample(t_arr, sr, target_sr)
+            else:
+                t_48k = t_arr
 
-        min_len = min(orig_len, *(c.shape[-1] for c in restored_channels))
-        out_stack = np.zeros((num_ch, orig_len), dtype=np.float32)
-        for ch, c in enumerate(restored_channels):
-            out_stack[ch, :min_len] = c[:min_len].cpu().numpy()
+            restored_channels: list[torch.Tensor] = []
+            for ch in range(num_ch):
+                in_wav = tmp_dir / f"speech_ch{ch}.wav"
+                sf.write(in_wav, t_48k[ch].cpu().numpy(), target_sr, subtype="FLOAT")
+                out_raw = cv(input_path=str(in_wav), online_write=False)
+                out_np = np.asarray(out_raw, dtype=np.float32)
+                if out_np.ndim > 1:
+                    out_np = out_np.reshape(-1)
+                t_out = torch.from_numpy(out_np).unsqueeze(0)
+                if sr != target_sr:
+                    t_out = torchaudio.functional.resample(t_out, target_sr, sr)
+                restored_channels.append(t_out.squeeze(0))
 
-        return (out_stack[0] if was_1d else out_stack), True
+            min_len = min(orig_len, *(c.shape[-1] for c in restored_channels))
+            out_stack = np.zeros((num_ch, orig_len), dtype=np.float32)
+            for ch, c in enumerate(restored_channels):
+                out_stack[ch, :min_len] = c[:min_len].cpu().numpy()
+
+            return (out_stack[0] if was_1d else out_stack), True
     except Exception:
         return speech, False
     finally:
@@ -303,132 +363,133 @@ def _run_bandit_gpu(
     from ml_collections import ConfigDict
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if "bandit_model" not in _MODEL_STATE:
-        msst_root = _ensure_msst_repo(CACHE_ROOT)
-        bandit_dir = CACHE_ROOT / "models" / "bandit_dnr"
-        bandit_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = bandit_dir / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
-        ckpt_path = bandit_dir / BANDIT_MODEL_NAME
+    with _MODEL_LOCKS["bandit"]:
+        if "bandit_model" not in _MODEL_STATE:
+            msst_root = _ensure_msst_repo(CACHE_ROOT)
+            bandit_dir = CACHE_ROOT / "models" / "bandit_dnr"
+            bandit_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path = bandit_dir / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
+            ckpt_path = bandit_dir / BANDIT_MODEL_NAME
 
-        if not cfg_path.is_file():
-            vendor_cfg = msst_root / "configs" / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
-            if vendor_cfg.is_file():
-                shutil.copy2(vendor_cfg, cfg_path)
-            else:
-                r = httpx.get(BANDIT_CFG_URL, follow_redirects=True, timeout=60.0)
-                r.raise_for_status()
-                cfg_path.write_bytes(r.content)
+            if not cfg_path.is_file():
+                vendor_cfg = msst_root / "configs" / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
+                if vendor_cfg.is_file():
+                    shutil.copy2(vendor_cfg, cfg_path)
+                else:
+                    r = httpx.get(BANDIT_CFG_URL, follow_redirects=True, timeout=60.0)
+                    r.raise_for_status()
+                    cfg_path.write_bytes(r.content)
 
-        if not ckpt_path.is_file() or ckpt_path.stat().st_size < 1_000_000:
-            tmp = ckpt_path.with_suffix(".part")
-            with httpx.Client(follow_redirects=True, timeout=600.0) as client:
-                with client.stream("GET", BANDIT_CKPT_URL) as resp:
-                    resp.raise_for_status()
-                    with tmp.open("wb") as f:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 512):
-                            f.write(chunk)
-            tmp.replace(ckpt_path)
+            if not ckpt_path.is_file() or ckpt_path.stat().st_size < 1_000_000:
+                tmp = ckpt_path.with_suffix(".part")
+                with httpx.Client(follow_redirects=True, timeout=600.0) as client:
+                    with client.stream("GET", BANDIT_CKPT_URL) as resp:
+                        resp.raise_for_status()
+                        with tmp.open("wb") as f:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                                f.write(chunk)
+                tmp.replace(ckpt_path)
 
-        _setup_msst_imports(msst_root)
-        from models.bandit.core.model import MultiMaskMultiSourceBandSplitRNNSimple
+            _setup_msst_imports(msst_root)
+            from models.bandit.core.model import MultiMaskMultiSourceBandSplitRNNSimple
 
-        with cfg_path.open("r", encoding="utf-8") as f:
-            cfg = ConfigDict(yaml.load(f, Loader=yaml.FullLoader))
-        model = MultiMaskMultiSourceBandSplitRNNSimple(**cfg.model)
-        state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if isinstance(state, dict) and "state_dict" in state:
-            state = state["state_dict"]
-        model.load_state_dict(state)
-        model.to(device).eval()
-        _MODEL_STATE["bandit_model"] = model
-        _MODEL_STATE["bandit_cfg"] = cfg
+            with cfg_path.open("r", encoding="utf-8") as f:
+                cfg = ConfigDict(yaml.load(f, Loader=yaml.FullLoader))
+            model = MultiMaskMultiSourceBandSplitRNNSimple(**cfg.model)
+            state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            if isinstance(state, dict) and "state_dict" in state:
+                state = state["state_dict"]
+            model.load_state_dict(state)
+            model.to(device).eval()
+            _MODEL_STATE["bandit_model"] = model
+            _MODEL_STATE["bandit_cfg"] = cfg
 
-    model = _MODEL_STATE["bandit_model"]
-    cfg = _MODEL_STATE["bandit_cfg"]
+        model = _MODEL_STATE["bandit_model"]
+        cfg = _MODEL_STATE["bandit_cfg"]
 
-    audio_np, sr = sf.read(input_flac, dtype="float32", always_2d=True)
-    if audio_np.shape[1] == 1:
-        audio_np = np.repeat(audio_np, 2, axis=1)
-    elif audio_np.shape[1] > 2:
-        audio_np = audio_np[:, :2]
+        audio_np, sr = sf.read(input_flac, dtype="float32", always_2d=True)
+        if audio_np.shape[1] == 1:
+            audio_np = np.repeat(audio_np, 2, axis=1)
+        elif audio_np.shape[1] > 2:
+            audio_np = audio_np[:, :2]
 
-    mix = torch.from_numpy(audio_np.T.copy()).to(device)
-    length_init = mix.shape[-1]
-    chunk_size = int(getattr(cfg.audio, "chunk_size", 264600))
-    step = max(1, chunk_size // 2)  # overlap=2 for speed
-    fade_size = chunk_size // 10
-    border = chunk_size - step
-    stems_order = list(cfg.model.stems)
+        mix = torch.from_numpy(audio_np.T.copy()).to(device)
+        length_init = mix.shape[-1]
+        chunk_size = int(getattr(cfg.audio, "chunk_size", 264600))
+        step = max(1, chunk_size // 2)  # overlap=2 for speed
+        fade_size = chunk_size // 10
+        border = chunk_size - step
+        stems_order = list(cfg.model.stems)
 
-    use_border = length_init > 2 * border and border > 0
-    if use_border:
-        mix = torch.nn.functional.pad(mix, (border, border), mode="reflect")
-    padded_len = mix.shape[-1]
+        use_border = length_init > 2 * border and border > 0
+        if use_border:
+            mix = torch.nn.functional.pad(mix, (border, border), mode="reflect")
+        padded_len = mix.shape[-1]
 
-    win_base = torch.ones(chunk_size, dtype=torch.float32, device=device)
-    if fade_size > 0 and 2 * fade_size < chunk_size:
-        win_base[:fade_size] = torch.linspace(0.0, 1.0, fade_size, device=device)
-        win_base[-fade_size:] = torch.linspace(1.0, 0.0, fade_size, device=device)
+        win_base = torch.ones(chunk_size, dtype=torch.float32, device=device)
+        if fade_size > 0 and 2 * fade_size < chunk_size:
+            win_base[:fade_size] = torch.linspace(0.0, 1.0, fade_size, device=device)
+            win_base[-fade_size:] = torch.linspace(1.0, 0.0, fade_size, device=device)
 
-    result = torch.zeros((len(stems_order), 2, padded_len), dtype=torch.float32, device=device)
-    counter = torch.zeros(padded_len, dtype=torch.float32, device=device)
+        result = torch.zeros((len(stems_order), 2, padded_len), dtype=torch.float32, device=device)
+        counter = torch.zeros(padded_len, dtype=torch.float32, device=device)
 
-    if device.type == "cuda":
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        batch_size = 16 if vram_gb >= 20.0 else 8
-    else:
-        batch_size = 1
+        if device.type == "cuda":
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            batch_size = 16 if vram_gb >= 20.0 else 8
+        else:
+            batch_size = 1
 
-    batch_tensors = []
-    batch_locs = []
-    pos = 0
-    with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.no_grad():
-        while pos < padded_len:
-            part = mix[:, pos : pos + chunk_size]
-            clen = part.shape[-1]
-            if clen < chunk_size:
-                pad_mode = "reflect" if clen > chunk_size // 2 else "constant"
-                part = torch.nn.functional.pad(part, (0, chunk_size - clen), mode=pad_mode)
-            batch_tensors.append(part)
-            batch_locs.append((pos, clen))
-            pos += step
-            if len(batch_tensors) >= batch_size or pos >= padded_len:
-                arr = torch.stack(batch_tensors, dim=0)
-                out = model(arr).float()
-                for b_idx, (s_pos, s_len) in enumerate(batch_locs):
-                    first = s_pos == 0
-                    last = s_pos + step >= padded_len
-                    win = win_base.clone() if (first or last) else win_base
-                    if fade_size and first:
-                        win[:fade_size] = 1.0
-                    if fade_size and last:
-                        win[-fade_size:] = 1.0
-                    result[:, :, s_pos : s_pos + s_len] += (
-                        out[b_idx, :, :, :s_len] * win[:s_len].view(1, 1, -1)
-                    )
-                    counter[s_pos : s_pos + s_len] += win[:s_len]
-                batch_tensors.clear()
-                batch_locs.clear()
+        batch_tensors = []
+        batch_locs = []
+        pos = 0
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.no_grad():
+            while pos < padded_len:
+                part = mix[:, pos : pos + chunk_size]
+                clen = part.shape[-1]
+                if clen < chunk_size:
+                    pad_mode = "reflect" if clen > chunk_size // 2 else "constant"
+                    part = torch.nn.functional.pad(part, (0, chunk_size - clen), mode=pad_mode)
+                batch_tensors.append(part)
+                batch_locs.append((pos, clen))
+                pos += step
+                if len(batch_tensors) >= batch_size or pos >= padded_len:
+                    arr = torch.stack(batch_tensors, dim=0)
+                    out = model(arr).float()
+                    for b_idx, (s_pos, s_len) in enumerate(batch_locs):
+                        first = s_pos == 0
+                        last = s_pos + step >= padded_len
+                        win = win_base.clone() if (first or last) else win_base
+                        if fade_size and first:
+                            win[:fade_size] = 1.0
+                        if fade_size and last:
+                            win[-fade_size:] = 1.0
+                        result[:, :, s_pos : s_pos + s_len] += (
+                            out[b_idx, :, :, :s_len] * win[:s_len].view(1, 1, -1)
+                        )
+                        counter[s_pos : s_pos + s_len] += win[:s_len]
+                    batch_tensors.clear()
+                    batch_locs.clear()
 
-    result /= torch.clamp(counter, min=1e-8).view(1, 1, -1)
-    if use_border:
-        result = result[:, :, border:-border]
-    result_np = result[:, :, :length_init].cpu().numpy()
-    del mix, result, counter
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        result /= torch.clamp(counter, min=1e-8).view(1, 1, -1)
+        if use_border:
+            result = result[:, :, border:-border]
+        result_np = result[:, :, :length_init].cpu().numpy()
+        del mix, result, counter
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    stems = {name: result_np[idx] for idx, name in enumerate(stems_order)}
-    speech_stem = stems["speech"]
-    voice_restored = False
-    if restore_voice:
-        speech_stem, voice_restored = _restore_voice_stem(
-            speech_stem, sr, work_dir=out_flac.parent
-        )
-    mixed = mix_stems(speech_stem, stems["effects"], sfx_gain=sfx_gain)
-    sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
-    gc.collect()
-    return BANDIT_MODEL_NAME, voice_restored
+        stems = {name: result_np[idx] for idx, name in enumerate(stems_order)}
+        speech_stem = stems["speech"]
+        voice_restored = False
+        if restore_voice:
+            speech_stem, voice_restored = _restore_voice_stem(
+                speech_stem, sr, work_dir=out_flac.parent
+            )
+        mixed = mix_stems(speech_stem, stems["effects"], sfx_gain=sfx_gain)
+        sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
+        gc.collect()
+        return BANDIT_MODEL_NAME, voice_restored
 
 
 def _run_dbs_tiger_gpu(
@@ -442,92 +503,93 @@ def _run_dbs_tiger_gpu(
     from dbs.models import DBSTIGER
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if "dbs_tiger_model" not in _MODEL_STATE:
-        hf_cache = CACHE_ROOT / "hf"
-        hf_cache.mkdir(parents=True, exist_ok=True)
-        model = DBSTIGER.from_pretrained(DBS_TIGER_MODEL_ID, cache_dir=str(hf_cache))
-        model.to(device).eval()
-        _MODEL_STATE["dbs_tiger_model"] = model
+    with _MODEL_LOCKS["dbs_tiger"]:
+        if "dbs_tiger_model" not in _MODEL_STATE:
+            hf_cache = CACHE_ROOT / "hf"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            model = DBSTIGER.from_pretrained(DBS_TIGER_MODEL_ID, cache_dir=str(hf_cache))
+            model.to(device).eval()
+            _MODEL_STATE["dbs_tiger_model"] = model
 
-    model = _MODEL_STATE["dbs_tiger_model"]
-    audio_np, sr = sf.read(input_flac, dtype="float32", always_2d=True)
-    if audio_np.shape[1] == 1:
-        audio_np = np.repeat(audio_np, 2, axis=1)
-    elif audio_np.shape[1] > 2:
-        audio_np = audio_np[:, :2]
+        model = _MODEL_STATE["dbs_tiger_model"]
+        audio_np, sr = sf.read(input_flac, dtype="float32", always_2d=True)
+        if audio_np.shape[1] == 1:
+            audio_np = np.repeat(audio_np, 2, axis=1)
+        elif audio_np.shape[1] > 2:
+            audio_np = audio_np[:, :2]
 
-    mix = torch.from_numpy(audio_np.T.copy()).to(device)
-    length_init = mix.shape[-1]
-    chunk_size = int(6.0 * sr)
-    hop = int(3.0 * sr)
-    fade_size = chunk_size // 10
+        mix = torch.from_numpy(audio_np.T.copy()).to(device)
+        length_init = mix.shape[-1]
+        chunk_size = int(6.0 * sr)
+        hop = int(3.0 * sr)
+        fade_size = chunk_size // 10
 
-    win_base = torch.ones(chunk_size, dtype=torch.float32, device=device)
-    if fade_size > 0 and 2 * fade_size < chunk_size:
-        win_base[:fade_size] = torch.linspace(0.0, 1.0, fade_size, device=device)
-        win_base[-fade_size:] = torch.linspace(1.0, 0.0, fade_size, device=device)
+        win_base = torch.ones(chunk_size, dtype=torch.float32, device=device)
+        if fade_size > 0 and 2 * fade_size < chunk_size:
+            win_base[:fade_size] = torch.linspace(0.0, 1.0, fade_size, device=device)
+            win_base[-fade_size:] = torch.linspace(1.0, 0.0, fade_size, device=device)
 
-    starts = list(range(0, max(1, length_init - chunk_size + 1), hop))
-    tail = max(0, length_init - chunk_size)
-    if not starts or (length_init > chunk_size and starts[-1] < tail):
-        starts.append(tail)
+        starts = list(range(0, max(1, length_init - chunk_size + 1), hop))
+        tail = max(0, length_init - chunk_size)
+        if not starts or (length_init > chunk_size and starts[-1] < tail):
+            starts.append(tail)
 
-    result = torch.zeros((3, 2, length_init), dtype=torch.float32, device=device)
-    counter = torch.zeros(length_init, dtype=torch.float32, device=device)
+        result = torch.zeros((3, 2, length_init), dtype=torch.float32, device=device)
+        counter = torch.zeros(length_init, dtype=torch.float32, device=device)
 
-    if device.type == "cuda":
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        batch_size = 32 if vram_gb >= 20.0 else 16
-    else:
-        batch_size = 2
+        if device.type == "cuda":
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            batch_size = 32 if vram_gb >= 20.0 else 16
+        else:
+            batch_size = 2
 
-    items: list[tuple[int, int, int, torch.Tensor]] = []
-    for ch in range(2):
-        for start in starts:
-            end = min(length_init, start + chunk_size)
-            valid = end - start
-            piece = mix[ch, start:end]
-            if valid < chunk_size:
-                piece = torch.nn.functional.pad(piece, (0, chunk_size - valid))
-            items.append((ch, start, valid, piece))
+        items: list[tuple[int, int, int, torch.Tensor]] = []
+        for ch in range(2):
+            for start in starts:
+                end = min(length_init, start + chunk_size)
+                valid = end - start
+                piece = mix[ch, start:end]
+                if valid < chunk_size:
+                    piece = torch.nn.functional.pad(piece, (0, chunk_size - valid))
+                items.append((ch, start, valid, piece))
 
-    with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.inference_mode():
-        for i in range(0, len(items), batch_size):
-            batch = items[i : i + batch_size]
-            arr = torch.stack([it[3] for it in batch], dim=0).unsqueeze(1)
-            out = model(arr)
-            if isinstance(out, (tuple, list)):
-                out = out[0]
-            out = out.float()
-            for b_idx, (ch, start, valid, _) in enumerate(batch):
-                first = start == 0
-                last = start + valid >= length_init
-                win = win_base.clone() if (first or last) else win_base
-                if fade_size and first:
-                    win[:fade_size] = 1.0
-                if fade_size and last:
-                    win[-fade_size:] = 1.0
-                w_seg = win[:valid]
-                result[:, ch, start : start + valid] += out[b_idx, :, :valid] * w_seg.unsqueeze(0)
-                if ch == 0:
-                    counter[start : start + valid] += w_seg
+        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.inference_mode():
+            for i in range(0, len(items), batch_size):
+                batch = items[i : i + batch_size]
+                arr = torch.stack([it[3] for it in batch], dim=0).unsqueeze(1)
+                out = model(arr)
+                if isinstance(out, (tuple, list)):
+                    out = out[0]
+                out = out.float()
+                for b_idx, (ch, start, valid, _) in enumerate(batch):
+                    first = start == 0
+                    last = start + valid >= length_init
+                    win = win_base.clone() if (first or last) else win_base
+                    if fade_size and first:
+                        win[:fade_size] = 1.0
+                    if fade_size and last:
+                        win[-fade_size:] = 1.0
+                    w_seg = win[:valid]
+                    result[:, ch, start : start + valid] += out[b_idx, :, :valid] * w_seg.unsqueeze(0)
+                    if ch == 0:
+                        counter[start : start + valid] += w_seg
 
-    result /= torch.clamp(counter, min=1e-8).view(1, 1, -1)
-    result_np = result.cpu().numpy()
-    del mix, result, counter, items
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+        result /= torch.clamp(counter, min=1e-8).view(1, 1, -1)
+        result_np = result.cpu().numpy()
+        del mix, result, counter, items
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    speech_stem = result_np[2]
-    voice_restored = False
-    if restore_voice:
-        speech_stem, voice_restored = _restore_voice_stem(
-            speech_stem, sr, work_dir=out_flac.parent
-        )
-    mixed = mix_stems(speech_stem, result_np[1], sfx_gain=sfx_gain)
-    sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
-    gc.collect()
-    return "DBS-TIGER-DnR", voice_restored
+        speech_stem = result_np[2]
+        voice_restored = False
+        if restore_voice:
+            speech_stem, voice_restored = _restore_voice_stem(
+                speech_stem, sr, work_dir=out_flac.parent
+            )
+        mixed = mix_stems(speech_stem, result_np[1], sfx_gain=sfx_gain)
+        sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
+        gc.collect()
+        return "DBS-TIGER-DnR", voice_restored
 
 
 def _run_roformer_gpu(
@@ -535,69 +597,71 @@ def _run_roformer_gpu(
     out_flac: Path,
     restore_voice: bool = False,
 ) -> tuple[str, bool]:
-    import logging
-    import torch
-    from audio_separator.separator import Separator
-
     as_dir = CACHE_ROOT / "models" / "audio_separator"
     as_dir.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_flac.parent / "as_tmp"
-    tmp_out.mkdir(parents=True, exist_ok=True)
 
-    if "roformer_sep" not in _MODEL_STATE:
-        sep = Separator(
-            log_level=logging.WARNING,
-            model_file_dir=str(as_dir),
-            output_dir=str(tmp_out),
-            output_format="FLAC",
-            normalization_threshold=0.95,
-            sample_rate=44100,
-            use_autocast=torch.cuda.is_available(),
-        )
-        sep.load_model(model_filename=ROFORMER_MODEL_NAME)
-        _MODEL_STATE["roformer_sep"] = sep
-    else:
-        sep = _MODEL_STATE["roformer_sep"]
-        sep.output_dir = str(tmp_out)
-        if getattr(sep, "model_instance", None) is not None:
-            sep.model_instance.output_dir = str(tmp_out)
+    with _MODEL_LOCKS["roformer"]:
+        import logging
+        import torch
+        from audio_separator.separator import Separator
 
-    files = sep.separate(str(input_flac))
-    vocals_file: Path | None = None
-    for f in files:
-        p = Path(f) if Path(f).is_absolute() else tmp_out / f
-        if not p.is_file():
-            p = Path(f).resolve()
-        if p.is_file() and ("(vocals)" in p.name.lower() or "_vocals_" in p.name.lower()):
-            vocals_file = p
-            break
-    if vocals_file is None:
-        for f in files:
-            p = Path(f) if Path(f).is_absolute() else tmp_out / f
-            if p.is_file():
-                vocals_file = p
-                break
-    if vocals_file is None:
-        raise RuntimeError(f"audio-separator produced no vocals file: {files}")
-    voice_restored = False
-    if restore_voice:
-        import soundfile as sf
+        tmp_out = Path(tempfile.mkdtemp(prefix="as_tmp_", dir=str(out_flac.parent)))
+        try:
+            if "roformer_sep" not in _MODEL_STATE:
+                sep = Separator(
+                    log_level=logging.WARNING,
+                    model_file_dir=str(as_dir),
+                    output_dir=str(tmp_out),
+                    output_format="FLAC",
+                    normalization_threshold=0.95,
+                    sample_rate=44100,
+                    use_autocast=torch.cuda.is_available(),
+                )
+                sep.load_model(model_filename=ROFORMER_MODEL_NAME)
+                _MODEL_STATE["roformer_sep"] = sep
+            else:
+                sep = _MODEL_STATE["roformer_sep"]
+                sep.output_dir = str(tmp_out)
+                if getattr(sep, "model_instance", None) is not None:
+                    sep.model_instance.output_dir = str(tmp_out)
 
-        data, sr = sf.read(vocals_file, dtype="float32", always_2d=True)
-        restored, voice_restored = _restore_voice_stem(
-            data.T, sr, work_dir=out_flac.parent
-        )
-        if voice_restored:
-            sf.write(out_flac, np.atleast_2d(restored).T, sr, format="FLAC", subtype="PCM_24")
-        else:
-            shutil.move(str(vocals_file), str(out_flac))
-    else:
-        shutil.move(str(vocals_file), str(out_flac))
-    shutil.rmtree(tmp_out, ignore_errors=True)
-    return ROFORMER_MODEL_NAME, voice_restored
+            files = sep.separate(str(input_flac))
+            vocals_file: Path | None = None
+            for f in files:
+                p = Path(f) if Path(f).is_absolute() else tmp_out / f
+                if not p.is_file():
+                    p = Path(f).resolve()
+                if p.is_file() and ("(vocals)" in p.name.lower() or "_vocals_" in p.name.lower()):
+                    vocals_file = p
+                    break
+            if vocals_file is None:
+                for f in files:
+                    p = Path(f) if Path(f).is_absolute() else tmp_out / f
+                    if p.is_file():
+                        vocals_file = p
+                        break
+            if vocals_file is None:
+                raise RuntimeError(f"audio-separator produced no vocals file: {files}")
+            voice_restored = False
+            if restore_voice:
+                import soundfile as sf
+
+                data, sr = sf.read(vocals_file, dtype="float32", always_2d=True)
+                restored, voice_restored = _restore_voice_stem(
+                    data.T, sr, work_dir=out_flac.parent
+                )
+                if voice_restored:
+                    sf.write(out_flac, np.atleast_2d(restored).T, sr, format="FLAC", subtype="PCM_24")
+                else:
+                    shutil.move(str(vocals_file), str(out_flac))
+            else:
+                shutil.move(str(vocals_file), str(out_flac))
+            return ROFORMER_MODEL_NAME, voice_restored
+        finally:
+            shutil.rmtree(tmp_out, ignore_errors=True)
 
 
-@spaces.GPU(duration=90)
+@spaces.GPU(duration=estimate_gpu_duration)
 def _separate_on_gpu(
     input_flac_str: str,
     out_flac_str: str,
@@ -638,6 +702,7 @@ def separate(
     if not audio_file or not Path(audio_file).is_file():
         raise gr.Error("Please upload an audio or video file.")
 
+    cleanup_expired_work_dirs()
     t0 = time.monotonic()
     work_dir = Path(tempfile.mkdtemp(prefix="ytclean_hf_"))
     input_flac = work_dir / "input_44k.flac"
@@ -708,4 +773,4 @@ def build_demo() -> gr.Blocks:
 demo = build_demo()
 
 if __name__ == "__main__":
-    demo.queue(max_size=16).launch()
+    demo.queue(default_concurrency_limit=1, max_size=16).launch()

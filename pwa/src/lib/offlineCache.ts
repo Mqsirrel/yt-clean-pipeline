@@ -122,6 +122,34 @@ export async function downloadResponseToBlob(
   return new Blob(parts, { type: contentType });
 }
 
+export async function fetchPrecacheManifest(
+  baseUrl: string
+): Promise<{ cacheName: string; assets: string[] }> {
+  try {
+    const res = await fetch(`${baseUrl}precache-manifest.json`, {
+      mode: "same-origin",
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        cacheName?: string;
+        assets?: unknown[];
+      };
+      const cacheName =
+        typeof data?.cacheName === "string" && data.cacheName
+          ? data.cacheName
+          : PWA_CACHE_NAME;
+      const assets = Array.isArray(data?.assets)
+        ? data.assets.filter((item): item is string => typeof item === "string")
+        : [];
+      return { cacheName, assets };
+    }
+  } catch {
+    // Dev mode or preview server without precache-manifest.json
+  }
+  return { cacheName: PWA_CACHE_NAME, assets: [] };
+}
+
 async function cacheRuntimeAsset(
   pwaStore: Cache,
   url: string,
@@ -135,6 +163,16 @@ async function cacheRuntimeAsset(
   }
   const blob = await res.blob();
   await putCleanResponseInCache(pwaStore, url, blob, contentType);
+}
+
+function guessContentType(url: string): string {
+  if (/\.mjs$/i.test(url) || /\.js$/i.test(url)) return "text/javascript";
+  if (/\.css$/i.test(url)) return "text/css";
+  if (/\.svg$/i.test(url)) return "image/svg+xml";
+  if (/\.webmanifest$/i.test(url)) return "application/manifest+json";
+  if (/\.html?$/i.test(url)) return "text/html; charset=utf-8";
+  if (/\.wasm$/i.test(url)) return "application/wasm";
+  return "application/octet-stream";
 }
 
 async function cacheSplitWebGpuWasm(pwaStore: Cache, baseUrl: string): Promise<void> {
@@ -155,8 +193,9 @@ async function cacheSplitWebGpuWasm(pwaStore: Cache, baseUrl: string): Promise<v
 }
 
 /**
- * Download and store both the neural separation model (via same-origin /models/ proxy)
- * and the ONNX WASM runtime directly on the main thread so Airplane Mode works on iPhone PWAs.
+ * Download and store the neural separation model (via same-origin /models/ proxy),
+ * the versioned precache bundle (HTML, worker & ORT JS chunks), and ONNX WASM binaries
+ * so fresh installs work 100% in Airplane Mode on the very first run.
  */
 export async function prefetchOfflineBundle(
   model: OfflineModelId,
@@ -194,20 +233,35 @@ export async function prefetchOfflineBundle(
     }
     const blob = await downloadResponseToBlob(res, "application/octet-stream", (loaded, total) => {
       if (total && total > 0) {
-        const pct = Math.min(75, Math.max(4, Math.round((loaded / total) * 75)));
+        const pct = Math.min(72, Math.max(4, Math.round((loaded / total) * 72)));
         onProgress?.(pct);
       }
     });
     await putCleanResponseInCache(modelStore, sameOriginUrl, blob, "application/octet-stream");
   }
-  onProgress?.(78);
+  onProgress?.(74);
 
-  const pwaStore = await caches.open(PWA_CACHE_NAME);
+  const manifest = await fetchPrecacheManifest(baseUrl);
+  const pwaStore = await caches.open(manifest.cacheName);
+
+  const bundleUrls = manifest.assets
+    .map((rel) => new URL(rel, baseUrl).href)
+    .filter((href, idx, arr) => arr.indexOf(href) === idx);
+
+  if (bundleUrls.length > 0) {
+    await Promise.all(
+      bundleUrls.map((assetUrl) =>
+        cacheRuntimeAsset(pwaStore, assetUrl, guessContentType(assetUrl))
+      )
+    );
+  }
+  onProgress?.(82);
+
   await Promise.all([
     cacheRuntimeAsset(pwaStore, `${baseUrl}ort/ort-wasm-simd-threaded.mjs`, "text/javascript"),
     cacheRuntimeAsset(pwaStore, `${baseUrl}ort/ort-wasm-simd-threaded.wasm`, "application/wasm"),
   ]);
-  onProgress?.(90);
+  onProgress?.(92);
 
   const webgpu = await detectWebGpuMainThread();
   if (model === "tiger" && webgpu) {

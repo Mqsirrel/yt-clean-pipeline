@@ -1,17 +1,19 @@
-const CACHE_NAME = "ytclean-pwa-v1";
-const CORE_ASSETS = [
-  "./",
-  "./index.html",
-  "./manifest.webmanifest",
-  "./icon.svg",
-];
+const RAW_VERSION = "__PRECACHE_VERSION__";
+const CACHE_NAME = RAW_VERSION.startsWith("__") ? "ytclean-pwa-dev" : RAW_VERSION;
+const PRECACHE_ASSETS = /*__PRECACHE_ASSETS__*/ [];
+const CORE_ASSETS = Array.from(
+  new Set(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", ...PRECACHE_ASSETS])
+);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(CORE_ASSETS))
-      .catch(() => {})
+      .then((cache) =>
+        Promise.allSettled(
+          CORE_ASSETS.map((url) => cache.add(new Request(url, { cache: "reload" })))
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -32,8 +34,7 @@ self.addEventListener("activate", (event) => {
 });
 
 async function serveSplitWasm(req) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(req);
+  const cached = await caches.match(req);
   if (cached) return cached;
 
   const [r0, r1] = await Promise.all([
@@ -43,19 +44,20 @@ async function serveSplitWasm(req) {
   if (!r0.ok || !r1.ok) {
     return fetch(req);
   }
-  const [b0, b1] = await Promise.all([
-    r0.arrayBuffer().then((b) => new Uint8Array(b)),
-    r1.arrayBuffer().then((b) => new Uint8Array(b)),
-  ]);
-  const combined = new Uint8Array(b0.length + b1.length);
-  combined.set(b0, 0);
-  combined.set(b1, b0.length);
+  const [b0, b1] = await Promise.all([r0.blob(), r1.blob()]);
+  const combined = new Blob([b0, b1], { type: "application/wasm" });
+  const headers = {
+    "Content-Type": "application/wasm",
+    "Content-Length": String(combined.size),
+    "Cross-Origin-Resource-Policy": "same-origin",
+  };
 
-  const response = new Response(combined, {
-    headers: { "Content-Type": "application/wasm" },
-  });
-  await cache.put(req, response.clone()).catch(() => {});
-  return response;
+  const cache = await caches.open(CACHE_NAME);
+  await cache
+    .put(req, new Response(combined, { status: 200, statusText: "OK", headers }))
+    .catch(() => {});
+
+  return new Response(combined, { status: 200, statusText: "OK", headers });
 }
 
 self.addEventListener("fetch", (event) => {
@@ -76,7 +78,7 @@ self.addEventListener("fetch", (event) => {
     req.mode === "navigate" ||
     (req.headers.get("accept") || "").includes("text/html");
 
-  if (isHtml) {
+  if (isHtml || url.pathname.endsWith("/precache-manifest.json")) {
     event.respondWith(
       fetch(req)
         .then((res) => {
@@ -87,22 +89,46 @@ self.addEventListener("fetch", (event) => {
           return res;
         })
         .catch(() =>
-          caches.match(req).then((cached) => cached || caches.match("./index.html"))
+          caches
+            .match(req)
+            .then((cached) => cached || (isHtml ? caches.match("./index.html") : Response.error()))
         )
     );
     return;
   }
 
+  const isImmutable =
+    url.pathname.startsWith("/assets/") || url.pathname.startsWith("/ort/");
+
+  if (isImmutable) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // Unhashed app shell assets (manifest.webmanifest, icon.svg, etc.): stale-while-revalidate
   event.respondWith(
     caches.match(req).then((cached) => {
-      if (cached) return cached;
-      return fetch(req).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, copy));
-        }
-        return res;
-      });
+      const networkFetch = fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => cached);
+      return cached || networkFetch;
     })
   );
 });

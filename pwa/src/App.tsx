@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -20,10 +20,17 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { LiveWatchModal } from "./components/LiveWatchModal.tsx";
 import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
-import { PlayerModal } from "./components/PlayerModal.tsx";
-import { SettingsModal } from "./components/SettingsModal.tsx";
+
+const LiveWatchModal = lazy(() =>
+  import("./components/LiveWatchModal.tsx").then((m) => ({ default: m.LiveWatchModal }))
+);
+const PlayerModal = lazy(() =>
+  import("./components/PlayerModal.tsx").then((m) => ({ default: m.PlayerModal }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal.tsx").then((m) => ({ default: m.SettingsModal }))
+);
 import { encodeWavBlob, sanitizeStem } from "./lib/audioMath.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "./lib/hfSpace.ts";
 import {
@@ -1261,59 +1268,67 @@ export default function App() {
         </section>
       </main>
 
-      <LiveWatchModal
-        open={liveWatchOpen}
-        file={stagedClip?.file ?? null}
-        title={stagedClip?.title ?? t.yourClip}
-        hasVideo={Boolean(stagedClip?.info.hasVideo)}
-        durationSec={stagedClip?.info.durationSec ?? 0}
-        preset={preset}
-        sfxGain={SFX_GAIN_MAP[sfxLevel]}
-        loudnorm={loudnorm}
-        lang={lang}
-        onClose={() => setLiveWatchOpen(false)}
-        onSaveCleanCopy={() => {
-          setLiveWatchOpen(false);
-          void startProcessing(false);
-        }}
-      />
+      <Suspense fallback={null}>
+        {liveWatchOpen && (
+          <LiveWatchModal
+            open={liveWatchOpen}
+            file={stagedClip?.file ?? null}
+            title={stagedClip?.title ?? t.yourClip}
+            hasVideo={Boolean(stagedClip?.info.hasVideo)}
+            durationSec={stagedClip?.info.durationSec ?? 0}
+            preset={preset}
+            sfxGain={SFX_GAIN_MAP[sfxLevel]}
+            loudnorm={loudnorm}
+            lang={lang}
+            onClose={() => setLiveWatchOpen(false)}
+            onSaveCleanCopy={() => {
+              setLiveWatchOpen(false);
+              void startProcessing(false);
+            }}
+          />
+        )}
 
-      <PlayerModal
-        item={playingItem}
-        originalFile={
-          lastProcessed && playingItem && lastProcessed.itemId === playingItem.id
-            ? lastProcessed.originalFile
-            : null
-        }
-        lang={lang}
-        onClose={() => setPlayingItem(null)}
-        onCleanAnother={() => {
-          setPlayingItem(null);
-          fileInputRef.current?.click();
-        }}
-      />
+        {playingItem && (
+          <PlayerModal
+            item={playingItem}
+            originalFile={
+              lastProcessed && playingItem && lastProcessed.itemId === playingItem.id
+                ? lastProcessed.originalFile
+                : null
+            }
+            lang={lang}
+            onClose={() => setPlayingItem(null)}
+            onCleanAnother={() => {
+              setPlayingItem(null);
+              fileInputRef.current?.click();
+            }}
+          />
+        )}
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        hfSpaceUrl={hfSpaceUrl}
-        hfToken={hfToken}
-        onSaveHf={handleSaveHf}
-        cacheStatus={cacheStatus}
-        onPrefetchModel={handlePrefetch}
-        prefetchState={prefetchState}
-        prefetchError={prefetchError}
-        storageSummary={storageSummary}
-        onClearLibrary={async () => {
-          await clearLibrary();
-          await refreshLibrary();
-        }}
-        themePref={themePref}
-        onChangeTheme={setThemePref}
-        lang={lang}
-        onChangeLang={setLang}
-        isOnline={isOnline}
-      />
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            hfSpaceUrl={hfSpaceUrl}
+            hfToken={hfToken}
+            onSaveHf={handleSaveHf}
+            cacheStatus={cacheStatus}
+            onPrefetchModel={handlePrefetch}
+            prefetchState={prefetchState}
+            prefetchError={prefetchError}
+            storageSummary={storageSummary}
+            onClearLibrary={async () => {
+              await clearLibrary();
+              await refreshLibrary();
+            }}
+            themePref={themePref}
+            onChangeTheme={setThemePref}
+            lang={lang}
+            onChangeLang={setLang}
+            isOnline={isOnline}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
