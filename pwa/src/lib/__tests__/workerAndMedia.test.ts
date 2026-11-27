@@ -559,4 +559,79 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     expect(sent.some((m) => m.type === "stage" && m.stage === "model_load_done")).toBe(true);
     expect(resolveSafeWasmThreads(true, 8, true)).toBe(1);
   });
+
+  it("skips WebGPU and runs WASM when lowRam=true even for tiger when hasWebGpu is true", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const tigerUrl = getSameOriginModelUrl("tiger", baseUrl);
+    const EXPECTED_TIGER_SHA =
+      "2189859ac7e89cf4d9d284c6f393e737aaa2b3233ed7ee424ad622012bce7bca";
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) =>
+        String(key) === tigerUrl
+          ? new Response(new Uint8Array([1, 2, 3]), {
+              status: 200,
+              headers: { "X-Verified-Sha256": EXPECTED_TIGER_SHA },
+            })
+          : undefined
+      ),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const loadSession = vi.fn(
+      async (
+        _bytes?: unknown,
+        _opts?: { backend?: string; threads?: number }
+      ) => ({
+        inputs: [{ name: "mix_spec", dims: [1, 2, 1025, 1034], type: "float32" as const }],
+        outputs: [{ name: "out" }],
+        backend: "wasm" as const,
+        run: vi.fn(async () => ({})),
+        free: vi.fn(),
+      })
+    );
+
+    const separateFn = vi.fn(async (audio: Float32Array[], opts) => {
+      await opts.session?.("tiger", opts);
+      return {
+        stems: {
+          dialogue: audio.map((c) => new Float32Array(c)),
+          effects: audio.map(() => new Float32Array(audio[0].length)),
+        },
+        sampleRate: 44100,
+        residual: audio.map(() => new Float32Array(audio[0].length)),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      separateFn: separateFn as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => true,
+      isCrossOriginIsolated: () => true,
+      getHardwareConcurrency: () => 8,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "t_lr",
+        channelData: [new Float32Array(500).fill(0.1)],
+        sampleRate: 44100,
+        model: "tiger",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(loadSession).toHaveBeenCalledTimes(1);
+    expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("wasm");
+    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(1);
+    expect(sent.at(-1)?.backendUsed).toBe("wasm");
+  });
 });

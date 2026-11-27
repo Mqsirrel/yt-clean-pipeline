@@ -639,9 +639,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       }
 
       if (msg.type === "separate_chunk") {
-        const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
-        let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
+        let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
         };
@@ -698,9 +698,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
       if (msg.type === "separate") {
         const t0 = performance.now();
-        const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
-        let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
+        let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
         };

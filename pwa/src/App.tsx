@@ -60,6 +60,7 @@ import {
   decodeAudioToPcm,
   extractCompressedAudio,
   inspectMediaFile,
+  isMobileOrIos,
   remuxWithCleanM4a,
   streamSeparateAndRemux,
   type MediaInspection,
@@ -191,6 +192,7 @@ export default function App() {
   const [optionsOpen, setOptionsOpen] = useState(false);
 
   const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
+  const isMobile = useMemo(() => isMobileOrIos(), []);
 
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== "undefined" ? navigator.onLine : true
@@ -460,13 +462,16 @@ export default function App() {
       const endSec = Math.min(dur, startSec + 10);
       const decoded = await decodeAudioToPcm(stagedClip.file, undefined, { startSec, endSec });
       const origBlob = encodeWavBlob(decoded.channelData, decoded.sampleRate);
-      const previewModel = cacheStatus[qualityPref === "high" ? "tiger" : "mrx"]
-        ? qualityPref === "high"
-          ? "tiger"
-          : "mrx"
-        : cacheStatus.tiger
-          ? "tiger"
-          : "mrx";
+      const forceSafeMrx = isMobile || safeLowRam;
+      const previewModel: OfflineModelId = forceSafeMrx
+        ? "mrx"
+        : cacheStatus[qualityPref === "high" ? "tiger" : "mrx"]
+          ? qualityPref === "high"
+            ? "tiger"
+            : "mrx"
+          : cacheStatus.tiger
+            ? "tiger"
+            : "mrx";
       const sepRes = await offlineClient.separate({
         channelData: decoded.channelData,
         sampleRate: decoded.sampleRate,
@@ -474,6 +479,7 @@ export default function App() {
         preset,
         sfxGain: SFX_GAIN_MAP[sfxLevel],
         loudnorm,
+        lowRam: forceSafeMrx,
       });
       void refreshCacheStatus();
       const cleanBlob = encodeWavBlob(sepRes.channelData, sepRes.sampleRate);
@@ -499,8 +505,21 @@ export default function App() {
       hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
+      isMobile,
+      safeLowRam,
     });
-  }, [stagedClip, processingPref, qualityPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
+  }, [
+    stagedClip,
+    processingPref,
+    qualityPref,
+    preset,
+    isOnline,
+    hasCloudBoost,
+    cacheStatus,
+    lang,
+    isMobile,
+    safeLowRam,
+  ]);
 
   const fastQualityEstSec = useMemo(() => {
     if (!stagedClip) return null;
@@ -513,8 +532,20 @@ export default function App() {
       hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
+      isMobile,
+      safeLowRam,
     }).estimatedSec;
-  }, [stagedClip, processingPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
+  }, [
+    stagedClip,
+    processingPref,
+    preset,
+    isOnline,
+    hasCloudBoost,
+    cacheStatus,
+    lang,
+    isMobile,
+    safeLowRam,
+  ]);
 
   const bestQualityEstSec = useMemo(() => {
     if (!stagedClip) return null;
@@ -527,8 +558,20 @@ export default function App() {
       hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
+      isMobile,
+      safeLowRam,
     }).estimatedSec;
-  }, [stagedClip, processingPref, preset, isOnline, hasCloudBoost, cacheStatus, lang]);
+  }, [
+    stagedClip,
+    processingPref,
+    preset,
+    isOnline,
+    hasCloudBoost,
+    cacheStatus,
+    lang,
+    isMobile,
+    safeLowRam,
+  ]);
 
   const startProcessing = async (forceLocal = false) => {
     if (!stagedClip || processing) return;
@@ -542,6 +585,8 @@ export default function App() {
       hasCloudSpace: hasCloudBoost,
       cacheStatus,
       lang,
+      isMobile,
+      safeLowRam,
     });
 
     if (plan.target === "cloud" && !hasCloudBoost) {
@@ -571,9 +616,11 @@ export default function App() {
 
     logDiag("job_start", {
       target: plan.target,
+      requestedQuality: qualityPref,
       model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
       preset,
       safeLowRam,
+      isMobile,
       dualTrack,
     });
 

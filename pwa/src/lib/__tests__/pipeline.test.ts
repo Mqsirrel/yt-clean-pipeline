@@ -738,4 +738,35 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     expect(res2.modelUsed).toBe("BandIt Plus");
     expect(await res2.cleanBlob.arrayBuffer()).toEqual(new Uint8Array([5, 4, 3]).buffer);
   });
+
+  it("forces safe MRX on mobile/safeLowRam even when quality='high', while preserving BandIt Plus in Cloud Boost", () => {
+    const mobilePlan = resolveProcessingPlan({
+      mode: "device",
+      quality: "high",
+      preset: "speech_sfx",
+      durationSec: 600,
+      isOnline: true,
+      hasCloudSpace: false,
+      cacheStatus: { mrx: true, tiger: true, webgpu: true },
+      isMobile: true,
+      safeLowRam: true,
+    });
+    expect(mobilePlan.target).toBe("device");
+    expect(mobilePlan.offlineModel).toBe("mrx");
+    expect(mobilePlan.fallbackOfflineModel).toBe("mrx");
+
+    const cloudPlan = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_sfx",
+      durationSec: 600,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: true, webgpu: true },
+      isMobile: true,
+    });
+    expect(cloudPlan.target).toBe("cloud");
+    expect(cloudPlan.hfPreset).toBe("speech_sfx");
+    expect(cloudPlan.fallbackOfflineModel).toBe("mrx");
+  });
 });

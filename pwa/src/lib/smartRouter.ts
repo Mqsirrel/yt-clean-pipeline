@@ -37,6 +37,8 @@ export interface RoutingInput {
   hasCloudSpace: boolean;
   cacheStatus: CacheCheckResult;
   lang?: Language;
+  isMobile?: boolean;
+  safeLowRam?: boolean;
 }
 
 /**
@@ -70,8 +72,13 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     hasCloudSpace,
     cacheStatus,
     lang = "en",
+    isMobile = false,
+    safeLowRam = false,
   } = input;
-  const fallbackOfflineModel = pickRecommendedOfflineModel(cacheStatus, quality, isOnline);
+  const forceSafeMrx = Boolean(isMobile || safeLowRam);
+  const rawOfflineModel = pickRecommendedOfflineModel(cacheStatus, quality, isOnline);
+  const offlineModel: OfflineModelId = forceSafeMrx ? "mrx" : rawOfflineModel;
+  const fallbackOfflineModel: OfflineModelId = offlineModel;
   const hfPreset: HFPreset =
     preset === "speech_only"
       ? "speech_only"
@@ -94,14 +101,14 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     }
   }
 
-  const needsFirstTimeDownload = target === "device" && !cacheStatus[fallbackOfflineModel];
+  const needsFirstTimeDownload = target === "device" && !cacheStatus[offlineModel];
   const blockedOffline =
     !isOnline && target === "device" && !cacheStatus.mrx && !cacheStatus.tiger;
 
   let estimatedSec: number;
   if (target === "cloud") {
     estimatedSec = Math.max(8, Math.round(durationSec * 0.08 + 8));
-  } else if (fallbackOfflineModel === "mrx") {
+  } else if (offlineModel === "mrx") {
     estimatedSec = Math.max(4, Math.round(durationSec * 0.35 + 3));
   } else if (cacheStatus.webgpu) {
     estimatedSec = Math.max(6, Math.round(durationSec * 0.5 + 4));
@@ -132,7 +139,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
 
   return {
     target,
-    offlineModel: fallbackOfflineModel,
+    offlineModel,
     fallbackOfflineModel,
     hfPreset,
     estimatedSec,
