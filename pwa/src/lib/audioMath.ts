@@ -2,9 +2,137 @@ export interface MixNormalizeOptions {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   loudnorm: boolean;
+  inPlace?: boolean;
+  postCleanup?: boolean;
+  sampleRate?: number;
 }
 
-/** Combine dialogue and optional SFX stems with soft limiting and bounded loudness norm. */
+/**
+ * 2nd-order Butterworth high-pass filter run completely in-place to remove
+ * sub-bass music rumble (<75 Hz) while keeping voice fundamentals intact.
+ */
+export function applySubBassHighPassInPlace(
+  samples: Float32Array,
+  sampleRate: number,
+  cutoffHz = 75
+): void {
+  if (!samples.length || sampleRate < 8000 || cutoffHz <= 0 || cutoffHz >= sampleRate * 0.45) {
+    return;
+  }
+
+  const w0 = (2 * Math.PI * cutoffHz) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const sinW0 = Math.sin(w0);
+  const alpha = sinW0 / (2 * Math.SQRT1_2);
+  const a0 = 1 + alpha;
+
+  const b0 = (1 + cosW0) / 2 / a0;
+  const b1 = -(1 + cosW0) / a0;
+  const b2 = b0;
+  const a1 = (-2 * cosW0) / a0;
+  const a2 = (1 - alpha) / a0;
+
+  let z1 = 0;
+  let z2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i];
+    const y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    samples[i] = y;
+  }
+}
+
+/**
+ * Fast 1-pass soft bleed gate in-place: attenuates faint residual music/noise
+ * tails below -42 dBFS during pauses between words without muting breathing or speech.
+ */
+export function applySoftBleedGateInPlace(samples: Float32Array, sampleRate: number): void {
+  if (!samples.length || sampleRate < 8000) return;
+
+  const attackCoeff = Math.exp(-1 / (0.025 * sampleRate));
+  const releaseCoeff = Math.exp(-1 / (0.12 * sampleRate));
+  const lowThresh = 0.00794; // ~ -42 dBFS
+  const highThresh = 0.03162; // ~ -30 dBFS
+  const minGain = 0.25; // ~ -12 dB soft floor
+
+  let env = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i];
+    const abs = x < 0 ? -x : x;
+    const coeff = abs > env ? attackCoeff : releaseCoeff;
+    env = coeff * env + (1 - coeff) * abs;
+
+    if (env < highThresh) {
+      const t = Math.max(0, Math.min(1, (env - lowThresh) / (highThresh - lowThresh)));
+      const gain = minGain + (1 - minGain) * (t * t * (3 - 2 * t));
+      samples[i] = x * gain;
+    }
+  }
+}
+
+/**
+ * Fast chunked linear resampler (primarily 48 kHz -> 44.1 kHz during streaming decode)
+ * so the neural separator never needs two full-length JS sinc resamples.
+ */
+export function resampleLinear(
+  src: Float32Array,
+  fromRate: number,
+  toRate: number
+): Float32Array {
+  if (!src.length || fromRate === toRate || fromRate <= 0 || toRate <= 0) {
+    return src;
+  }
+  const outLength = Math.max(1, Math.round((src.length * toRate) / fromRate));
+  const out = new Float32Array(outLength);
+  const ratio = fromRate / toRate;
+  const maxIdx = src.length - 1;
+
+  for (let i = 0; i < outLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = src[idx <= maxIdx ? idx : maxIdx];
+    const s1 = idx + 1 <= maxIdx ? src[idx + 1] : s0;
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+/**
+ * Overlap-add a processed window into destination channels using complementary linear ramps
+ * so 60-second windows stitch with exact unity gain (1.0) across boundaries.
+ */
+export function crossfadeWindowInto(
+  dest: Float32Array[],
+  windowData: Float32Array[],
+  startFrame: number,
+  fadeInFrames: number,
+  fadeOutFrames: number
+): void {
+  const numChannels = Math.min(dest.length, windowData.length);
+  const winLen = windowData[0]?.length ?? 0;
+  if (numChannels === 0 || winLen === 0) return;
+
+  for (let ch = 0; ch < numChannels; ch++) {
+    const dst = dest[ch];
+    const src = windowData[ch];
+    const maxLen = Math.min(winLen, src.length, dst.length - startFrame);
+
+    for (let i = 0; i < maxLen; i++) {
+      let w = 1;
+      if (fadeInFrames > 0 && i < fadeInFrames) {
+        w = Math.min(w, (i + 0.5) / fadeInFrames);
+      }
+      if (fadeOutFrames > 0 && i >= maxLen - fadeOutFrames) {
+        w = Math.min(w, (maxLen - i - 0.5) / fadeOutFrames);
+      }
+      dst[startFrame + i] += src[i] * w;
+    }
+  }
+}
+
+/** Combine dialogue and optional SFX stems with soft limiting, optional cleanup, and loudness norm. */
 export function mixAndNormalizeStems(
   dialogue: Float32Array[],
   effects: Float32Array[] | null,
@@ -15,26 +143,42 @@ export function mixAndNormalizeStems(
 
   const gain = opts.preset === "speech_sfx" ? Math.max(0, Math.min(1.5, opts.sfxGain)) : 0;
   const out: Float32Array[] = [];
-  let sumSq = 0;
-  let totalSamples = 0;
-  let peak = 0;
 
   for (let ch = 0; ch < numChannels; ch++) {
     const sp = dialogue[ch];
     const fx = effects && effects[ch] ? effects[ch] : null;
     const len = sp.length;
-    const buf = new Float32Array(len);
+    const buf = opts.inPlace ? sp : new Float32Array(len);
 
-    for (let i = 0; i < len; i++) {
-      const fxSample = fx && i < fx.length ? fx[i] : 0;
-      const val = sp[i] + fxSample * gain;
-      buf[i] = val;
-      const abs = Math.abs(val);
-      if (abs > peak) peak = abs;
-      sumSq += val * val;
+    if (fx && gain > 0) {
+      const fxLen = fx.length;
+      for (let i = 0; i < len; i++) {
+        buf[i] = sp[i] + (i < fxLen ? fx[i] * gain : 0);
+      }
+    } else if (!opts.inPlace) {
+      buf.set(sp);
     }
-    totalSamples += len;
+
+    if (opts.postCleanup) {
+      const sr = opts.sampleRate ?? 44100;
+      applySubBassHighPassInPlace(buf, sr);
+      applySoftBleedGateInPlace(buf, sr);
+    }
+
     out.push(buf);
+  }
+
+  let sumSq = 0;
+  let totalSamples = 0;
+  let peak = 0;
+  for (const buf of out) {
+    for (let i = 0; i < buf.length; i++) {
+      const v = buf[i];
+      const abs = v < 0 ? -v : v;
+      if (abs > peak) peak = abs;
+      sumSq += v * v;
+    }
+    totalSamples += buf.length;
   }
 
   if (peak > 0.98) {
@@ -45,7 +189,7 @@ export function mixAndNormalizeStems(
       for (let i = 0; i < buf.length; i++) {
         const v = Math.tanh(buf[i] * scale) * 0.98;
         buf[i] = v;
-        const abs = Math.abs(v);
+        const abs = v < 0 ? -v : v;
         if (abs > peak) peak = abs;
         sumSq += v * v;
       }
@@ -65,7 +209,7 @@ export function mixAndNormalizeStems(
             for (let i = 0; i < buf.length; i++) {
               const v = buf[i] * lin;
               buf[i] = v;
-              const abs = Math.abs(v);
+              const abs = v < 0 ? -v : v;
               if (abs > newPeak) newPeak = abs;
             }
           }

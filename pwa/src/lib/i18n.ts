@@ -53,6 +53,7 @@ export interface Messages {
   fastDesc: string;
   bestTitle: string;
   bestDesc: string;
+  bestDescCpu: string;
   sfxLevel: string;
   sfxLow: string;
   sfxNormal: string;
@@ -60,6 +61,9 @@ export interface Messages {
   evenVolume: string;
   evenVolumeDesc: string;
   removeMusic: string;
+  preview10s: string;
+  previewing: string;
+  previewReady: string;
   stepRead: string;
   stepRemove: string;
   stepSave: string;
@@ -163,6 +167,7 @@ export const MESSAGES: Record<Language, Messages> = {
     fastDesc: "~3× speed · Good quality",
     bestTitle: "Best",
     bestDesc: "Cleaner voice · Slower",
+    bestDescCpu: "Cleaner · Uses more battery",
     sfxLevel: "Sound effects (SFX)",
     sfxLow: "Low 60%",
     sfxNormal: "Normal",
@@ -170,6 +175,9 @@ export const MESSAGES: Record<Language, Messages> = {
     evenVolume: "Normalize volume",
     evenVolumeDesc: "Raises quiet speech",
     removeMusic: "Remove music",
+    preview10s: "10s preview",
+    previewing: "Previewing…",
+    previewReady: "10s preview",
     stepRead: "Read",
     stepRemove: "Separate",
     stepSave: "Save",
@@ -271,6 +279,7 @@ export const MESSAGES: Record<Language, Messages> = {
     fastDesc: "سرعة ~3× · جودة جيدة",
     bestTitle: "أعلى جودة",
     bestDesc: "عزل أدق · وقت أطول",
+    bestDescCpu: "عزل أدق · يستهلك بطارية أكثر",
     sfxLevel: "المؤثرات الصوتية",
     sfxLow: "خفيف 60%",
     sfxNormal: "طبيعي",
@@ -278,6 +287,9 @@ export const MESSAGES: Record<Language, Messages> = {
     evenVolume: "توحيد الصوت",
     evenVolumeDesc: "يرفع الصوت المنخفض",
     removeMusic: "إزالة الموسيقى",
+    preview10s: "معاينة 10 ث",
+    previewing: "تجهيز المعاينة…",
+    previewReady: "عينة 10 ثوانٍ",
     stepRead: "قراءة",
     stepRemove: "فصل",
     stepSave: "حفظ",

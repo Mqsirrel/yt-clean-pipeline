@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeWavBlob, mixAndNormalizeStems, sanitizeStem } from "../audioMath.ts";
+import {
+  applySoftBleedGateInPlace,
+  applySubBassHighPassInPlace,
+  crossfadeWindowInto,
+  encodeWavBlob,
+  mixAndNormalizeStems,
+  resampleLinear,
+  sanitizeStem,
+} from "../audioMath.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "../hfSpace.ts";
 import {
   SFX_GAIN_MAP,
@@ -50,6 +58,56 @@ describe("audioMath", () => {
     expect(blob.type).toBe("audio/wav");
     expect(blob.size).toBe(44 + 4 * 2);
     expect(sanitizeStem('My: "Cool"/Video?.mov')).toBe("My_ _Cool_Video_");
+  });
+
+  it("supports inPlace mixing, 75 Hz sub-bass high-pass, and soft bleed gate", () => {
+    const speech = [new Float32Array([0.5, -0.5, 0.25])];
+    const effects = [new Float32Array([0.1, -0.1, 0.05])];
+    const out = mixAndNormalizeStems(speech, effects, {
+      preset: "speech_sfx",
+      sfxGain: 1.0,
+      loudnorm: false,
+      inPlace: true,
+    });
+    expect(out[0]).toBe(speech[0]);
+    expect(out[0][0]).toBeCloseTo(0.6, 5);
+
+    const sr = 44100;
+    const subBass = new Float32Array(sr);
+    const voiceBand = new Float32Array(sr);
+    for (let i = 0; i < sr; i++) {
+      subBass[i] = 0.5 * Math.sin((2 * Math.PI * 30 * i) / sr);
+      voiceBand[i] = 0.5 * Math.sin((2 * Math.PI * 400 * i) / sr);
+    }
+    applySubBassHighPassInPlace(subBass, sr, 75);
+    applySubBassHighPassInPlace(voiceBand, sr, 75);
+    const tailRms = (arr: Float32Array) => {
+      let s = 0;
+      for (let i = arr.length >> 1; i < arr.length; i++) s += arr[i] * arr[i];
+      return Math.sqrt(s / (arr.length >> 1));
+    };
+    expect(tailRms(subBass)).toBeLessThan(0.07);
+    expect(tailRms(voiceBand)).toBeGreaterThan(0.32);
+
+    const quietTail = new Float32Array(sr).fill(0.002); // ~ -54 dBFS bleed
+    applySoftBleedGateInPlace(quietTail, sr);
+    expect(Math.abs(quietTail[quietTail.length - 1])).toBeCloseTo(0.0005, 4);
+  });
+
+  it("resamples 48 kHz to 44.1 kHz and crossfades overlapping windows with unity gain", () => {
+    const src48k = new Float32Array(4800).fill(0.42);
+    const dst44k = resampleLinear(src48k, 48000, 44100);
+    expect(dst44k.length).toBe(4410);
+    expect(dst44k[1000]).toBeCloseTo(0.42, 5);
+
+    const dest = [new Float32Array(1000)];
+    const winA = [new Float32Array(600).fill(1.0)];
+    const winB = [new Float32Array(600).fill(1.0)];
+    crossfadeWindowInto(dest, winA, 0, 0, 200);
+    crossfadeWindowInto(dest, winB, 400, 200, 0);
+    for (let i = 0; i < 1000; i++) {
+      expect(dest[0][i]).toBeCloseTo(1.0, 5);
+    }
   });
 });
 

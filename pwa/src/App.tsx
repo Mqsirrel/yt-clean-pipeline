@@ -9,18 +9,20 @@ import {
   Loader2,
   Moon,
   Music,
+  Play,
   Settings,
   SlidersHorizontal,
   Sun,
   Upload,
   VolumeX,
   WifiOff,
+  X,
   XCircle,
 } from "lucide-react";
 import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
 import { PlayerModal } from "./components/PlayerModal.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
-import { sanitizeStem } from "./lib/audioMath.ts";
+import { encodeWavBlob, sanitizeStem } from "./lib/audioMath.ts";
 import { normalizeSpaceUrl, separateOnHFSpace } from "./lib/hfSpace.ts";
 import {
   LS_LANG,
@@ -41,7 +43,6 @@ import { offlineClient } from "./lib/offlineClient.ts";
 import {
   clearLibrary,
   deleteLibraryItem,
-  getStorageSummary,
   listLibraryItems,
   saveLibraryItem,
   type OfflineLibraryItem,
@@ -142,6 +143,12 @@ export default function App() {
 
   const [stagedClip, setStagedClip] = useState<StagedClip | null>(null);
   const [inspectingFile, setInspectingFile] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewMode, setPreviewMode] = useState<"clean" | "original">("clean");
+  const [previewAudio, setPreviewAudio] = useState<{
+    cleanUrl: string;
+    origUrl: string;
+  } | null>(null);
 
   const [processing, setProcessing] = useState(false);
   const [activeTarget, setActiveTarget] = useState<"device" | "cloud" | null>(null);
@@ -165,13 +172,20 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
 
   const refreshLibrary = useCallback(async () => {
-    const [items, summary] = await Promise.all([
-      listLibraryItems().catch(() => [] as OfflineLibraryItem[]),
-      getStorageSummary().catch(() => ({ count: 0, totalBytes: 0 })),
-    ]);
+    const items = await listLibraryItems().catch(() => [] as OfflineLibraryItem[]);
+    const totalBytes = items.reduce((acc, it) => acc + (it.sizeBytes || it.blob?.size || 0), 0);
     setLibraryItems(items);
-    setStorageSummary(summary);
+    setStorageSummary({ count: items.length, totalBytes });
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewAudio) {
+        URL.revokeObjectURL(previewAudio.cleanUrl);
+        URL.revokeObjectURL(previewAudio.origUrl);
+      }
+    };
+  }, [previewAudio]);
 
   const refreshCacheStatus = useCallback(async () => {
     try {
@@ -279,10 +293,11 @@ export default function App() {
   };
 
   const handleSelectFile = async (file: File) => {
-    if (processing || inspectingFile) return;
+    if (processing || inspectingFile || previewLoading) return;
     setErrorMsg(null);
     setCloudErrorCanRetryLocal(false);
     setFallbackNotice(null);
+    setPreviewAudio(null);
     setInspectingFile(true);
     try {
       const info = await inspectMediaFile(file);
@@ -298,6 +313,45 @@ export default function App() {
       setErrorMsg(humanizeErrorMessage(err, lang));
     } finally {
       setInspectingFile(false);
+    }
+  };
+
+  const handleQuickPreview = async () => {
+    if (!stagedClip || processing || previewLoading) return;
+    setErrorMsg(null);
+    setPreviewLoading(true);
+    setPreviewMode("clean");
+    try {
+      const dur = stagedClip.info.durationSec || 20;
+      const startSec = Math.min(Math.max(0, dur * 0.15), Math.max(0, dur - 10));
+      const endSec = Math.min(dur, startSec + 10);
+      const decoded = await decodeAudioToPcm(stagedClip.file, undefined, { startSec, endSec });
+      const origBlob = encodeWavBlob(decoded.channelData, decoded.sampleRate);
+      const previewModel = cacheStatus[qualityPref === "high" ? "tiger" : "mrx"]
+        ? qualityPref === "high"
+          ? "tiger"
+          : "mrx"
+        : cacheStatus.tiger
+          ? "tiger"
+          : "mrx";
+      const sepRes = await offlineClient.separate({
+        channelData: decoded.channelData,
+        sampleRate: decoded.sampleRate,
+        model: previewModel,
+        preset,
+        sfxGain: SFX_GAIN_MAP[sfxLevel],
+        loudnorm,
+      });
+      void refreshCacheStatus();
+      const cleanBlob = encodeWavBlob(sepRes.channelData, sepRes.sampleRate);
+      setPreviewAudio({
+        cleanUrl: URL.createObjectURL(cleanBlob),
+        origUrl: URL.createObjectURL(origBlob),
+      });
+    } catch (err) {
+      setErrorMsg(humanizeErrorMessage(err, lang));
+    } finally {
+      setPreviewLoading(false);
     }
   };
 
@@ -508,10 +562,12 @@ export default function App() {
       };
 
       await saveLibraryItem(newItem);
+      await outcome.remuxed.cleanupTemp?.();
       await refreshLibrary();
       setProgressPct(100);
       setStageDetail("Done!");
       setLastProcessed({ itemId: newItem.id, originalFile: file });
+      setPreviewAudio(null);
       setStagedClip(null);
       setPlayingItem(newItem);
     } catch (err) {
@@ -968,7 +1024,7 @@ export default function App() {
                             )}
                           </div>
                           <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                            {t.bestDesc}
+                            {cacheStatus.webgpu ? t.bestDesc : t.bestDescCpu}
                           </p>
                         </button>
                       </div>
@@ -1026,15 +1082,82 @@ export default function App() {
                 )}
               </div>
 
+              {previewAudio && stagedClip && (
+                <div className="space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex rounded-xl bg-[var(--bg-subtle)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode("clean")}
+                        className={`min-h-[30px] rounded-lg px-2.5 text-[11px] font-semibold transition ${
+                          previewMode === "clean"
+                            ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                            : "text-[var(--ink-secondary)]"
+                        }`}
+                      >
+                        {t.musicRemoved}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode("original")}
+                        className={`min-h-[30px] rounded-lg px-2.5 text-[11px] font-semibold transition ${
+                          previewMode === "original"
+                            ? "bg-[var(--btn-dark)] text-[var(--btn-dark-ink)]"
+                            : "text-[var(--ink-secondary)]"
+                        }`}
+                      >
+                        {t.original}
+                      </button>
+                    </div>
+                    <span className="text-[11px] text-[var(--ink-muted)]">{t.previewReady}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewAudio(null)}
+                      aria-label={t.closePlayerAria}
+                      className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <audio
+                    src={previewMode === "clean" ? previewAudio.cleanUrl : previewAudio.origUrl}
+                    controls
+                    className="h-9 w-full"
+                  />
+                </div>
+              )}
+
               {stagedClip && (
-                <button
-                  type="button"
-                  disabled={Boolean(stagedPlan?.blockedOffline)}
-                  onClick={() => void startProcessing(false)}
-                  className="inline-flex min-h-[54px] w-full items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
-                >
-                  {t.removeMusic}
-                </button>
+                <div className="flex flex-col gap-2.5 sm:flex-row">
+                  {stagedClip.info.durationSec > 20 && (
+                    <button
+                      type="button"
+                      disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
+                      onClick={() => void handleQuickPreview()}
+                      className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-sm font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:w-44"
+                    >
+                      {previewLoading ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>{t.previewing}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          <span>{t.preview10s}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={Boolean(stagedPlan?.blockedOffline) || previewLoading}
+                    onClick={() => void startProcessing(false)}
+                    className="inline-flex min-h-[52px] flex-1 items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
+                  >
+                    {t.removeMusic}
+                  </button>
+                </div>
               )}
             </div>
           )}

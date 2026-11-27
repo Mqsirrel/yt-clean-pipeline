@@ -12,9 +12,14 @@ import {
   Mp4OutputFormat,
   Output,
   QUALITY_HIGH,
+  StreamTarget,
+  type StreamTargetChunk,
   canEncodeAudio,
 } from "mediabunny";
-import { encodeWavBlob } from "./audioMath.ts";
+import { encodeWavBlob, resampleLinear } from "./audioMath.ts";
+
+export const TARGET_SEPARATION_SAMPLE_RATE = 44100;
+export const LONG_MONO_THRESHOLD_SEC = 90;
 
 export interface MediaInspection {
   hasVideo: boolean;
@@ -30,6 +35,59 @@ export interface RemuxResult {
   mimeType: string;
   hasVideo: boolean;
   durationSec: number;
+  cleanupTemp?: () => Promise<void>;
+}
+
+interface LowRamMp4Target {
+  target: BufferTarget | StreamTarget;
+  toBlob: (mimeType: string) => Promise<Blob>;
+  cleanup: () => Promise<void>;
+}
+
+/**
+ * Use Origin Private File System (OPFS) with StreamTarget when available so
+ * long HD/4K MP4 remuxes stream to disk instead of holding hundreds of MB in RAM.
+ */
+async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
+      const root = await navigator.storage.getDirectory();
+      const tempName = `ytclean_tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
+      const handle = await root.getFileHandle(tempName, { create: true });
+      if (typeof handle.createWritable === "function") {
+        const writable = (await handle.createWritable()) as unknown as WritableStream<StreamTargetChunk>;
+        const target = new StreamTarget(writable, {
+          chunked: true,
+          chunkSize: 4 * 1024 * 1024,
+        });
+        return {
+          target,
+          toBlob: async (mimeType: string) => {
+            const diskFile = await handle.getFile();
+            return new Blob([diskFile], { type: mimeType });
+          },
+          cleanup: async () => {
+            await root.removeEntry(tempName).catch(() => {});
+          },
+        };
+      }
+      await root.removeEntry(tempName).catch(() => {});
+    }
+  } catch {
+    // Fall back silently to BufferTarget if OPFS or createWritable is restricted
+  }
+
+  const bufferTarget = new BufferTarget();
+  return {
+    target: bufferTarget,
+    toBlob: async (mimeType: string) => {
+      if (!bufferTarget.buffer) {
+        throw new Error("Finalized MP4 buffer was empty.");
+      }
+      return new Blob([bufferTarget.buffer], { type: mimeType });
+    },
+    cleanup: async () => {},
+  };
 }
 
 export async function inspectMediaFile(file: File): Promise<MediaInspection> {
@@ -125,18 +183,20 @@ export async function extractCompressedAudio(
 }
 
 /**
- * Decode primary audio track into planar Float32Array[] at native sample rate.
+ * Decode primary audio track (or an optional [startSec, endSec] range for fast 10s previews)
+ * directly to 44.1 kHz planar Float32Array[] with streaming chunk resampling & low RAM footprint.
  */
 export async function decodeAudioToPcm(
   file: File,
-  onProgress?: (pct: number, detail: string) => void
+  onProgress?: (pct: number, detail: string) => void,
+  range?: { startSec: number; endSec: number }
 ): Promise<{ channelData: Float32Array[]; sampleRate: number; durationSec: number; hasVideo: boolean }> {
   const info = await inspectMediaFile(file);
   if (!info.hasAudio) {
     throw new Error("This file has no audio track.");
   }
 
-  onProgress?.(8, "Decoding audio on device...");
+  onProgress?.(8, "Reading audio…");
   const input = new Input({
     formats: ALL_FORMATS,
     source: new BlobSource(file),
@@ -151,58 +211,78 @@ export async function decodeAudioToPcm(
     const canDecode = await audioTrack.canDecode();
     if (canDecode) {
       const sink = new AudioBufferSink(audioTrack);
-      const chunks: AudioBuffer[] = [];
+      const chunksPerChannel: Float32Array[][] = [];
       let totalFrames = 0;
-      let sampleRate = await audioTrack.getSampleRate();
-      let channels = await audioTrack.getNumberOfChannels();
+      let sourceChannels = await audioTrack.getNumberOfChannels();
+      const targetDur = range
+        ? Math.max(0.1, range.endSec - range.startSec)
+        : info.durationSec;
+      const downmixMono =
+        sourceChannels > 1 &&
+        (Boolean(range) || info.durationSec > LONG_MONO_THRESHOLD_SEC);
+      const outChannels = downmixMono ? 1 : sourceChannels;
+      for (let ch = 0; ch < outChannels; ch++) chunksPerChannel.push([]);
 
-      for await (const wrapped of sink.buffers()) {
+      const iter = range
+        ? sink.buffers(range.startSec, range.endSec)
+        : sink.buffers();
+
+      for await (const wrapped of iter) {
         const buf = wrapped.buffer;
-        sampleRate = buf.sampleRate;
-        channels = buf.numberOfChannels;
-        totalFrames += buf.length;
-        chunks.push(buf);
-        if (info.durationSec > 0) {
-          const pct = Math.min(20, 8 + (wrapped.timestamp / info.durationSec) * 12);
-          onProgress?.(pct, "Decoding audio on device...");
+        const srcRate = buf.sampleRate;
+        const bufCh = buf.numberOfChannels;
+        sourceChannels = bufCh;
+
+        if (downmixMono) {
+          const mono = new Float32Array(buf.length);
+          const scale = 1 / bufCh;
+          for (let ch = 0; ch < bufCh; ch++) {
+            const src = buf.getChannelData(ch);
+            for (let i = 0; i < buf.length; i++) {
+              mono[i] += src[i] * scale;
+            }
+          }
+          const resampled = resampleLinear(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+          chunksPerChannel[0].push(resampled);
+          totalFrames += resampled.length;
+        } else {
+          let addedFrames = 0;
+          for (let ch = 0; ch < outChannels; ch++) {
+            const copy = new Float32Array(buf.getChannelData(Math.min(ch, bufCh - 1)));
+            const resampled = resampleLinear(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+            chunksPerChannel[ch].push(resampled);
+            if (ch === 0) addedFrames = resampled.length;
+          }
+          totalFrames += addedFrames;
+        }
+
+        if (targetDur > 0) {
+          const relTime = range ? wrapped.timestamp - range.startSec : wrapped.timestamp;
+          const pct = Math.min(20, Math.max(8, 8 + (relTime / targetDur) * 12));
+          onProgress?.(pct, "Reading audio…");
         }
       }
 
       if (totalFrames > 0) {
-        const durSec = info.durationSec || totalFrames / sampleRate;
-        const downmixMono = durSec > 180 && channels > 1;
-        const outChannels = downmixMono ? 1 : channels;
         const channelData = Array.from(
           { length: outChannels },
           () => new Float32Array(totalFrames)
         );
-        let offset = 0;
-        for (let idx = 0; idx < chunks.length; idx++) {
-          const buf = chunks[idx];
-          if (downmixMono) {
-            const dst = channelData[0];
-            dst.fill(0, offset, offset + buf.length);
-            const scale = 1 / channels;
-            for (let ch = 0; ch < channels; ch++) {
-              const src = buf.getChannelData(ch);
-              for (let i = 0; i < buf.length; i++) {
-                dst[offset + i] += src[i] * scale;
-              }
-            }
-          } else {
-            for (let ch = 0; ch < channels; ch++) {
-              channelData[ch].set(buf.getChannelData(ch), offset);
-            }
+        for (let ch = 0; ch < outChannels; ch++) {
+          let offset = 0;
+          const chChunks = chunksPerChannel[ch];
+          for (let idx = 0; idx < chChunks.length; idx++) {
+            const piece = chChunks[idx];
+            channelData[ch].set(piece, offset);
+            offset += piece.length;
+            (chChunks as (Float32Array | null)[])[idx] = null;
           }
-          offset += buf.length;
-          // Release AudioBuffer reference immediately to keep iPhone Safari memory low
-          (chunks as (AudioBuffer | null)[])[idx] = null;
+          chChunks.length = 0;
         }
-        chunks.length = 0;
         return {
           channelData,
-          sampleRate,
-          durationSec: durSec,
+          sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+          durationSec: info.durationSec || totalFrames / TARGET_SEPARATION_SAMPLE_RATE,
           hasVideo: info.hasVideo,
         };
       }
@@ -214,31 +294,46 @@ export async function decodeAudioToPcm(
   }
 
   // Fallback: browser AudioContext.decodeAudioData
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
   try {
     const decoded = await ctx.decodeAudioData(await file.arrayBuffer());
+    const startSample = range
+      ? Math.max(0, Math.floor(range.startSec * decoded.sampleRate))
+      : 0;
+    const endSample = range
+      ? Math.min(decoded.length, Math.ceil(range.endSec * decoded.sampleRate))
+      : decoded.length;
+    const sliceLen = Math.max(1, endSample - startSample);
     const durSec = info.durationSec || decoded.duration;
-    const downmixMono = durSec > 180 && decoded.numberOfChannels > 1;
+    const downmixMono =
+      decoded.numberOfChannels > 1 &&
+      (Boolean(range) || durSec > LONG_MONO_THRESHOLD_SEC);
+
     const channelData: Float32Array[] = [];
     if (downmixMono) {
-      const mono = new Float32Array(decoded.length);
+      const mono = new Float32Array(sliceLen);
       const scale = 1 / decoded.numberOfChannels;
       for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
         const src = decoded.getChannelData(ch);
-        for (let i = 0; i < decoded.length; i++) {
-          mono[i] += src[i] * scale;
+        for (let i = 0; i < sliceLen; i++) {
+          mono[i] += src[startSample + i] * scale;
         }
       }
-      channelData.push(mono);
+      channelData.push(resampleLinear(mono, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
     } else {
       for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
-        channelData.push(new Float32Array(decoded.getChannelData(ch)));
+        const sliced = new Float32Array(
+          decoded.getChannelData(ch).subarray(startSample, startSample + sliceLen)
+        );
+        channelData.push(resampleLinear(sliced, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
       }
     }
     return {
       channelData,
-      sampleRate: decoded.sampleRate,
+      sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
       durationSec: durSec,
       hasVideo: info.hasVideo,
     };
@@ -248,7 +343,8 @@ export async function decodeAudioToPcm(
 }
 
 /**
- * Swap cleaned .m4a audio track onto the original video with ZERO video re-encoding.
+ * Swap cleaned .m4a audio track onto the original video with ZERO video re-encoding,
+ * streaming through OPFS when supported.
  */
 export async function remuxWithCleanM4a(
   originalFile: File,
@@ -267,9 +363,10 @@ export async function remuxWithCleanM4a(
     };
   }
 
-  onProgress?.(90, "Swapping MP4 audio track (no video re-encode)...");
+  onProgress?.(90, "Saving video…");
   const origInput = new Input({ formats: ALL_FORMATS, source: new BlobSource(originalFile) });
   const cleanInput = new Input({ formats: ALL_FORMATS, source: new BlobSource(cleanM4aBlob) });
+  const lowRamTarget = await createLowRamMp4Target();
 
   try {
     const videoTrack = await origInput.getPrimaryVideoTrack();
@@ -292,10 +389,9 @@ export async function remuxWithCleanM4a(
       cleanAudioTrack.getLanguageCode(),
     ]);
 
-    const target = new BufferTarget();
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: "in-memory" }),
-      target,
+      format: new Mp4OutputFormat({ fastStart: false }),
+      target: lowRamTarget.target,
     });
 
     const videoSource = new EncodedVideoPacketSource(vCodec);
@@ -328,19 +424,21 @@ export async function remuxWithCleanM4a(
       firstA = false;
     }
 
-    onProgress?.(97, "Finalizing MP4 container...");
+    onProgress?.(97, "Saving video…");
     await output.finalize();
 
-    if (!target.buffer) {
-      throw new Error("Finalized MP4 buffer was empty.");
-    }
+    const blob = await lowRamTarget.toBlob("video/mp4");
     return {
-      blob: new Blob([target.buffer], { type: "video/mp4" }),
+      blob,
       filename: `${baseName} [clean].mp4`,
       mimeType: "video/mp4",
       hasVideo: true,
       durationSec: info.durationSec,
+      cleanupTemp: lowRamTarget.cleanup,
     };
+  } catch (err) {
+    await lowRamTarget.cleanup();
+    throw err;
   } finally {
     origInput.dispose();
     cleanInput.dispose();
@@ -348,7 +446,8 @@ export async function remuxWithCleanM4a(
 }
 
 /**
- * Encode cleaned Float32 PCM audio and swap it onto the original video with ZERO video re-encoding.
+ * Encode cleaned Float32 PCM audio and swap it onto the original video with ZERO video re-encoding,
+ * streaming through OPFS when supported to avoid crashing iPhone tabs on long videos.
  */
 export async function remuxWithCleanPcm(
   originalFile: File,
@@ -383,16 +482,16 @@ export async function remuxWithCleanPcm(
     throw new Error("Browser WebCodecs audio encoder (AAC/Opus) is required to mux MP4 video.");
   }
 
-  onProgress?.(90, "Encoding clean audio & copying video stream...");
+  onProgress?.(90, "Saving video…");
   const origInput = info.hasVideo
     ? new Input({ formats: ALL_FORMATS, source: new BlobSource(originalFile) })
     : null;
+  const lowRamTarget = await createLowRamMp4Target();
 
   try {
-    const target = new BufferTarget();
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: "in-memory" }),
-      target,
+      format: new Mp4OutputFormat({ fastStart: false }),
+      target: lowRamTarget.target,
     });
 
     const audioSource = new AudioBufferSource({
@@ -459,21 +558,24 @@ export async function remuxWithCleanPcm(
     };
 
     await Promise.all([feedAudio(), feedVideo()]);
-    onProgress?.(97, "Finalizing MP4 container...");
+    onProgress?.(97, "Saving video…");
     await output.finalize();
 
-    if (!target.buffer) {
-      throw new Error("Finalized MP4 buffer was empty.");
-    }
-
     const isVideo = Boolean(videoSource);
+    const mimeType = isVideo ? "video/mp4" : "audio/mp4";
+    const blob = await lowRamTarget.toBlob(mimeType);
+
     return {
-      blob: new Blob([target.buffer], { type: isVideo ? "video/mp4" : "audio/mp4" }),
+      blob,
       filename: isVideo ? `${baseName} [clean].mp4` : `${baseName} [clean].m4a`,
-      mimeType: isVideo ? "video/mp4" : "audio/mp4",
+      mimeType,
       hasVideo: isVideo,
       durationSec: info.durationSec || totalFrames / sampleRate,
+      cleanupTemp: lowRamTarget.cleanup,
     };
+  } catch (err) {
+    await lowRamTarget.cleanup();
+    throw err;
   } finally {
     origInput?.dispose();
   }

@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 import separate, { models, REVISIONS } from "@audio/neural-separate";
-import { mixAndNormalizeStems } from "../lib/audioMath.ts";
+import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
 
 export type OfflineModelId = "mrx" | "tiger";
 
@@ -24,6 +24,11 @@ type WorkerRequest =
       loudnorm: boolean;
       baseUrl: string;
     };
+
+const WINDOW_SEC = 60;
+const OVERLAP_SEC = 2;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function getHostedModelUrl(model: OfflineModelId): string {
   const preset = models[model];
@@ -203,8 +208,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const wasmPrefix = `${msg.baseUrl}ort/`;
       const useWebGpu = msg.model === "tiger" && (await hasWebGpuAdapter());
       let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
+      const targets = msg.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
+      const chunkOpts = msg.model === "mrx" ? { chunk: 8, overlap: 1 } : {};
 
-      const runSeparate = async (device: "webgpu" | "wasm") => {
+      const runWindow = async (
+        device: "webgpu" | "wasm",
+        sliceData: Float32Array[],
+        onChunkProgress: (chunk: number, totalChunks: number) => void
+      ) => {
         let resolvedWasmPaths: string | { mjs: string; wasm: string } = wasmPrefix;
         let revokeBlob: (() => void) | null = null;
         if (device === "webgpu") {
@@ -213,61 +224,145 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           revokeBlob = wg.revoke;
         }
         try {
-          return await separate(msg.channelData, {
+          return await separate(sliceData, {
             sampleRate: msg.sampleRate,
             model: msg.model,
             device,
+            targets,
+            ...chunkOpts,
             weights: `${msg.baseUrl}models/`,
             wasmPaths: resolvedWasmPaths,
-            progress: ({ chunk, totalChunks }) => {
-              const pct = 22 + Math.round((chunk / Math.max(1, totalChunks)) * 64);
-              self.postMessage({
-                type: "progress",
-                id: msg.id,
-                pct,
-                detail: `Separating chunk ${chunk}/${totalChunks} (${msg.model.toUpperCase()} · ${device.toUpperCase()})...`,
-              });
-            },
+            progress: ({ chunk, totalChunks }) => onChunkProgress(chunk, totalChunks),
           });
         } finally {
           revokeBlob?.();
         }
       };
 
-      let sepResult;
-      try {
-        sepResult = await runSeparate(backendUsed);
-      } catch (err) {
-        if (backendUsed === "webgpu") {
-          backendUsed = "wasm";
+      const separateWithFallback = async (
+        sliceData: Float32Array[],
+        winIndex: number,
+        totalWindows: number
+      ) => {
+        const basePct = 22 + (winIndex / totalWindows) * 64;
+        const winSpan = 64 / totalWindows;
+        const reportChunk = (chunk: number, totalChunks: number) => {
+          const frac = (chunk - 0.5) / Math.max(1, totalChunks);
+          const pct = Math.min(86, Math.round(basePct + frac * winSpan));
           self.postMessage({
             type: "progress",
             id: msg.id,
-            pct: 25,
-            detail: "WebGPU fallback to WASM CPU...",
+            pct,
+            detail: "Removing music…",
           });
-          sepResult = await runSeparate("wasm");
-        } else {
+        };
+
+        try {
+          return await runWindow(backendUsed, sliceData, reportChunk);
+        } catch (err) {
+          if (backendUsed === "webgpu") {
+            backendUsed = "wasm";
+            self.postMessage({
+              type: "progress",
+              id: msg.id,
+              pct: Math.round(basePct),
+              detail: "Removing music…",
+            });
+            return await runWindow("wasm", sliceData, reportChunk);
+          }
           throw err;
+        }
+      };
+
+      const totalFrames = msg.channelData[0]?.length ?? 0;
+      const numChannels = msg.channelData.length;
+      const windowFrames = Math.round(WINDOW_SEC * msg.sampleRate);
+      const overlapFrames = Math.round(OVERLAP_SEC * msg.sampleRate);
+
+      let finalChannels: Float32Array[];
+
+      if (totalFrames <= windowFrames + overlapFrames) {
+        const sepResult = await separateWithFallback(msg.channelData, 0, 1);
+        finalChannels = mixAndNormalizeStems(
+          sepResult.stems.dialogue,
+          sepResult.stems.effects ?? null,
+          {
+            preset: msg.preset,
+            sfxGain: msg.sfxGain,
+            loudnorm: msg.loudnorm,
+            inPlace: true,
+            postCleanup: true,
+            sampleRate: msg.sampleRate,
+          }
+        );
+      } else {
+        // Bounded-RAM 60-second windowed processing so long videos never crash older iPhones
+        const step = Math.max(1, windowFrames - overlapFrames);
+        const starts: number[] = [];
+        for (let s = 0; s < totalFrames; s += step) {
+          starts.push(s);
+          if (s + windowFrames >= totalFrames) break;
+        }
+
+        finalChannels = Array.from(
+          { length: numChannels },
+          () => new Float32Array(totalFrames)
+        );
+
+        for (let w = 0; w < starts.length; w++) {
+          const start = starts[w];
+          const end = Math.min(totalFrames, start + windowFrames);
+          const sliceData = msg.channelData.map((ch) => ch.subarray(start, end));
+
+          const sepResult = await separateWithFallback(sliceData, w, starts.length);
+          const mixedWindow = mixAndNormalizeStems(
+            sepResult.stems.dialogue,
+            sepResult.stems.effects ?? null,
+            {
+              preset: msg.preset,
+              sfxGain: msg.sfxGain,
+              loudnorm: false,
+              inPlace: true,
+              postCleanup: true,
+              sampleRate: msg.sampleRate,
+            }
+          );
+
+          const fadeIn = w > 0 ? overlapFrames : 0;
+          const fadeOut = w < starts.length - 1 ? overlapFrames : 0;
+          crossfadeWindowInto(finalChannels, mixedWindow, start, fadeIn, fadeOut);
+
+          // Brief yield lets WebKit GC freed ONNX heap and keeps iPhone cooler + Cancel instant
+          if (w < starts.length - 1) {
+            await sleep(20);
+          }
+        }
+
+        // Release input PCM buffers before final loudness pass
+        for (let ch = 0; ch < msg.channelData.length; ch++) {
+          msg.channelData[ch] = new Float32Array(0);
+        }
+
+        if (msg.loudnorm) {
+          finalChannels = mixAndNormalizeStems(finalChannels, null, {
+            preset: "speech_only",
+            sfxGain: 0,
+            loudnorm: true,
+            inPlace: true,
+            postCleanup: false,
+            sampleRate: msg.sampleRate,
+          });
         }
       }
 
-      const dialogue = sepResult.stems.dialogue;
-      const effects = sepResult.stems.effects ?? null;
-      const cleanChannels = mixAndNormalizeStems(dialogue, effects, {
-        preset: msg.preset,
-        sfxGain: msg.sfxGain,
-        loudnorm: msg.loudnorm,
-      });
-
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
-      const transfers = cleanChannels.map((c) => c.buffer);
+      const transfers = finalChannels.map((c) => c.buffer);
       self.postMessage(
         {
           type: "done",
           id: msg.id,
-          channelData: cleanChannels,
-          sampleRate: sepResult.sampleRate,
+          channelData: finalChannels,
+          sampleRate: msg.sampleRate,
           modelUsed: msg.model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
           backendUsed,
           elapsedSec,
