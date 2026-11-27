@@ -137,6 +137,7 @@ export interface Messages {
   restoreVoiceLabel: string;
   restoreVoiceDesc: string;
   summaryDualTrack: string;
+  safeLowRamNotice: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -262,6 +263,7 @@ export const MESSAGES: Record<Language, Messages> = {
     restoreVoiceLabel: "Restore voice clarity",
     restoreVoiceDesc: "Cloud MossFormer2 voice polish",
     summaryDualTrack: "Dual track",
+    safeLowRamNotice: "Previous run hit device memory limits — Ultra-Low-RAM mode enabled automatically.",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -385,5 +387,6 @@ export const MESSAGES: Record<Language, Messages> = {
     restoreVoiceLabel: "تحسين وضوح الصوت",
     restoreVoiceDesc: "تنقية الصوت بالسحابة (MossFormer2)",
     summaryDualTrack: "مساران",
+    safeLowRamNotice: "توقف التشغيل السابق بسبب الذاكرة — تم تفعيل وضع الذاكرة المنخفضة تلقائيًا.",
   },
 };

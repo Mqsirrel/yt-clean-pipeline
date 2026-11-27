@@ -79,6 +79,8 @@ const LS_SFX_LEVEL = "ytclean_sfx_level";
 const LS_LOUDNORM = "ytclean_loudnorm";
 const LS_DUAL_TRACK = "ytclean_dual_track";
 const LS_RESTORE_VOICE = "ytclean_restore_voice";
+const LS_INFLIGHT_SEP = "ytclean_inflight_sep";
+const LS_SAFE_LOW_RAM = "ytclean_safe_low_ram";
 
 function readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -134,6 +136,26 @@ export default function App() {
   const [restoreVoice, setRestoreVoice] = useState<boolean>(() => {
     try {
       return localStorage.getItem(LS_RESTORE_VOICE) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [safeLowRam, setSafeLowRam] = useState<boolean>(() => {
+    try {
+      const crashed = localStorage.getItem(LS_INFLIGHT_SEP) === "1";
+      if (crashed) {
+        localStorage.removeItem(LS_INFLIGHT_SEP);
+        localStorage.setItem(LS_SAFE_LOW_RAM, "1");
+        return true;
+      }
+      return localStorage.getItem(LS_SAFE_LOW_RAM) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [safeLowRamNotice, setSafeLowRamNotice] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LS_SAFE_LOW_RAM) === "1";
     } catch {
       return false;
     }
@@ -484,6 +506,11 @@ export default function App() {
       setStageDetail(
         cacheStatus[modelToUse] ? "Reading audio…" : "Downloading engine (once)…"
       );
+      try {
+        localStorage.setItem(LS_INFLIGHT_SEP, "1");
+      } catch {
+        // Ignore storage errors
+      }
       const remuxed = await streamSeparateAndRemux({
         file,
         baseName: title,
@@ -492,6 +519,7 @@ export default function App() {
         sfxGain,
         loudnorm,
         dualTrack,
+        safeLowRam,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -584,6 +612,13 @@ export default function App() {
 
       await saveLibraryItem(newItem);
       await outcome.remuxed.cleanupTemp?.();
+      try {
+        localStorage.removeItem(LS_SAFE_LOW_RAM);
+      } catch {
+        // Ignore
+      }
+      setSafeLowRam(false);
+      setSafeLowRamNotice(false);
       await refreshLibrary();
       setProgressPct(100);
       setStageDetail("Done!");
@@ -596,6 +631,11 @@ export default function App() {
         setErrorMsg(humanizeErrorMessage(err, lang));
       }
     } finally {
+      try {
+        localStorage.removeItem(LS_INFLIGHT_SEP);
+      } catch {
+        // Ignore
+      }
       abortRef.current = null;
       setProcessing(false);
       setActiveTarget(null);
@@ -739,6 +779,20 @@ export default function App() {
               if (chosen) void handleSelectFile(chosen);
             }}
           />
+
+          {safeLowRamNotice && !processing && (
+            <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+              <span>{t.safeLowRamNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSafeLowRamNotice(false)}
+                aria-label={t.closePlayerAria}
+                className="rounded-lg p-1 hover:bg-[var(--bg-hover)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {processing ? (
             /* Active Processing */

@@ -1,10 +1,11 @@
-import { load as neuralLoad, type Session as NeuralSession } from "@audio/neural-runtime";
 import separate, {
   models,
   REVISIONS,
   type Session as SeparateSession,
 } from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
+import { separateMrxChunkFused } from "./mrxFastEngine.ts";
+import { createOrtSession, type OrtSession } from "./ortSession.ts";
 
 export type OfflineModelId = "mrx" | "tiger";
 
@@ -43,7 +44,16 @@ export type WorkerRequest =
     };
 
 export interface SeparatorCoreDeps {
-  loadSession?: typeof neuralLoad;
+  loadSession?: (
+    modelBytes: Uint8Array,
+    opts: {
+      backend: "wasm" | "webgpu";
+      threads?: number;
+      wasmPaths?: string | Record<string, string>;
+      sessionOptions?: Record<string, unknown>;
+      logLevel?: "verbose" | "info" | "warning" | "error" | "fatal";
+    }
+  ) => Promise<OrtSession>;
   separateFn?: typeof separate;
   fetchFn?: typeof fetch;
   openCache?: (name: string) => Promise<Cache | null>;
@@ -58,8 +68,8 @@ export interface SeparatorCoreDeps {
   ) => Promise<{ mjs: string; wasm: string; revoke: () => void }>;
 }
 
-const WINDOW_SEC = 24;
-const OVERLAP_SEC = 1;
+const WINDOW_SEC = 4.0;
+const OVERLAP_SEC = 0.4;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -115,8 +125,9 @@ async function defaultHasWebGpuAdapter(): Promise<boolean> {
 }
 
 export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
-  const loadSession = deps.loadSession ?? neuralLoad;
+  const loadSession = deps.loadSession ?? createOrtSession;
   const separateFn = deps.separateFn ?? separate;
+  const customSeparateFn = Boolean(deps.separateFn);
   const fetchFn = deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   const openCache =
     deps.openCache ??
@@ -142,7 +153,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
   let activeSession: {
     key: string;
-    real: NeuralSession;
+    real: OrtSession;
     revokeBlob: (() => void) | null;
   } | null = null;
 
@@ -322,7 +333,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     return bytes;
   }
 
-  function wrapPersistentSession(real: NeuralSession): SeparateSession {
+  function wrapSeparateSession(real: OrtSession): SeparateSession {
     return {
       inputs: real.inputs.map((i) => ({
         name: i.name,
@@ -330,22 +341,22 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       })),
       outputs: real.outputs.map((o) => ({ name: o.name })),
       run: (feeds) =>
-        real.run(feeds as Parameters<NeuralSession["run"]>[0]) as ReturnType<
-          SeparateSession["run"]
-        >,
+        real.run(
+          feeds as Parameters<OrtSession["run"]>[0]
+        ) as ReturnType<SeparateSession["run"]>,
       // No-op free so separate() keeps the ONNX session alive across streaming chunks/windows.
       free() {},
     };
   }
 
-  async function getOrCreateSession(
+  async function getOrCreateRealSession(
     model: OfflineModelId,
     device: "webgpu" | "wasm",
     baseUrl: string
-  ): Promise<SeparateSession> {
+  ): Promise<OrtSession> {
     const key = `${model}:${device}:${baseUrl}`;
     if (activeSession?.key === key) {
-      return wrapPersistentSession(activeSession.real);
+      return activeSession.real;
     }
 
     releaseActiveSession();
@@ -365,7 +376,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
     try {
       const modelBytes = await fetchModelBytesSafe(model, baseUrl);
-      let real: NeuralSession;
+      let real: OrtSession;
       try {
         real = await loadSession(modelBytes, {
           backend: device,
@@ -386,35 +397,74 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         }
       }
       activeSession = { key, real, revokeBlob };
-      return wrapPersistentSession(real);
+      return real;
     } catch (err) {
       revokeBlob?.();
       throw err;
     }
   }
 
-  async function runModelSliceWithPersistentSession(params: {
+  async function runChunkCore(params: {
     sliceData: Float32Array[];
     sampleRate: number;
     model: OfflineModelId;
     device: "webgpu" | "wasm";
-    targets: string[];
+    preset: "speech_sfx" | "speech_only";
+    sfxGain: number;
+    loudnorm: boolean;
+    postCleanup: boolean;
     baseUrl: string;
     onChunkProgress?: (chunk: number, totalChunks: number) => void;
-  }) {
+  }): Promise<Float32Array[]> {
+    // Fast fused Float32 MRX path with direct ort.Tensor.dispose()
+    if (params.model === "mrx" && !customSeparateFn) {
+      const session = await getOrCreateRealSession("mrx", params.device, params.baseUrl);
+      const fused = await separateMrxChunkFused(params.sliceData, {
+        session,
+        preset: params.preset,
+        sfxGain: params.sfxGain,
+      });
+      return mixAndNormalizeStems(fused, null, {
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: params.loudnorm,
+        inPlace: true,
+        postCleanup: params.postCleanup,
+        sampleRate: params.sampleRate,
+      });
+    }
+
+    const targets =
+      params.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
     const chunkOpts = params.model === "mrx" ? { chunk: 4, overlap: 0.5 } : {};
-    return separateFn(params.sliceData, {
+    const sepRes = await separateFn(params.sliceData, {
       sampleRate: params.sampleRate,
       model: params.model,
       device: params.device,
-      targets: params.targets,
+      targets,
       ...chunkOpts,
       weights: `${params.baseUrl}models/`,
-      session: () => getOrCreateSession(params.model, params.device, params.baseUrl),
+      session: async () =>
+        wrapSeparateSession(
+          await getOrCreateRealSession(params.model, params.device, params.baseUrl)
+        ),
       progress: params.onChunkProgress
         ? ({ chunk, totalChunks }) => params.onChunkProgress?.(chunk, totalChunks)
         : undefined,
     });
+
+    return mixAndNormalizeStems(
+      sepRes.stems.dialogue,
+      sepRes.stems.effects ?? null,
+      {
+        preset: params.preset,
+        sfxGain: params.sfxGain,
+        loudnorm: params.loudnorm,
+        inPlace: true,
+        postCleanup: params.postCleanup,
+        sampleRate: params.sampleRate,
+      }
+    );
   }
 
   async function prefetchModel(
@@ -508,47 +558,38 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       if (msg.type === "separate_chunk") {
         const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
-        const targets =
-          msg.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
 
-        let sepResult;
+        let finalChannels: Float32Array[];
         try {
-          sepResult = await runModelSliceWithPersistentSession({
+          finalChannels = await runChunkCore({
             sliceData: msg.channelData,
             sampleRate: msg.sampleRate,
             model: msg.model,
             device: backendUsed,
-            targets,
+            preset: msg.preset,
+            sfxGain: msg.sfxGain,
+            loudnorm: msg.loudnorm,
+            postCleanup: msg.postCleanup ?? true,
             baseUrl: msg.baseUrl,
           });
         } catch (err) {
           if (backendUsed === "webgpu") {
             backendUsed = "wasm";
-            sepResult = await runModelSliceWithPersistentSession({
+            finalChannels = await runChunkCore({
               sliceData: msg.channelData,
               sampleRate: msg.sampleRate,
               model: msg.model,
               device: "wasm",
-              targets,
+              preset: msg.preset,
+              sfxGain: msg.sfxGain,
+              loudnorm: msg.loudnorm,
+              postCleanup: msg.postCleanup ?? true,
               baseUrl: msg.baseUrl,
             });
           } else {
             throw err;
           }
         }
-
-        const finalChannels = mixAndNormalizeStems(
-          sepResult.stems.dialogue,
-          sepResult.stems.effects ?? null,
-          {
-            preset: msg.preset,
-            sfxGain: msg.sfxGain,
-            loudnorm: msg.loudnorm,
-            inPlace: true,
-            postCleanup: msg.postCleanup ?? true,
-            sampleRate: msg.sampleRate,
-          }
-        );
 
         const transfers = finalChannels.map((c) => c.buffer);
         post(
@@ -568,13 +609,12 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         const t0 = performance.now();
         const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
-        const targets =
-          msg.preset === "speech_only" ? ["dialogue"] : ["dialogue", "effects"];
 
-        const separateWithFallback = async (
+        const separateWindowWithFallback = async (
           sliceData: Float32Array[],
           winIndex: number,
-          totalWindows: number
+          totalWindows: number,
+          applyLoudnorm: boolean
         ) => {
           const basePct = 22 + (winIndex / totalWindows) * 64;
           const winSpan = 64 / totalWindows;
@@ -590,12 +630,15 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           };
 
           try {
-            return await runModelSliceWithPersistentSession({
+            return await runChunkCore({
               sliceData,
               sampleRate: msg.sampleRate,
               model: msg.model,
               device: backendUsed,
-              targets,
+              preset: msg.preset,
+              sfxGain: msg.sfxGain,
+              loudnorm: applyLoudnorm,
+              postCleanup: true,
               baseUrl: msg.baseUrl,
               onChunkProgress: reportChunk,
             });
@@ -608,12 +651,15 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                 pct: Math.round(basePct),
                 detail: "Removing music…",
               });
-              return await runModelSliceWithPersistentSession({
+              return await runChunkCore({
                 sliceData,
                 sampleRate: msg.sampleRate,
                 model: msg.model,
                 device: "wasm",
-                targets,
+                preset: msg.preset,
+                sfxGain: msg.sfxGain,
+                loudnorm: applyLoudnorm,
+                postCleanup: true,
                 baseUrl: msg.baseUrl,
                 onChunkProgress: reportChunk,
               });
@@ -625,24 +671,19 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         try {
           const totalFrames = msg.channelData[0]?.length ?? 0;
           const numChannels = msg.channelData.length;
-          const windowFrames = Math.round(WINDOW_SEC * msg.sampleRate);
-          const overlapFrames = Math.round(OVERLAP_SEC * msg.sampleRate);
+          const winSec = msg.model === "tiger" ? 12.0 : WINDOW_SEC;
+          const ovSec = msg.model === "tiger" ? 1.0 : OVERLAP_SEC;
+          const windowFrames = Math.round(winSec * msg.sampleRate);
+          const overlapFrames = Math.round(ovSec * msg.sampleRate);
 
           let finalChannels: Float32Array[];
 
           if (totalFrames <= windowFrames + overlapFrames) {
-            const sepResult = await separateWithFallback(msg.channelData, 0, 1);
-            finalChannels = mixAndNormalizeStems(
-              sepResult.stems.dialogue,
-              sepResult.stems.effects ?? null,
-              {
-                preset: msg.preset,
-                sfxGain: msg.sfxGain,
-                loudnorm: msg.loudnorm,
-                inPlace: true,
-                postCleanup: true,
-                sampleRate: msg.sampleRate,
-              }
+            finalChannels = await separateWindowWithFallback(
+              msg.channelData,
+              0,
+              1,
+              msg.loudnorm
             );
           } else {
             const step = Math.max(1, windowFrames - overlapFrames);
@@ -662,18 +703,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               const end = Math.min(totalFrames, start + windowFrames);
               const sliceData = msg.channelData.map((ch) => ch.subarray(start, end));
 
-              const sepResult = await separateWithFallback(sliceData, w, starts.length);
-              const mixedWindow = mixAndNormalizeStems(
-                sepResult.stems.dialogue,
-                sepResult.stems.effects ?? null,
-                {
-                  preset: msg.preset,
-                  sfxGain: msg.sfxGain,
-                  loudnorm: false,
-                  inPlace: true,
-                  postCleanup: true,
-                  sampleRate: msg.sampleRate,
-                }
+              const mixedWindow = await separateWindowWithFallback(
+                sliceData,
+                w,
+                starts.length,
+                false
               );
 
               const fadeIn = w > 0 ? overlapFrames : 0;
@@ -681,7 +715,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               crossfadeWindowInto(finalChannels, mixedWindow, start, fadeIn, fadeOut);
 
               if (w < starts.length - 1) {
-                await sleep(20);
+                await sleep(15);
               }
             }
 

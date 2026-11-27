@@ -57,10 +57,11 @@ if (!/^ytclean-pwa-[0-9a-f]{8}$/.test(manifest.cacheName || "")) {
 
 const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
 const hasWorker = assets.some((a) => /separator\.worker-.*\.js$/.test(a));
+const hasOpfsWorker = assets.some((a) => /opfsWriter\.worker-.*\.js$/.test(a));
 const hasOrtWasm = assets.some((a) => /ort\.wasm\.bundle\.min-.*\.js$/.test(a));
-if (!hasWorker || !hasOrtWasm) {
+if (!hasWorker || !hasOpfsWorker || !hasOrtWasm) {
   fail(
-    `precache-manifest.json missing critical runtime chunks (worker=${hasWorker}, ortWasm=${hasOrtWasm}).`
+    `precache-manifest.json missing critical runtime chunks (worker=${hasWorker}, opfsWorker=${hasOpfsWorker}, ortWasm=${hasOrtWasm}).`
   );
 }
 

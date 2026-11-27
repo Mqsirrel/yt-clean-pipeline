@@ -29,11 +29,14 @@ import { offlineClient } from "./offlineClient.ts";
 import type { OfflineModelId } from "../workers/separator.worker.ts";
 
 export const TARGET_SEPARATION_SAMPLE_RATE = 44100;
+export const FAST_MONO_THRESHOLD_SEC = 20;
 export const LONG_MONO_THRESHOLD_SEC = 90;
-export const STREAM_WINDOW_SEC = 20;
-export const STREAM_OVERLAP_SEC = 1;
+export const STREAM_WINDOW_SEC = 4.0;
+export const STREAM_OVERLAP_SEC = 0.4;
 
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "flac"]);
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface MediaInspection {
   hasVideo: boolean;
@@ -60,6 +63,7 @@ export interface StreamSeparateRemuxParams {
   sfxGain: number;
   loudnorm: boolean;
   dualTrack?: boolean;
+  safeLowRam?: boolean;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
 }
@@ -75,15 +79,143 @@ interface LowRamMp4Target {
   cleanup: () => Promise<void>;
 }
 
+async function createOpfsWorkerTarget(
+  root: FileSystemDirectoryHandle,
+  tempName: string
+): Promise<LowRamMp4Target | null> {
+  if (typeof Worker === "undefined") return null;
+
+  let worker: Worker | null = null;
+  try {
+    worker = new Worker(
+      new URL("../workers/opfsWriter.worker.ts", import.meta.url),
+      { type: "module" }
+    );
+  } catch {
+    return null;
+  }
+
+  let msgId = 0;
+  const pending = new Map<
+    string,
+    { resolve: () => void; reject: (err: Error) => void }
+  >();
+
+  worker.onmessage = (ev: MessageEvent) => {
+    const d = ev.data;
+    if (d?.type !== "ack" || typeof d.id !== "string") return;
+    const entry = pending.get(d.id);
+    if (!entry) return;
+    pending.delete(d.id);
+    if (d.ok) {
+      entry.resolve();
+    } else {
+      entry.reject(new Error(d.error || "OPFS worker write error"));
+    }
+  };
+
+  worker.onerror = (err) => {
+    for (const entry of pending.values()) {
+      entry.reject(new Error(err.message || "OPFS worker crashed"));
+    }
+    pending.clear();
+  };
+
+  const rpc = (
+    payload: Record<string, unknown>,
+    transfers: Transferable[] = [],
+    timeoutMs = 15000
+  ) =>
+    new Promise<void>((resolve, reject) => {
+      if (!worker) {
+        reject(new Error("OPFS worker terminated"));
+        return;
+      }
+      const id = `opfs_${++msgId}`;
+      const timer = window.setTimeout(() => {
+        pending.delete(id);
+        reject(new Error("OPFS worker timed out"));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: () => {
+          window.clearTimeout(timer);
+          resolve();
+        },
+        reject: (err) => {
+          window.clearTimeout(timer);
+          reject(err);
+        },
+      });
+      worker.postMessage({ ...payload, id }, transfers);
+    });
+
+  try {
+    await rpc({ type: "open", fileName: tempName }, [], 2500);
+  } catch {
+    worker.terminate();
+    worker = null;
+    await root.removeEntry(tempName).catch(() => {});
+    return null;
+  }
+
+  const cleanup = async () => {
+    if (worker) {
+      await rpc({ type: "abort", fileName: tempName }, [], 1500).catch(() => {});
+      worker.terminate();
+      worker = null;
+    }
+    await root.removeEntry(tempName).catch(() => {});
+  };
+
+  const writable = new WritableStream<StreamTargetChunk>({
+    async write(chunk) {
+      const owned = chunk.data.slice();
+      await rpc(
+        { type: "write", position: chunk.position, buffer: owned.buffer },
+        [owned.buffer]
+      );
+    },
+    async close() {
+      await rpc({ type: "close" }, [], 5000);
+      worker?.terminate();
+      worker = null;
+    },
+    async abort() {
+      await cleanup();
+    },
+  });
+
+  const target = new StreamTarget(writable, {
+    chunked: true,
+    chunkSize: 4 * 1024 * 1024,
+  });
+
+  return {
+    target,
+    toBlob: async (mimeType: string) => {
+      const diskHandle = await root.getFileHandle(tempName);
+      const diskFile = await diskHandle.getFile();
+      return new Blob([diskFile], { type: mimeType });
+    },
+    cleanup,
+  };
+}
+
 /**
- * Use Origin Private File System (OPFS) with StreamTarget when available so
- * long HD/4K MP4 remuxes stream to disk instead of holding hundreds of MB in RAM.
+ * Use Origin Private File System (OPFS) via Dedicated Sync Worker (works on iOS Safari 15.2+)
+ * or main-thread createWritable, falling back cleanly to BufferTarget in Private Browsing.
  */
 async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
   try {
     if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
       const root = await navigator.storage.getDirectory();
       const tempName = `ytclean_tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`;
+
+      const workerTarget = await createOpfsWorkerTarget(root, tempName);
+      if (workerTarget) {
+        return workerTarget;
+      }
+
       const handle = await root.getFileHandle(tempName, { create: true });
       if (typeof handle.createWritable === "function") {
         const writable = (await handle.createWritable()) as unknown;
@@ -109,7 +241,7 @@ async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
       await root.removeEntry(tempName).catch(() => {});
     }
   } catch {
-    // Fall back silently to BufferTarget if OPFS or createWritable is restricted
+    // Fall back silently to BufferTarget if OPFS is restricted
   }
 
   const bufferTarget = new BufferTarget();
@@ -333,7 +465,8 @@ export async function extractCompressedAudio(
 export async function decodeAudioToPcm(
   file: File,
   onProgress?: (pct: number, detail: string) => void,
-  range?: { startSec: number; endSec: number }
+  range?: { startSec: number; endSec: number },
+  monoThresholdSec: number = LONG_MONO_THRESHOLD_SEC
 ): Promise<{ channelData: Float32Array[]; sampleRate: number; durationSec: number; hasVideo: boolean }> {
   const info = await inspectMediaFile(file);
   if (!info.hasAudio) {
@@ -363,7 +496,7 @@ export async function decodeAudioToPcm(
         : info.durationSec;
       const downmixMono =
         sourceChannels > 1 &&
-        (Boolean(range) || info.durationSec > LONG_MONO_THRESHOLD_SEC);
+        (Boolean(range) || info.durationSec > monoThresholdSec);
       const outChannels = downmixMono ? 1 : sourceChannels;
       for (let ch = 0; ch < outChannels; ch++) chunksPerChannel.push([]);
 
@@ -540,6 +673,7 @@ export async function streamSeparateAndRemux(
     sfxGain,
     loudnorm,
     dualTrack = false,
+    safeLowRam = false,
     onProgress,
     signal,
   } = params;
@@ -615,7 +749,9 @@ export async function streamSeparateAndRemux(
   try {
     const sourceChannels = await audioTrack.getNumberOfChannels();
     const origLang = await audioTrack.getLanguageCode();
-    const downmixMono = sourceChannels > 1 && info.durationSec > LONG_MONO_THRESHOLD_SEC;
+    const monoThreshold = model === "mrx" ? FAST_MONO_THRESHOLD_SEC : LONG_MONO_THRESHOLD_SEC;
+    const downmixMono =
+      sourceChannels > 1 && (safeLowRam || info.durationSec > monoThreshold);
     const outChannels = downmixMono ? 1 : Math.max(1, sourceChannels);
 
     output = new Output({
@@ -677,8 +813,15 @@ export async function streamSeparateAndRemux(
 
     await output.start();
 
-    const windowFrames = Math.round(STREAM_WINDOW_SEC * TARGET_SEPARATION_SAMPLE_RATE);
-    const overlapFrames = Math.round(STREAM_OVERLAP_SEC * TARGET_SEPARATION_SAMPLE_RATE);
+    const winCfg =
+      model === "mrx"
+        ? safeLowRam
+          ? { winSec: 2.5, ovSec: 0.3, yieldMs: 40 }
+          : { winSec: STREAM_WINDOW_SEC, ovSec: STREAM_OVERLAP_SEC, yieldMs: 15 }
+        : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
+
+    const windowFrames = Math.round(winCfg.winSec * TARGET_SEPARATION_SAMPLE_RATE);
+    const overlapFrames = Math.round(winCfg.ovSec * TARGET_SEPARATION_SAMPLE_RATE);
     const stepFrames = Math.max(1, windowFrames - overlapFrames);
     const totalExpectedFrames =
       info.durationSec > 0
@@ -792,6 +935,10 @@ export async function streamSeparateAndRemux(
           : 0.5;
       const pct = Math.min(88, Math.max(18, Math.round(18 + frac * 70)));
       onProgress?.(pct, "Removing music…");
+
+      if (!isLast && winCfg.yieldMs > 0) {
+        await sleep(winCfg.yieldMs);
+      }
     };
 
     for await (const wrapped of sink.buffers()) {
