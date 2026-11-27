@@ -167,6 +167,14 @@ export interface Messages {
   pendingLocalTitle: (pct: number) => string;
   pendingLocalDesc: string;
   pendingLocalResumeBtn: string;
+  cloudQuotaLabel: string;
+  cloudQuotaSummary: (gpuLeft: string, vids: number, mins: number) => string;
+  cloudQuotaClipRuns: (gpuLeft: string, runs: number, mins: number) => string;
+  cloudQuotaEmpty: (resetStr: string | null) => string;
+  cloudQuotaAccounts: (count: number) => string;
+  cloudQuotaEstTag: string;
+  cloudQuotaRefreshAria: string;
+  cloudMultiTokenHint: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -322,6 +330,18 @@ export const MESSAGES: Record<Language, Messages> = {
     pendingLocalTitle: (pct) => `Unfinished local job (${pct}%)`,
     pendingLocalDesc: "Tap Resume to continue from the last saved chunk.",
     pendingLocalResumeBtn: "Resume local job",
+    cloudQuotaLabel: "Cloud GPU quota",
+    cloudQuotaSummary: (gpuLeft, vids, mins) =>
+      `${gpuLeft} left · ~${vids} vids (~${mins} min)`,
+    cloudQuotaClipRuns: (gpuLeft, runs, mins) =>
+      `${gpuLeft} left · ~${runs}× this clip (~${mins} min total)`,
+    cloudQuotaEmpty: (resetStr) =>
+      `Daily GPU quota used${resetStr ? ` · resets ${resetStr}` : ""}`,
+    cloudQuotaAccounts: (count) => `${count} accounts`,
+    cloudQuotaEstTag: "est.",
+    cloudQuotaRefreshAria: "Refresh cloud quota",
+    cloudMultiTokenHint:
+      "Tip: paste multiple HF tokens (comma or newline separated) to pool daily ZeroGPU quota.",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -475,5 +495,17 @@ export const MESSAGES: Record<Language, Messages> = {
     pendingLocalTitle: (pct) => `مهمة محلية غير مكتملة (${pct}%)`,
     pendingLocalDesc: "اضغط استئناف للمتابعة من آخر جزء محفوظ.",
     pendingLocalResumeBtn: "استئناف المعالجة المحلية",
+    cloudQuotaLabel: "رصيد السحابة",
+    cloudQuotaSummary: (gpuLeft, vids, mins) =>
+      `متبقي ${gpuLeft} · ~${vids} مقاطع (~${mins} د)`,
+    cloudQuotaClipRuns: (gpuLeft, runs, mins) =>
+      `متبقي ${gpuLeft} · ~${runs}× هذا المقطع (~${mins} د إجمالًا)`,
+    cloudQuotaEmpty: (resetStr) =>
+      `نفد الرصيد اليومي${resetStr ? ` · يتجدد ${resetStr}` : ""}`,
+    cloudQuotaAccounts: (count) => `${count} حسابات`,
+    cloudQuotaEstTag: "تقديري",
+    cloudQuotaRefreshAria: "تحديث رصيد السحابة",
+    cloudMultiTokenHint:
+      "نصيحة: يمكنك لصق أكثر من رمز HF (بفاصلة أو سطر لكل رمز) لمضاعفة الرصيد اليومي.",
   },
 };

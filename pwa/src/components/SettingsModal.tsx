@@ -12,6 +12,7 @@ import {
   Loader2,
   Monitor,
   Moon,
+  RotateCcw,
   Sun,
   Trash2,
   WifiOff,
@@ -24,6 +25,13 @@ import {
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "../lib/diagnostics.ts";
+import {
+  computeQuotaCapacity,
+  formatGpuSecondsShort,
+  formatResetCountdown,
+  type HFPresetQuota,
+  type PoolQuotaSummary,
+} from "../lib/hfQuota.ts";
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import {
@@ -56,6 +64,10 @@ interface Props {
   lastError?: string | null;
   safeLowRam?: boolean;
   onResetSafeLowRam?: () => void;
+  quotaSummary?: PoolQuotaSummary | null;
+  quotaLoading?: boolean;
+  onRefreshQuota?: () => void;
+  activeHfPreset?: HFPresetQuota;
 }
 
 export function SettingsModal({
@@ -78,6 +90,10 @@ export function SettingsModal({
   lastError,
   safeLowRam = false,
   onResetSafeLowRam,
+  quotaSummary,
+  quotaLoading = false,
+  onRefreshQuota,
+  activeHfPreset = "speech_sfx_turbo",
 }: Props) {
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
   const [tokenInput, setTokenInput] = useState(hfToken);
@@ -546,15 +562,76 @@ export function SettingsModal({
                 <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
                   {t.accessToken}
                 </label>
-                <input
-                  type="password"
+                <textarea
+                  rows={2}
                   dir="ltr"
+                  autoComplete="off"
+                  spellCheck={false}
                   value={tokenInput}
                   onChange={(e) => setTokenInput(e.target.value)}
                   placeholder="hf_..."
-                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  className="w-full resize-none rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start font-mono text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+                  {t.cloudMultiTokenHint}
+                </p>
               </div>
+
+              {hasCloudBoost && quotaSummary && (() => {
+                const cap = computeQuotaCapacity(quotaSummary.remainingSec, activeHfPreset);
+                const resetStr = formatResetCountdown(quotaSummary.resetsAt, lang);
+                const pctLeft =
+                  quotaSummary.totalBaseSec > 0
+                    ? Math.min(
+                        100,
+                        Math.max(
+                          0,
+                          Math.round((quotaSummary.remainingSec / quotaSummary.totalBaseSec) * 100)
+                        )
+                      )
+                    : 0;
+                return (
+                  <div className="space-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2.5 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--ink-primary)]">
+                        {t.cloudQuotaLabel}
+                        {quotaSummary.accountsCount > 1 && (
+                          <span className="ms-1.5 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
+                            {t.cloudQuotaAccounts(quotaSummary.accountsCount)}
+                          </span>
+                        )}
+                      </span>
+                      {onRefreshQuota && (
+                        <button
+                          type="button"
+                          onClick={onRefreshQuota}
+                          disabled={quotaLoading}
+                          aria-label={t.cloudQuotaRefreshAria}
+                          className="rounded-lg p-1 text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                        >
+                          <RotateCcw className={`h-3.5 w-3.5 ${quotaLoading ? "animate-spin" : ""}`} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                      <div
+                        className="h-full rounded-full bg-[var(--accent)] transition-all"
+                        style={{ width: `${pctLeft}%` }}
+                      />
+                    </div>
+                    <p className="tabular-nums text-[var(--ink-secondary)]">
+                      {quotaSummary.remainingSec > 0
+                        ? t.cloudQuotaSummary(
+                            formatGpuSecondsShort(quotaSummary.remainingSec, lang),
+                            cap.estVideos5Min,
+                            cap.totalVideoMin
+                          )
+                        : t.cloudQuotaEmpty(resetStr)}
+                      {quotaSummary.source === "estimated" && ` (${t.cloudQuotaEstTag})`}
+                    </p>
+                  </div>
+                );
+              })()}
 
               <div className="flex gap-2">
                 <button

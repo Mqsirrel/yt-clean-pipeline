@@ -25,22 +25,23 @@ import types
 from pathlib import Path
 from typing import Any
 
-import gradio as gr
-import numpy as np
-
+# ZeroGPU requires `import spaces` BEFORE importing gradio or torch.
 try:
     import spaces  # type: ignore[import-not-found]
 except ImportError:  # Allows importing and unit-testing locally without ZeroGPU SDK
 
     class _SpacesStub:
         @staticmethod
-        def GPU(duration: Any = 90):
+        def GPU(duration: Any = 60):
             def _decorator(fn):
                 return fn
 
             return _decorator
 
     spaces = _SpacesStub()  # type: ignore[assignment]
+
+import gradio as gr
+import numpy as np
 
 
 CACHE_ROOT = Path(os.environ.get("YTCLEAN_HF_CACHE", "/tmp/ytclean_cache"))
@@ -95,29 +96,152 @@ def estimate_gpu_duration(
     sfx_gain: float = 1.0,
     restore_voice: bool = False,
 ) -> int:
-    """Scale ZeroGPU lease time from actual clip duration and chosen neural pipeline."""
+    """Scale ZeroGPU lease tightly from actual clip duration, channels & warm cache.
+
+    Hugging Face ZeroGPU deducts quota upfront from the declared duration with no refund
+    for unused seconds. Keeping reservations tight (with CPU weight pre-staging outside
+    @spaces.GPU) yields ~3x-4x more audio per daily quota.
+    """
     del out_flac_str, sfx_gain
     dur_sec = 60.0
+    channels = 2
     try:
         import soundfile as sf
 
-        dur_sec = float(sf.info(input_flac_str).duration)
+        info = sf.info(input_flac_str)
+        dur_sec = float(info.duration)
+        channels = int(getattr(info, "channels", 2) or 2)
     except Exception:
         dur_sec = 60.0
+        channels = 2
 
     spec = select_preset_spec(preset)
     mode = spec["mode"]
+    state_key = {
+        "dbs_tiger": "dbs_tiger_model",
+        "roformer": "roformer_sep",
+        "bandit": "bandit_model",
+    }[mode]
+    warm_pad = 6.0 if state_key in _MODEL_STATE else 12.0
+
     if mode == "dbs_tiger":
-        est = dur_sec * 0.12 + 35.0
+        rate = 0.025 if channels <= 1 else 0.04
+        est = dur_sec * rate + warm_pad
+        floor_sec = 10
     elif mode == "roformer":
-        est = dur_sec * 0.22 + 45.0
+        est = dur_sec * 0.08 + warm_pad
+        floor_sec = 15
     else:
-        est = dur_sec * 0.25 + 45.0
+        est = dur_sec * 0.065 + warm_pad
+        floor_sec = 14
 
     if restore_voice:
-        est += 30.0
+        est += 20.0
 
-    return max(45, min(240, int(round(est))))
+    return max(floor_sec, min(180, int(round(est))))
+
+
+def _configure_cuda_fast_math(torch_mod: Any) -> None:
+    try:
+        if torch_mod.cuda.is_available():
+            torch_mod.backends.cuda.matmul.allow_tf32 = True
+            torch_mod.backends.cudnn.allow_tf32 = True
+            torch_mod.backends.cudnn.benchmark = True
+    except Exception:
+        pass
+
+
+def _cuda_amp_dtype(torch_mod: Any) -> Any:
+    try:
+        if torch_mod.cuda.is_available() and getattr(
+            torch_mod.cuda, "is_bf16_supported", lambda: False
+        )():
+            return torch_mod.bfloat16
+    except Exception:
+        pass
+    return torch_mod.float16
+
+
+def _prepare_bandit_assets_on_cpu() -> tuple[Path, Path, Path]:
+    """Download MSST repo, BandIt config, and checkpoint on CPU so ZeroGPU quota is never spent on I/O."""
+    import httpx
+
+    msst_root = _ensure_msst_repo(CACHE_ROOT)
+    bandit_dir = CACHE_ROOT / "models" / "bandit_dnr"
+    bandit_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = bandit_dir / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
+    ckpt_path = bandit_dir / BANDIT_MODEL_NAME
+
+    if not cfg_path.is_file():
+        vendor_cfg = msst_root / "configs" / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
+        if vendor_cfg.is_file():
+            shutil.copy2(vendor_cfg, cfg_path)
+        else:
+            r = httpx.get(BANDIT_CFG_URL, follow_redirects=True, timeout=60.0)
+            r.raise_for_status()
+            cfg_path.write_bytes(r.content)
+
+    if not ckpt_path.is_file() or ckpt_path.stat().st_size < 1_000_000:
+        tmp = ckpt_path.with_suffix(".part")
+        with httpx.Client(follow_redirects=True, timeout=600.0) as client:
+            with client.stream("GET", BANDIT_CKPT_URL) as resp:
+                resp.raise_for_status()
+                with tmp.open("wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                        f.write(chunk)
+        tmp.replace(ckpt_path)
+
+    return msst_root, cfg_path, ckpt_path
+
+
+def _prepare_preset_assets_on_cpu(preset: str, restore_voice: bool = False) -> None:
+    """Pre-download required checkpoints on CPU before entering @spaces.GPU."""
+    spec = select_preset_spec(preset)
+    mode = spec["mode"]
+    try:
+        if mode == "bandit" and "bandit_model" not in _MODEL_STATE:
+            _prepare_bandit_assets_on_cpu()
+        elif mode == "dbs_tiger" and "dbs_tiger_model" not in _MODEL_STATE:
+            hf_cache = CACHE_ROOT / "hf"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            try:
+                from huggingface_hub import snapshot_download
+
+                snapshot_download(repo_id=DBS_TIGER_MODEL_ID, cache_dir=str(hf_cache))
+            except Exception:
+                pass
+        elif mode == "roformer" and "roformer_sep" not in _MODEL_STATE:
+            as_dir = CACHE_ROOT / "models" / "audio_separator"
+            as_dir.mkdir(parents=True, exist_ok=True)
+            if not (as_dir / ROFORMER_MODEL_NAME).is_file():
+                try:
+                    import logging
+                    from audio_separator.separator import Separator
+
+                    sep = Separator(
+                        log_level=logging.WARNING,
+                        model_file_dir=str(as_dir),
+                        output_dir=str(as_dir),
+                    )
+                    if hasattr(sep, "download_model_files"):
+                        sep.download_model_files(ROFORMER_MODEL_NAME)
+                except Exception:
+                    pass
+        if restore_voice and "clearvoice_se" not in _MODEL_STATE:
+            try:
+                from clearvoice import ClearVoice  # type: ignore[import-not-found]
+
+                with _MODEL_LOCKS["clearvoice"]:
+                    if "clearvoice_se" not in _MODEL_STATE:
+                        _MODEL_STATE["clearvoice_se"] = ClearVoice(
+                            task="speech_enhancement",
+                            model_names=["MossFormer2_SE_48K"],
+                        )
+            except Exception:
+                pass
+    except Exception:
+        # Never block inference if optional pre-staging encounters a transient error
+        pass
 
 
 def select_preset_spec(preset: str) -> dict[str, str]:
@@ -359,39 +483,16 @@ def _run_bandit_gpu(
     sfx_gain: float,
     restore_voice: bool = False,
 ) -> tuple[str, bool]:
-    import httpx
     import soundfile as sf
     import torch
     import yaml
     from ml_collections import ConfigDict
 
+    _configure_cuda_fast_math(torch)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with _MODEL_LOCKS["bandit"]:
         if "bandit_model" not in _MODEL_STATE:
-            msst_root = _ensure_msst_repo(CACHE_ROOT)
-            bandit_dir = CACHE_ROOT / "models" / "bandit_dnr"
-            bandit_dir.mkdir(parents=True, exist_ok=True)
-            cfg_path = bandit_dir / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
-            ckpt_path = bandit_dir / BANDIT_MODEL_NAME
-
-            if not cfg_path.is_file():
-                vendor_cfg = msst_root / "configs" / "config_dnr_bandit_bsrnn_multi_mus64.yaml"
-                if vendor_cfg.is_file():
-                    shutil.copy2(vendor_cfg, cfg_path)
-                else:
-                    r = httpx.get(BANDIT_CFG_URL, follow_redirects=True, timeout=60.0)
-                    r.raise_for_status()
-                    cfg_path.write_bytes(r.content)
-
-            if not ckpt_path.is_file() or ckpt_path.stat().st_size < 1_000_000:
-                tmp = ckpt_path.with_suffix(".part")
-                with httpx.Client(follow_redirects=True, timeout=600.0) as client:
-                    with client.stream("GET", BANDIT_CKPT_URL) as resp:
-                        resp.raise_for_status()
-                        with tmp.open("wb") as f:
-                            for chunk in resp.iter_bytes(chunk_size=1024 * 512):
-                                f.write(chunk)
-                tmp.replace(ckpt_path)
+            msst_root, cfg_path, ckpt_path = _prepare_bandit_assets_on_cpu()
 
             _setup_msst_imports(msst_root)
             from models.bandit.core.model import MultiMaskMultiSourceBandSplitRNNSimple
@@ -439,24 +540,41 @@ def _run_bandit_gpu(
 
         if device.type == "cuda":
             vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            batch_size = 16 if vram_gb >= 20.0 else 8
+            batch_size = 24 if vram_gb >= 20.0 else 12
         else:
             batch_size = 1
 
+        amp_dtype = _cuda_amp_dtype(torch)
         batch_tensors = []
         batch_locs = []
         pos = 0
-        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.no_grad():
+        with (
+            torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")),
+            torch.inference_mode(),
+        ):
             while pos < padded_len:
                 part = mix[:, pos : pos + chunk_size]
                 clen = part.shape[-1]
-                if clen < chunk_size:
-                    pad_mode = "reflect" if clen > chunk_size // 2 else "constant"
-                    part = torch.nn.functional.pad(part, (0, chunk_size - clen), mode=pad_mode)
-                batch_tensors.append(part)
-                batch_locs.append((pos, clen))
-                pos += step
-                if len(batch_tensors) >= batch_size or pos >= padded_len:
+                is_silent = float(part.abs().max()) < 1e-4 if clen > 0 else True
+                if is_silent:
+                    first = pos == 0
+                    last = pos + step >= padded_len
+                    win = win_base.clone() if (first or last) else win_base
+                    if fade_size and first:
+                        win[:fade_size] = 1.0
+                    if fade_size and last:
+                        win[-fade_size:] = 1.0
+                    counter[pos : pos + clen] += win[:clen]
+                    pos += step
+                else:
+                    if clen < chunk_size:
+                        pad_mode = "reflect" if clen > chunk_size // 2 else "constant"
+                        part = torch.nn.functional.pad(part, (0, chunk_size - clen), mode=pad_mode)
+                    batch_tensors.append(part)
+                    batch_locs.append((pos, clen))
+                    pos += step
+
+                if batch_tensors and (len(batch_tensors) >= batch_size or pos >= padded_len):
                     arr = torch.stack(batch_tensors, dim=0)
                     out = model(arr).float()
                     for b_idx, (s_pos, s_len) in enumerate(batch_locs):
@@ -505,6 +623,7 @@ def _run_dbs_tiger_gpu(
     import torch
     from dbs.models import DBSTIGER
 
+    _configure_cuda_fast_math(torch)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with _MODEL_LOCKS["dbs_tiger"]:
         if "dbs_tiger_model" not in _MODEL_STATE:
@@ -516,12 +635,15 @@ def _run_dbs_tiger_gpu(
 
         model = _MODEL_STATE["dbs_tiger_model"]
         audio_np, sr = sf.read(input_flac, dtype="float32", always_2d=True)
-        if audio_np.shape[1] == 1:
-            audio_np = np.repeat(audio_np, 2, axis=1)
-        elif audio_np.shape[1] > 2:
+        if audio_np.shape[1] > 2:
             audio_np = audio_np[:, :2]
+        is_mono_like = audio_np.shape[1] == 1 or bool(
+            np.allclose(audio_np[:, 0], audio_np[:, 1], atol=1e-4)
+        )
+        run_channels = 1 if is_mono_like else 2
+        audio_work = audio_np[:, :1] if is_mono_like else audio_np
 
-        mix = torch.from_numpy(audio_np.T.copy()).to(device)
+        mix = torch.from_numpy(audio_work.T.copy()).to(device)
         length_init = mix.shape[-1]
         chunk_size = int(6.0 * sr)
         hop = int(3.0 * sr)
@@ -537,26 +659,42 @@ def _run_dbs_tiger_gpu(
         if not starts or (length_init > chunk_size and starts[-1] < tail):
             starts.append(tail)
 
-        result = torch.zeros((3, 2, length_init), dtype=torch.float32, device=device)
+        result = torch.zeros((3, run_channels, length_init), dtype=torch.float32, device=device)
         counter = torch.zeros(length_init, dtype=torch.float32, device=device)
 
         if device.type == "cuda":
             vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            batch_size = 32 if vram_gb >= 20.0 else 16
+            batch_size = 48 if vram_gb >= 20.0 else 24
         else:
             batch_size = 2
 
         items: list[tuple[int, int, int, torch.Tensor]] = []
-        for ch in range(2):
+        for ch in range(run_channels):
             for start in starts:
                 end = min(length_init, start + chunk_size)
                 valid = end - start
                 piece = mix[ch, start:end]
+                is_silent = float(piece.abs().max()) < 1e-4 if valid > 0 else True
+                if is_silent:
+                    if ch == 0:
+                        first = start == 0
+                        last = start + valid >= length_init
+                        win = win_base.clone() if (first or last) else win_base
+                        if fade_size and first:
+                            win[:fade_size] = 1.0
+                        if fade_size and last:
+                            win[-fade_size:] = 1.0
+                        counter[start : start + valid] += win[:valid]
+                    continue
                 if valid < chunk_size:
                     piece = torch.nn.functional.pad(piece, (0, chunk_size - valid))
                 items.append((ch, start, valid, piece))
 
-        with torch.amp.autocast(device.type, enabled=(device.type == "cuda")), torch.inference_mode():
+        amp_dtype = _cuda_amp_dtype(torch)
+        with (
+            torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")),
+            torch.inference_mode(),
+        ):
             for i in range(0, len(items), batch_size):
                 batch = items[i : i + batch_size]
                 arr = torch.stack([it[3] for it in batch], dim=0).unsqueeze(1)
@@ -584,12 +722,16 @@ def _run_dbs_tiger_gpu(
             torch.cuda.empty_cache()
 
         speech_stem = result_np[2]
+        effects_stem = result_np[1]
+        if run_channels == 1:
+            speech_stem = np.repeat(speech_stem, 2, axis=0)
+            effects_stem = np.repeat(effects_stem, 2, axis=0)
         voice_restored = False
         if restore_voice:
             speech_stem, voice_restored = _restore_voice_stem(
                 speech_stem, sr, work_dir=out_flac.parent
             )
-        mixed = mix_stems(speech_stem, result_np[1], sfx_gain=sfx_gain)
+        mixed = mix_stems(speech_stem, effects_stem, sfx_gain=sfx_gain)
         sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
         gc.collect()
         return "DBS-TIGER-DnR", voice_restored
@@ -608,18 +750,30 @@ def _run_roformer_gpu(
         import torch
         from audio_separator.separator import Separator
 
+        _configure_cuda_fast_math(torch)
         tmp_out = Path(tempfile.mkdtemp(prefix="as_tmp_", dir=str(out_flac.parent)))
         try:
             if "roformer_sep" not in _MODEL_STATE:
-                sep = Separator(
-                    log_level=logging.WARNING,
-                    model_file_dir=str(as_dir),
-                    output_dir=str(tmp_out),
-                    output_format="FLAC",
-                    normalization_threshold=0.95,
-                    sample_rate=44100,
-                    use_autocast=torch.cuda.is_available(),
-                )
+                sep_kwargs: dict[str, Any] = {
+                    "log_level": logging.WARNING,
+                    "model_file_dir": str(as_dir),
+                    "output_dir": str(tmp_out),
+                    "output_format": "FLAC",
+                    "normalization_threshold": 0.95,
+                    "sample_rate": 44100,
+                    "use_autocast": torch.cuda.is_available(),
+                    "mdxc_params": {
+                        "batch_size": 4,
+                        "overlap": 2,
+                        "segment_size": 256,
+                        "override_model_segment_size": False,
+                    },
+                }
+                try:
+                    sep = Separator(**sep_kwargs)
+                except TypeError:
+                    sep_kwargs.pop("mdxc_params", None)
+                    sep = Separator(**sep_kwargs)
                 sep.load_model(model_filename=ROFORMER_MODEL_NAME)
                 _MODEL_STATE["roformer_sep"] = sep
             else:
@@ -732,14 +886,23 @@ def separate(
     clean_m4a = work_dir / "clean.m4a"
 
     decode_to_flac_44k(Path(audio_file), input_flac)
-    if restore_voice:
-        res = _separate_on_gpu(
-            str(input_flac), str(clean_flac), preset, float(sfx_gain), True
-        )
-    else:
-        res = _separate_on_gpu(
-            str(input_flac), str(clean_flac), preset, float(sfx_gain)
-        )
+    _prepare_preset_assets_on_cpu(preset, restore_voice=bool(restore_voice))
+    reserved_gpu_sec = estimate_gpu_duration(
+        str(input_flac), str(clean_flac), preset, float(sfx_gain), bool(restore_voice)
+    )
+    try:
+        if restore_voice:
+            res = _separate_on_gpu(
+                str(input_flac), str(clean_flac), preset, float(sfx_gain), True
+            )
+        else:
+            res = _separate_on_gpu(
+                str(input_flac), str(clean_flac), preset, float(sfx_gain)
+            )
+    except gr.Error:
+        raise
+    except Exception as exc:
+        raise gr.Error(f"ZeroGPU separation error: {exc}") from exc
     if len(res) == 3:
         model_used, gpu_name, voice_restored = res
     else:
@@ -756,6 +919,7 @@ def separate(
         "preset": preset,
         "voice_restored": bool(voice_restored),
         "push_notified": bool(push_notified),
+        "reserved_gpu_sec": int(reserved_gpu_sec),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     return str(clean_m4a), json.dumps(meta)
@@ -798,4 +962,4 @@ def build_demo() -> gr.Blocks:
 demo = build_demo()
 
 if __name__ == "__main__":
-    demo.queue(default_concurrency_limit=1, max_size=16).launch()
+    demo.queue(default_concurrency_limit=1, max_size=16).launch(show_error=True)

@@ -44,7 +44,25 @@ import {
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "./lib/diagnostics.ts";
-import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "./lib/hfSpace.ts";
+import {
+  computeQuotaCapacity,
+  estimateCloudQuotaSec,
+  fetchPoolQuota,
+  formatGpuSecondsShort,
+  formatResetCountdown,
+  markTokenQuotaExhausted,
+  parseHfTokens,
+  recordLocalQuotaUsage,
+  type HFPresetQuota,
+  type PoolQuotaSummary,
+} from "./lib/hfQuota.ts";
+import {
+  isQuotaError,
+  isTerminalCloudError,
+  normalizeSpaceUrl,
+  resumeHFSpaceJob,
+  separateOnHFSpace,
+} from "./lib/hfSpace.ts";
 import {
   clearLocalCheckpoint,
   loadLocalCheckpoint,
@@ -236,6 +254,8 @@ export default function App() {
     loadLocalCheckpoint()
   );
   const [diagNotice, setDiagNotice] = useState<string | null>(null);
+  const [quotaSummary, setQuotaSummary] = useState<PoolQuotaSummary | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -268,6 +288,30 @@ export default function App() {
       // Ignore cache API errors in restricted contexts
     }
   }, []);
+
+  const refreshCloudQuota = useCallback(async () => {
+    if (!hfToken.trim() || !isOnline) {
+      if (!hfToken.trim()) setQuotaSummary(null);
+      return;
+    }
+    setQuotaLoading(true);
+    try {
+      const summary = await fetchPoolQuota(hfToken);
+      setQuotaSummary(summary);
+    } catch {
+      // Non-fatal
+    } finally {
+      setQuotaLoading(false);
+    }
+  }, [hfToken, isOnline]);
+
+  useEffect(() => {
+    if (hasCloudBoost && isOnline) {
+      void refreshCloudQuota();
+    } else if (!hasCloudBoost) {
+      setQuotaSummary(null);
+    }
+  }, [hasCloudBoost, isOnline, refreshCloudQuota]);
 
   useEffect(() => {
     void refreshLibrary();
@@ -739,10 +783,11 @@ export default function App() {
         loudnorm,
         restoreVoice: hasCloudBoost && restoreVoice,
         pushToken,
-        onEventId: (eventId) => {
+        durationSec: info.durationSec,
+        onEventId: (eventId, meta) => {
           const baseJob: PendingCloudJob = {
             eventId,
-            spaceUrl: normalizeSpaceUrl(hfSpaceUrl),
+            spaceUrl: meta?.spaceUrl || normalizeSpaceUrl(hfSpaceUrl),
             title,
             filename: file.name,
             mimeType: file.type || "video/mp4",
@@ -751,11 +796,17 @@ export default function App() {
             preset,
             dualTrack,
             opfsFileName: null,
+            sessionHash: meta?.sessionHash,
+            tokenIndex: meta?.tokenIndex ?? 0,
             createdAt: Date.now(),
           };
           savePendingCloudJob(baseJob);
           setPendingCloudJob(baseJob);
-          logDiag("cloud_event_saved", { runId, hasVideo: info.hasVideo });
+          logDiag("cloud_event_saved", {
+            runId,
+            hasVideo: info.hasVideo,
+            tokenIdx: meta?.tokenIndex ?? 0,
+          });
           void opfsStagePromise.then((opfsName) => {
             if (opfsName && !cloudCompleted) {
               const updated = { ...baseJob, opfsFileName: opfsName };
@@ -764,12 +815,35 @@ export default function App() {
             }
           });
         },
+        onTokenRotate: (nextIndex, totalCount) => {
+          logDiag("fallback", {
+            runId,
+            from: "hf_token",
+            to: `hf_token_${nextIndex}`,
+            total: totalCount,
+          });
+        },
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
         },
         signal: controller.signal,
       });
+
+      const tokens = parseHfTokens(hfToken);
+      const usedToken = tokens[hfRes.tokenIndexUsed ?? 0] ?? tokens[0];
+      if (usedToken) {
+        const spentSec =
+          hfRes.reservedGpuSec ??
+          estimateCloudQuotaSec(
+            info.durationSec,
+            plan.hfPreset,
+            hasCloudBoost && restoreVoice,
+            true
+          );
+        recordLocalQuotaUsage(usedToken, spentSec);
+        void refreshCloudQuota();
+      }
 
       const remuxed = await remuxWithCleanM4a(
         file,
@@ -801,6 +875,22 @@ export default function App() {
             await clearPendingCloudJob();
             setPendingCloudJob(null);
             throw cloudErr;
+          }
+          if (isQuotaError(cloudErr)) {
+            for (const tok of parseHfTokens(hfToken)) {
+              markTokenQuotaExhausted(tok);
+            }
+            void refreshCloudQuota();
+          }
+          const isBackgroundNetworkInterrupt =
+            processingPref === "cloud" &&
+            !forceLocal &&
+            !isTerminalCloudError(cloudErr) &&
+            typeof document !== "undefined" &&
+            document.visibilityState === "hidden";
+          if (!isBackgroundNetworkInterrupt) {
+            await clearPendingCloudJob();
+            setPendingCloudJob(null);
           }
           if (processingPref === "auto" && !forceLocal) {
             logDiag("fallback", {
@@ -1023,12 +1113,27 @@ export default function App() {
         hfToken,
         eventId: job.eventId,
         preset: job.preset === "speech_only" ? "speech_only" : "speech_sfx",
+        tokenIndex: job.tokenIndex,
+        sessionHash: job.sessionHash,
+        durationSec: job.durationSec,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
         },
         signal: controller.signal,
       });
+
+      const tokens = parseHfTokens(hfToken);
+      const usedToken = tokens[hfRes.tokenIndexUsed ?? job.tokenIndex ?? 0] ?? tokens[0];
+      if (usedToken) {
+        const resumePreset: HFPresetQuota =
+          job.preset === "speech_only" ? "speech_only" : "speech_sfx";
+        const spentSec =
+          hfRes.reservedGpuSec ??
+          estimateCloudQuotaSec(job.durationSec, resumePreset, false, true);
+        recordLocalQuotaUsage(usedToken, spentSec);
+        void refreshCloudQuota();
+      }
 
       const origFile = job.hasVideo ? await readPendingOriginalFile(job) : null;
       const remuxed: RemuxResult = origFile
@@ -1082,6 +1187,15 @@ export default function App() {
           runId,
           msg: err instanceof Error ? err.message : String(err),
         });
+        if (isQuotaError(err)) {
+          const tok = parseHfTokens(hfToken)[job.tokenIndex ?? 0] ?? parseHfTokens(hfToken)[0];
+          if (tok) markTokenQuotaExhausted(tok);
+          void refreshCloudQuota();
+        }
+        if (isTerminalCloudError(err)) {
+          await clearPendingCloudJob(job.opfsFileName);
+          setPendingCloudJob(null);
+        }
         setErrorMsg(humanizeErrorMessage(err, lang));
       }
     } finally {
@@ -1125,6 +1239,23 @@ export default function App() {
     progressPct >= 26 && progressPct < 96 && elapsedLive >= 2
       ? Math.max(1, Math.round((elapsedLive / progressPct) * (100 - progressPct)))
       : null;
+
+  const activeHfPreset: HFPresetQuota =
+    preset === "speech_only"
+      ? "speech_only"
+      : qualityPref === "high"
+        ? "speech_sfx"
+        : "speech_sfx_turbo";
+
+  const quotaCapacity = useMemo(() => {
+    if (!quotaSummary) return null;
+    return computeQuotaCapacity(
+      quotaSummary.remainingSec,
+      activeHfPreset,
+      stagedClip?.info.durationSec,
+      hasCloudBoost && restoreVoice
+    );
+  }, [quotaSummary, activeHfPreset, stagedClip?.info.durationSec, hasCloudBoost, restoreVoice]);
 
   const summaryParts: string[] = [];
   if (hasCloudBoost) {
@@ -1516,6 +1647,69 @@ export default function App() {
           ) : (
             /* Pick File or Staged Clip */
             <div className="space-y-4">
+              {hasCloudBoost && isOnline && quotaSummary && quotaCapacity && (
+                <div className="space-y-1.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
+                      <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{t.cloudQuotaLabel}</span>
+                      {quotaSummary.accountsCount > 1 && (
+                        <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)]">
+                          {t.cloudQuotaAccounts(quotaSummary.accountsCount)}
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="tabular-nums text-[var(--ink-secondary)]">
+                        {quotaSummary.remainingSec > 0
+                          ? quotaCapacity.estCurrentClipRuns !== null
+                            ? t.cloudQuotaClipRuns(
+                                formatGpuSecondsShort(quotaSummary.remainingSec, lang),
+                                quotaCapacity.estCurrentClipRuns,
+                                quotaCapacity.totalVideoMin
+                              )
+                            : t.cloudQuotaSummary(
+                                formatGpuSecondsShort(quotaSummary.remainingSec, lang),
+                                quotaCapacity.estVideos5Min,
+                                quotaCapacity.totalVideoMin
+                              )
+                          : t.cloudQuotaEmpty(formatResetCountdown(quotaSummary.resetsAt, lang))}
+                        {quotaSummary.source === "estimated" && ` (${t.cloudQuotaEstTag})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refreshCloudQuota()}
+                        disabled={quotaLoading}
+                        aria-label={t.cloudQuotaRefreshAria}
+                        className="rounded-md p-0.5 text-[var(--ink-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
+                      >
+                        <RotateCcw className={`h-3 w-3 ${quotaLoading ? "animate-spin" : ""}`} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="h-1 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                      style={{
+                        width: `${
+                          quotaSummary.totalBaseSec > 0
+                            ? Math.min(
+                                100,
+                                Math.max(
+                                  0,
+                                  Math.round(
+                                    (quotaSummary.remainingSec / quotaSummary.totalBaseSec) * 100
+                                  )
+                                )
+                              )
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {stagedClip ? (
                 <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
                   <div className="flex items-center justify-between gap-3">
@@ -2024,6 +2218,10 @@ export default function App() {
             lastError={errorMsg}
             safeLowRam={safeLowRam}
             onResetSafeLowRam={handleResetSafeLowRam}
+            quotaSummary={quotaSummary}
+            quotaLoading={quotaLoading}
+            onRefreshQuota={() => void refreshCloudQuota()}
+            activeHfPreset={activeHfPreset}
           />
         )}
       </Suspense>

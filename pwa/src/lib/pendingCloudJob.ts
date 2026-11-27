@@ -16,6 +16,8 @@ export interface PendingCloudJob {
   preset: "speech_sfx" | "speech_only";
   dualTrack: boolean;
   opfsFileName: string | null;
+  sessionHash?: string;
+  tokenIndex?: number;
   createdAt: number;
 }
 

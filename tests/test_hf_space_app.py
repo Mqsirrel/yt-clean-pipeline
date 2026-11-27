@@ -186,12 +186,63 @@ def test_estimate_gpu_duration_scales_and_clamps(tmp_path: Path) -> None:
     short_flac = tmp_path / "short.flac"
     sf.write(short_flac, np.zeros((sr * 2, 2), dtype=np.float32), sr)
 
-    assert app.estimate_gpu_duration(str(short_flac), preset="speech_sfx_turbo") == 45
-    assert app.estimate_gpu_duration(str(short_flac), preset="speech_sfx", restore_voice=True) >= 75
+    # Tight cold/warm reservations preserve ~3x-4x more daily ZeroGPU quota
+    app._MODEL_STATE.pop("dbs_tiger_model", None)
+    app._MODEL_STATE.pop("bandit_model", None)
+    cold_short = app.estimate_gpu_duration(str(short_flac), preset="speech_sfx_turbo")
+    assert 10 <= cold_short <= 15
+    assert app.estimate_gpu_duration(str(short_flac), preset="speech_sfx", restore_voice=True) >= 32
 
-    long_mock = types.SimpleNamespace(duration=1500.0)
+    # Warm cache trims reservation further, and 10-min clip stays well under 60s on turbo
+    app._MODEL_STATE["dbs_tiger_model"] = object()
+    try:
+        ten_min_stereo = types.SimpleNamespace(duration=600.0, channels=2)
+        ten_min_mono = types.SimpleNamespace(duration=600.0, channels=1)
+        with patch("soundfile.info", return_value=ten_min_stereo):
+            stereo_est = app.estimate_gpu_duration("fake.flac", preset="speech_sfx_turbo")
+        with patch("soundfile.info", return_value=ten_min_mono):
+            mono_est = app.estimate_gpu_duration("fake.flac", preset="speech_sfx_turbo")
+        assert 25 <= stereo_est <= 36
+        assert mono_est < stereo_est
+    finally:
+        app._MODEL_STATE.pop("dbs_tiger_model", None)
+
+    long_mock = types.SimpleNamespace(duration=4000.0, channels=2)
     with patch("soundfile.info", return_value=long_mock):
-        assert app.estimate_gpu_duration("fake.flac", preset="speech_sfx", restore_voice=True) == 240
+        assert app.estimate_gpu_duration("fake.flac", preset="speech_sfx", restore_voice=True) == 180
+
+
+def test_import_spaces_precedes_gradio_and_show_error_enabled() -> None:
+    src = HF_APP_PATH.read_text(encoding="utf-8")
+    assert src.index("import spaces") < src.index("import gradio as gr")
+    assert "show_error=True" in src
+
+
+def test_separate_wraps_gpu_errors_into_gr_error_and_records_reserved_gpu_sec(tmp_path: Path) -> None:
+    app = _load_hf_app()
+    sr = 44100
+    src_wav = tmp_path / "in.wav"
+    sf.write(src_wav, np.zeros((sr // 2, 2), dtype=np.float32), sr)
+
+    staged: list[tuple[str, bool]] = []
+    with (
+        patch.object(
+            app,
+            "_prepare_preset_assets_on_cpu",
+            side_effect=lambda p, restore_voice=False: staged.append((p, restore_voice)),
+        ),
+        patch.object(
+            app,
+            "_separate_on_gpu",
+            side_effect=RuntimeError("ZeroGPU quota exceeded (30s requested vs 5s left)"),
+        ),
+    ):
+        try:
+            app.separate(str(src_wav), preset="speech_sfx_turbo")
+            raise AssertionError("Expected gr.Error")
+        except app.gr.Error as exc:
+            assert "quota exceeded" in str(exc).lower()
+    assert staged == [("speech_sfx_turbo", False)]
 
 
 def test_cleanup_expired_work_dirs_and_roformer_lock(tmp_path: Path) -> None:

@@ -27,7 +27,21 @@ import {
   resetCachedDiagEnvForTests,
   saveDiagnosticReportTxt,
 } from "../diagnostics.ts";
-import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "../hfSpace.ts";
+import {
+  isQuotaError,
+  isTerminalCloudError,
+  normalizeSpaceUrl,
+  resumeHFSpaceJob,
+  separateOnHFSpace,
+} from "../hfSpace.ts";
+import {
+  computeQuotaCapacity,
+  estimateCloudQuotaSec,
+  fetchPoolQuota,
+  parseHfTokens,
+  parseSpaceUrls,
+  recordLocalQuotaUsage,
+} from "../hfQuota.ts";
 import {
   clearPendingCloudJob,
   loadPendingCloudJob,
@@ -877,6 +891,33 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     expect(mobilePlan.offlineModel).toBe("mrx");
     expect(mobilePlan.fallbackOfflineModel).toBe("mrx");
 
+    // Desktop on high quality with Cloud configured -> routes to Cloud
+    const desktopHigh = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_sfx",
+      durationSec: 40,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: true, webgpu: true },
+      isMobile: false,
+    });
+    expect(desktopHigh.target).toBe("cloud");
+
+    // Mobile/iPhone in Auto mode conserves ZeroGPU quota for >90s clips even on high quality
+    const shortMobileHigh = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_sfx",
+      durationSec: 40,
+      isOnline: true,
+      hasCloudSpace: true,
+      cacheStatus: { mrx: true, tiger: true, webgpu: true },
+      isMobile: true,
+    });
+    expect(shortMobileHigh.target).toBe("device");
+    expect(shortMobileHigh.offlineModel).toBe("mrx");
+
     const cloudPlan = resolveProcessingPlan({
       mode: "auto",
       quality: "high",
@@ -890,6 +931,117 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     expect(cloudPlan.target).toBe("cloud");
     expect(cloudPlan.hfPreset).toBe("speech_sfx");
     expect(cloudPlan.fallbackOfflineModel).toBe("mrx");
+  });
+
+  it("parses multi-token/Space pools, predicts video & minute capacity, and aggregates live + fallback HF quota", async () => {
+    expect(parseHfTokens("hf_a, hf_b\nhf_a  hf_c")).toEqual(["hf_a", "hf_b", "hf_c"]);
+    expect(parseSpaceUrls("user/sp1\nhttps://huggingface.co/spaces/user/sp2")).toEqual([
+      "https://user-sp1.hf.space",
+      "https://user-sp2.hf.space",
+    ]);
+
+    expect(estimateCloudQuotaSec(600, "speech_sfx_turbo", false, true)).toBe(30);
+    const cap = computeQuotaCapacity(300, "speech_sfx_turbo", 600, false);
+    expect(cap.estVideos5Min).toBe(16);
+    expect(cap.estVideos10Min).toBe(10);
+    expect(cap.totalVideoMin).toBe(100);
+    expect(cap.currentClipCostSec).toBe(30);
+    expect(cap.estCurrentClipRuns).toBe(10);
+
+    const ls = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = ls;
+    recordLocalQuotaUsage("hf_tok_2", 50);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ current: 210, base: 300, resetsAt: "2026-11-28T10:00:00Z" }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ isPro: false }), { status: 200 }));
+
+    const pool = await fetchPoolQuota("hf_tok_1\nhf_tok_2");
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(pool).not.toBeNull();
+    expect(pool!.accountsCount).toBe(2);
+    expect(pool!.activeAccounts).toBe(2);
+    // 210 live + (300 - 50) ledger fallback = 460
+    expect(pool!.remainingSec).toBe(460);
+    expect(pool!.totalBaseSec).toBe(600);
+    expect(pool!.source).toBe("estimated");
+  });
+
+  it("rotates to backup HF token on ZeroGPU quota errors and classifies terminal errors cleanly", async () => {
+    expect(isQuotaError(new Error("ZeroGPU quota exceeded (30s requested vs 0s left)"))).toBe(true);
+    expect(isTerminalCloudError(new Error("HF ZeroGPU error: null"))).toBe(true);
+    expect(isTerminalCloudError(new Error("HF Space stream stalled — job may have expired."))).toBe(
+      true
+    );
+
+    const encoder = new TextEncoder();
+    const quotaErrSse = `event: error\ndata: ZeroGPU quota exceeded\n\n`;
+    const okSse = `event: complete\ndata: ${JSON.stringify([
+      { url: "/gradio_api/file=/tmp/rotated/clean.m4a" },
+      JSON.stringify({
+        model_used: "DBS-TIGER-DnR",
+        gpu_name: "NVIDIA H200",
+        elapsed_sec: 4.1,
+        reserved_gpu_sec: 22,
+      }),
+    ])}\n\n`;
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      // Attempt 1: upload + call + SSE(quota error)
+      .mockResolvedValueOnce(new Response(JSON.stringify(["/tmp/uploaded.m4a"]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ event_id: "ev_1" }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(quotaErrSse));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      // Attempt 2 (reuses uploaded path on same Space, uses token #2): call + SSE(complete) + file download
+      .mockResolvedValueOnce(new Response(JSON.stringify({ event_id: "ev_2" }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(okSse));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }));
+
+    const rotated: Array<[number, number]> = [];
+    const res = await separateOnHFSpace({
+      spaceUrl: "mqsirrel/yt-clean-gpu",
+      hfToken: "hf_tok_primary\nhf_tok_backup",
+      audioBlob: new Blob([new Uint8Array([9])]),
+      filename: "clip.m4a",
+      preset: "speech_sfx_turbo",
+      sfxGain: 1,
+      loudnorm: true,
+      durationSec: 300,
+      onTokenRotate: (next, total) => rotated.push([next, total]),
+    });
+
+    expect(rotated).toEqual([[1, 2]]);
+    expect(fetchSpy).toHaveBeenCalledTimes(6);
+    expect(res.tokenIndexUsed).toBe(1);
+    expect(res.reservedGpuSec).toBe(22);
+    expect(res.cleanBlob.size).toBe(4);
   });
 
   it("shows RAM recovery banner ONLY on a real inflight crash boot and never on normal reloads", () => {

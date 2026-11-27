@@ -117,7 +117,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   } else {
     if (!isOnline) {
       target = "device";
-    } else if (durationSec > LONG_CLIP_THRESHOLD_SEC || quality === "high") {
+    } else if (durationSec > LONG_CLIP_THRESHOLD_SEC || (quality === "high" && !forceSafeMrx)) {
       target = "cloud";
     } else {
       target = "device";
@@ -308,8 +308,13 @@ export function humanizeErrorMessage(err: unknown, lang: Language = "en"): strin
   }
   if (lower.includes("quota")) {
     return isAr
-      ? "الحد السحابي ممتلئ الآن. جرّب المعالجة على جهازك."
-      : "Cloud quota reached. Run on your device instead.";
+      ? "نفد الرصيد السحابي اليومي الآن. جرّب المعالجة على جهازك أو أضف رمز HF إضافيًا."
+      : "Cloud daily quota reached. Run on device or add another HF token in Settings.";
+  }
+  if (lower.includes("stalled") || lower.includes("expired")) {
+    return isAr
+      ? "انتهت مهلة المهمة السحابية السابقة. أعد إرسال المقطع أو عالجه على جهازك."
+      : "Previous cloud job stalled or expired. Re-run the clip or process on device.";
   }
   if (lower.includes("hf ") || lower.includes("space") || lower.includes("sse stream")) {
     return isAr
