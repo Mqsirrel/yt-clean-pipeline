@@ -9,6 +9,7 @@ export interface HFSeparateParams {
   sfxGain: number;
   loudnorm: boolean;
   restoreVoice?: boolean;
+  onEventId?: (eventId: string) => void;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
 }
@@ -97,6 +98,147 @@ export async function checkSpaceHealth(
   }
 }
 
+export interface HFResumeParams {
+  spaceUrl: string;
+  hfToken?: string;
+  eventId: string;
+  preset?: HFPreset;
+  onProgress?: (pct: number, detail: string) => void;
+  signal?: AbortSignal;
+}
+
+async function awaitHFSpaceEvent(params: {
+  baseUrl: string;
+  hfToken?: string;
+  eventId: string;
+  fallbackModelLabel: string;
+  onProgress?: (pct: number, detail: string) => void;
+  signal?: AbortSignal;
+}): Promise<HFSeparateResult> {
+  const { baseUrl, hfToken, eventId, fallbackModelLabel, onProgress, signal } = params;
+  const authHeaders = buildAuthHeaders(hfToken);
+
+  onProgress?.(45, "Separating music on ZeroGPU...");
+  const sseRes = await fetch(`${baseUrl}/gradio_api/call/separate/${eventId}`, {
+    method: "GET",
+    headers: authHeaders,
+    signal,
+  });
+  if (!sseRes.ok || !sseRes.body) {
+    throw new Error(`HF SSE stream failed (${sseRes.status}).`);
+  }
+
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let completedData: unknown[] | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      let eventType = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of block.split("\n")) {
+        const line = rawLine.trim();
+        if (line.startsWith("event:")) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+      const eventData = dataLines.join("\n");
+      if (eventType === "generating") {
+        onProgress?.(68, "Running neural separation on ZeroGPU...");
+      } else if (eventType === "complete") {
+        completedData = JSON.parse(eventData) as unknown[];
+      } else if (eventType === "error") {
+        throw new Error(`HF ZeroGPU error: ${eventData || "Unknown Space error"}`);
+      }
+    }
+  }
+
+  if (!completedData || completedData.length < 1) {
+    throw new Error("HF Space completed without returning an audio file.");
+  }
+
+  const audioOut = completedData[0] as
+    | { url?: string; path?: string }
+    | string
+    | null;
+  const metaRaw = typeof completedData[1] === "string" ? completedData[1] : "{}";
+  let meta: {
+    model_used?: string;
+    gpu_name?: string;
+    elapsed_sec?: number;
+    voice_restored?: boolean;
+  } = {};
+  try {
+    meta = JSON.parse(metaRaw);
+  } catch {
+    meta = {};
+  }
+
+  let downloadUrl = "";
+  if (typeof audioOut === "string") {
+    downloadUrl = audioOut.startsWith("http")
+      ? audioOut
+      : `${baseUrl}/gradio_api/file=${audioOut}`;
+  } else if (audioOut && typeof audioOut === "object") {
+    if (audioOut.url) {
+      downloadUrl = audioOut.url.startsWith("http")
+        ? audioOut.url
+        : `${baseUrl}${audioOut.url}`;
+    } else if (audioOut.path) {
+      downloadUrl = `${baseUrl}/gradio_api/file=${audioOut.path}`;
+    }
+  }
+
+  if (!downloadUrl) {
+    throw new Error("HF Space output audio URL missing.");
+  }
+
+  onProgress?.(85, "Downloading cleaned AAC track...");
+  const dlRes = await fetch(downloadUrl, {
+    method: "GET",
+    headers: authHeaders,
+    signal,
+  });
+  if (!dlRes.ok) {
+    throw new Error(`Failed to download cleaned audio (${dlRes.status}).`);
+  }
+  const cleanBlob = await dlRes.blob();
+
+  return {
+    cleanBlob,
+    modelUsed: meta.model_used || fallbackModelLabel,
+    gpuName: meta.gpu_name || "ZeroGPU",
+    elapsedSec: Number(meta.elapsed_sec || 0),
+    voiceRestored: Boolean(meta.voice_restored),
+  };
+}
+
+export async function resumeHFSpaceJob(
+  params: HFResumeParams
+): Promise<HFSeparateResult> {
+  const baseUrl = normalizeSpaceUrl(params.spaceUrl);
+  if (!baseUrl) {
+    throw new Error("Hugging Face Space URL is not configured in Settings.");
+  }
+  return awaitHFSpaceEvent({
+    baseUrl,
+    hfToken: params.hfToken,
+    eventId: params.eventId,
+    fallbackModelLabel: params.preset || "speech_sfx",
+    onProgress: params.onProgress,
+    signal: params.signal,
+  });
+}
+
 export async function separateOnHFSpace(
   params: HFSeparateParams
 ): Promise<HFSeparateResult> {
@@ -163,108 +305,15 @@ export async function separateOnHFSpace(
   if (!eventId) {
     throw new Error("HF Space did not return an event_id.");
   }
+  params.onEventId?.(eventId);
 
-  // 3) Stream SSE updates until complete
-  params.onProgress?.(45, "Separating music on ZeroGPU...");
-  const sseRes = await fetch(`${baseUrl}/gradio_api/call/separate/${eventId}`, {
-    method: "GET",
-    headers: authHeaders,
+  // 3) Stream SSE updates & download output audio
+  return awaitHFSpaceEvent({
+    baseUrl,
+    hfToken: params.hfToken,
+    eventId,
+    fallbackModelLabel: params.preset,
+    onProgress: params.onProgress,
     signal: params.signal,
   });
-  if (!sseRes.ok || !sseRes.body) {
-    throw new Error(`HF SSE stream failed (${sseRes.status}).`);
-  }
-
-  const reader = sseRes.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let completedData: unknown[] | null = null;
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-
-    for (const block of blocks) {
-      let eventType = "message";
-      const dataLines: string[] = [];
-      for (const rawLine of block.split("\n")) {
-        const line = rawLine.trim();
-        if (line.startsWith("event:")) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-      const eventData = dataLines.join("\n");
-      if (eventType === "generating") {
-        params.onProgress?.(68, "Running neural separation on ZeroGPU...");
-      } else if (eventType === "complete") {
-        completedData = JSON.parse(eventData) as unknown[];
-      } else if (eventType === "error") {
-        throw new Error(`HF ZeroGPU error: ${eventData || "Unknown Space error"}`);
-      }
-    }
-  }
-
-  if (!completedData || completedData.length < 1) {
-    throw new Error("HF Space completed without returning an audio file.");
-  }
-
-  const audioOut = completedData[0] as
-    | { url?: string; path?: string }
-    | string
-    | null;
-  const metaRaw = typeof completedData[1] === "string" ? completedData[1] : "{}";
-  let meta: {
-    model_used?: string;
-    gpu_name?: string;
-    elapsed_sec?: number;
-    voice_restored?: boolean;
-  } = {};
-  try {
-    meta = JSON.parse(metaRaw);
-  } catch {
-    meta = {};
-  }
-
-  let downloadUrl = "";
-  if (typeof audioOut === "string") {
-    downloadUrl = audioOut.startsWith("http")
-      ? audioOut
-      : `${baseUrl}/gradio_api/file=${audioOut}`;
-  } else if (audioOut && typeof audioOut === "object") {
-    if (audioOut.url) {
-      downloadUrl = audioOut.url.startsWith("http")
-        ? audioOut.url
-        : `${baseUrl}${audioOut.url}`;
-    } else if (audioOut.path) {
-      downloadUrl = `${baseUrl}/gradio_api/file=${audioOut.path}`;
-    }
-  }
-
-  if (!downloadUrl) {
-    throw new Error("HF Space output audio URL missing.");
-  }
-
-  params.onProgress?.(85, "Downloading cleaned AAC track...");
-  const dlRes = await fetch(downloadUrl, {
-    method: "GET",
-    headers: authHeaders,
-    signal: params.signal,
-  });
-  if (!dlRes.ok) {
-    throw new Error(`Failed to download cleaned audio (${dlRes.status}).`);
-  }
-  const cleanBlob = await dlRes.blob();
-
-  return {
-    cleanBlob,
-    modelUsed: meta.model_used || params.preset,
-    gpuName: meta.gpu_name || "ZeroGPU",
-    elapsedSec: Number(meta.elapsed_sec || 0),
-    voiceRestored: Boolean(meta.voice_restored),
-  };
 }

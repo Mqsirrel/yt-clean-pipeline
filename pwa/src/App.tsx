@@ -1,9 +1,11 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bug,
   Check,
   CheckCircle2,
   ChevronDown,
   Cloud,
+  Copy,
   Cpu,
   Film,
   Loader2,
@@ -11,6 +13,7 @@ import {
   Music,
   Play,
   Radio,
+  RotateCcw,
   Settings,
   SlidersHorizontal,
   Sun,
@@ -32,7 +35,21 @@ const SettingsModal = lazy(() =>
   import("./components/SettingsModal.tsx").then((m) => ({ default: m.SettingsModal }))
 );
 import { encodeWavBlob, sanitizeStem } from "./lib/audioMath.ts";
-import { normalizeSpaceUrl, separateOnHFSpace } from "./lib/hfSpace.ts";
+import {
+  formatDiagnosticReport,
+  logDiag,
+  shareOrCopyDiagnosticReport,
+} from "./lib/diagnostics.ts";
+import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "./lib/hfSpace.ts";
+import { notifyJobFinished } from "./lib/notifications.ts";
+import {
+  clearPendingCloudJob,
+  loadPendingCloudJob,
+  readPendingOriginalFile,
+  savePendingCloudJob,
+  stageOriginalFileInOpfs,
+  type PendingCloudJob,
+} from "./lib/pendingCloudJob.ts";
 import {
   LS_LANG,
   MESSAGES,
@@ -216,9 +233,15 @@ export default function App() {
     originalFile: File;
   } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [pendingCloudJob, setPendingCloudJob] = useState<PendingCloudJob | null>(() =>
+    loadPendingCloudJob()
+  );
+  const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const processingRef = useRef(false);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   const refreshLibrary = useCallback(async () => {
     const items = await listLibraryItems().catch(() => [] as OfflineLibraryItem[]);
@@ -248,7 +271,56 @@ export default function App() {
   useEffect(() => {
     void refreshLibrary();
     void refreshCacheStatus();
-  }, [refreshLibrary, refreshCacheStatus]);
+    logDiag("app_boot", {
+      safeLowRam,
+      hasPendingCloud: Boolean(pendingCloudJob),
+    });
+    if (pendingCloudJob) {
+      logDiag("cloud_resume_found", { hasVideo: pendingCloudJob.hasVideo });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    processingRef.current = processing;
+  }, [processing]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!processingRef.current) {
+        setPendingCloudJob(loadPendingCloudJob());
+        return;
+      }
+      const navWithWake = navigator as Navigator & {
+        wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+      };
+      if (navWithWake.wakeLock && !wakeLockRef.current) {
+        void navWithWake.wakeLock
+          .request("screen")
+          .then((wl) => {
+            wakeLockRef.current = wl;
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!diagNotice) return;
+    const timer = window.setTimeout(() => setDiagNotice(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [diagNotice]);
+
+  const handleShareDiag = () => {
+    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
+    void shareOrCopyDiagnosticReport(report).then((res) => {
+      if (res === "shared") setDiagNotice(t.diagShared);
+      else if (res === "copied") setDiagNotice(t.diagCopied);
+    });
+  };
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -353,6 +425,12 @@ export default function App() {
     setInspectingFile(true);
     try {
       const info = await inspectMediaFile(file);
+      logDiag("file_inspected", {
+        hasVideo: info.hasVideo,
+        hasAudio: info.hasAudio,
+        durationSec: Number(info.durationSec.toFixed(1)),
+        sizeMb: Number((file.size / 1048576).toFixed(1)),
+      });
       if (!info.hasAudio) {
         throw new Error("This file has no audio track.");
       }
@@ -362,6 +440,9 @@ export default function App() {
         title: sanitizeStem(file.name),
       });
     } catch (err) {
+      logDiag("file_inspect_error", {
+        msg: err instanceof Error ? err.message : String(err),
+      });
       setErrorMsg(humanizeErrorMessage(err, lang));
     } finally {
       setInspectingFile(false);
@@ -488,16 +569,23 @@ export default function App() {
     const t0 = performance.now();
     const sfxGain = SFX_GAIN_MAP[sfxLevel];
 
-    let wakeLock: { release: () => Promise<void> } | null = null;
+    logDiag("job_start", {
+      target: plan.target,
+      model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
+      preset,
+      safeLowRam,
+      dualTrack,
+    });
+
     try {
       const navWithWake = navigator as Navigator & {
         wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
       };
       if (navWithWake.wakeLock) {
-        wakeLock = await navWithWake.wakeLock.request("screen").catch(() => null);
+        wakeLockRef.current = await navWithWake.wakeLock.request("screen").catch(() => null);
       }
     } catch {
-      wakeLock = null;
+      wakeLockRef.current = null;
     }
 
     const runDevicePipeline = async (modelToUse: OfflineModelId) => {
@@ -533,11 +621,19 @@ export default function App() {
 
     const runCloudPipeline = async () => {
       setActiveTarget("cloud");
+      let cloudCompleted = false;
+      const opfsStagePromise = info.hasVideo
+        ? stageOriginalFileInOpfs(file).catch(() => null)
+        : Promise.resolve(null);
+
       const extracted = await extractCompressedAudio(file, (pct, detail) => {
         setProgressPct(pct);
         setStageDetail(detail);
       });
-      if (controller.signal.aborted) throw new Error("Cancelled");
+      if (controller.signal.aborted) {
+        await clearPendingCloudJob(await opfsStagePromise);
+        throw new Error("Cancelled");
+      }
 
       const hfRes = await separateOnHFSpace({
         spaceUrl: hfSpaceUrl,
@@ -548,6 +644,31 @@ export default function App() {
         sfxGain,
         loudnorm,
         restoreVoice: hasCloudBoost && restoreVoice,
+        onEventId: (eventId) => {
+          const baseJob: PendingCloudJob = {
+            eventId,
+            spaceUrl: normalizeSpaceUrl(hfSpaceUrl),
+            title,
+            filename: file.name,
+            mimeType: file.type || "video/mp4",
+            hasVideo: info.hasVideo,
+            durationSec: info.durationSec,
+            preset,
+            dualTrack,
+            opfsFileName: null,
+            createdAt: Date.now(),
+          };
+          savePendingCloudJob(baseJob);
+          setPendingCloudJob(baseJob);
+          logDiag("cloud_event_saved", { hasVideo: info.hasVideo });
+          void opfsStagePromise.then((opfsName) => {
+            if (opfsName && !cloudCompleted) {
+              const updated = { ...baseJob, opfsFileName: opfsName };
+              savePendingCloudJob(updated);
+              setPendingCloudJob(updated);
+            }
+          });
+        },
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -565,6 +686,9 @@ export default function App() {
         },
         { dualTrack }
       );
+      cloudCompleted = true;
+      await clearPendingCloudJob(await opfsStagePromise);
+      setPendingCloudJob(null);
       return { remuxed, engineLabel: "Cloud boost" as const };
     };
 
@@ -579,6 +703,8 @@ export default function App() {
           outcome = await runCloudPipeline();
         } catch (cloudErr) {
           if (cloudErr instanceof Error && cloudErr.message === "Cancelled") {
+            await clearPendingCloudJob();
+            setPendingCloudJob(null);
             throw cloudErr;
           }
           if (processingPref === "auto" && !forceLocal) {
@@ -595,6 +721,7 @@ export default function App() {
       }
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      logDiag("job_done", { elapsedSec, engine: outcome.engineLabel });
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title,
@@ -626,9 +753,13 @@ export default function App() {
       setPreviewAudio(null);
       setStagedClip(null);
       setPlayingItem(newItem);
+      void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
+        logDiag("job_error", { msg: err instanceof Error ? err.message : String(err) });
         setErrorMsg(humanizeErrorMessage(err, lang));
+      } else {
+        logDiag("job_cancelled");
       }
     } finally {
       try {
@@ -639,7 +770,96 @@ export default function App() {
       abortRef.current = null;
       setProcessing(false);
       setActiveTarget(null);
-      await wakeLock?.release().catch(() => {});
+      await wakeLockRef.current?.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  };
+
+  const handleResumeCloudJob = async () => {
+    if (!pendingCloudJob || processing) return;
+    const job = pendingCloudJob;
+    setErrorMsg(null);
+    setCloudErrorCanRetryLocal(false);
+    setFallbackNotice(null);
+    setProcessing(true);
+    setProgressPct(45);
+    setElapsedLive(0);
+    setStageDetail("Resuming cloud job…");
+    setActiveTarget("cloud");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const t0 = performance.now();
+    logDiag("cloud_resume_start", { hasVideo: job.hasVideo, hasOpfs: Boolean(job.opfsFileName) });
+
+    try {
+      const hfRes = await resumeHFSpaceJob({
+        spaceUrl: job.spaceUrl,
+        hfToken,
+        eventId: job.eventId,
+        preset: job.preset === "speech_only" ? "speech_only" : "speech_sfx",
+        onProgress: (pct, detail) => {
+          setProgressPct(pct);
+          setStageDetail(detail);
+        },
+        signal: controller.signal,
+      });
+
+      const origFile = job.hasVideo ? await readPendingOriginalFile(job) : null;
+      const remuxed: RemuxResult = origFile
+        ? await remuxWithCleanM4a(
+            origFile,
+            hfRes.cleanBlob,
+            job.title,
+            (pct, detail) => {
+              setProgressPct(pct);
+              setStageDetail(detail);
+            },
+            { dualTrack: job.dualTrack }
+          )
+        : {
+            blob: hfRes.cleanBlob,
+            filename: `${job.title} [clean].m4a`,
+            mimeType: "audio/mp4",
+            hasVideo: false,
+            durationSec: job.durationSec,
+          };
+
+      const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const newItem: OfflineLibraryItem = {
+        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
+        title: job.title,
+        filename: remuxed.filename,
+        mimeType: remuxed.mimeType,
+        hasVideo: remuxed.hasVideo,
+        sizeBytes: remuxed.blob.size,
+        durationSec: remuxed.durationSec,
+        engine: "Cloud boost",
+        preset: job.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
+        elapsedSec,
+        createdAt: new Date().toISOString(),
+        blob: remuxed.blob,
+      };
+
+      await saveLibraryItem(newItem);
+      await remuxed.cleanupTemp?.();
+      await clearPendingCloudJob(job.opfsFileName);
+      setPendingCloudJob(null);
+      await refreshLibrary();
+      setProgressPct(100);
+      setStageDetail("Done!");
+      setPlayingItem(newItem);
+      logDiag("cloud_resume_done", { elapsedSec, remuxedVideo: remuxed.hasVideo });
+      void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
+    } catch (err) {
+      if (!(err instanceof Error && err.message === "Cancelled")) {
+        logDiag("cloud_resume_error", { msg: err instanceof Error ? err.message : String(err) });
+        setErrorMsg(humanizeErrorMessage(err, lang));
+      }
+    } finally {
+      abortRef.current = null;
+      setProcessing(false);
+      setActiveTarget(null);
     }
   };
 
@@ -781,16 +1001,79 @@ export default function App() {
           />
 
           {safeLowRamNotice && !processing && (
-            <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
-              <span>{t.safeLowRamNotice}</span>
-              <button
-                type="button"
-                onClick={() => setSafeLowRamNotice(false)}
-                aria-label={t.closePlayerAria}
-                className="rounded-lg p-1 hover:bg-[var(--bg-hover)]"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+              <div className="flex items-center justify-between gap-2">
+                <span>{t.safeLowRamNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setSafeLowRamNotice(false)}
+                  aria-label={t.closePlayerAria}
+                  className="shrink-0 rounded-lg p-1 hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleShareDiag}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
+                >
+                  <Bug className="h-3 w-3 text-[var(--accent)]" />
+                  <span>{t.diagShareCopy}</span>
+                </button>
+                {diagNotice && (
+                  <span className="text-[11px] font-medium text-[var(--sage-ink)]">
+                    {diagNotice}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {pendingCloudJob && !processing && (
+            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 px-3.5 py-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-[var(--ink-primary)]">
+                    {t.pendingCloudTitle}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                    {t.pendingCloudDesc}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearPendingCloudJob(pendingCloudJob.opfsFileName);
+                    setPendingCloudJob(null);
+                  }}
+                  aria-label={t.pendingCloudDismissBtn}
+                  className="shrink-0 rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleResumeCloudJob()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>{t.pendingCloudResumeBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearPendingCloudJob(pendingCloudJob.opfsFileName);
+                    setPendingCloudJob(null);
+                  }}
+                  className="inline-flex min-h-[36px] items-center rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-hover)]"
+                >
+                  {t.pendingCloudDismissBtn}
+                </button>
+              </div>
             </div>
           )}
 
@@ -883,6 +1166,10 @@ export default function App() {
                   {fallbackNotice}
                 </div>
               )}
+
+              <p className="text-[11px] text-[var(--ink-muted)]">
+                {activeTarget === "cloud" ? t.activeCloudLeaveHint : t.activeKeepOpenHint}
+              </p>
 
               <div className="flex justify-end border-t border-[var(--border-hairline)] pt-3">
                 <button
@@ -1290,16 +1577,31 @@ export default function App() {
           {errorMsg && (
             <div className="mt-4 space-y-2.5 rounded-2xl border border-[var(--error-border)] bg-[var(--error-soft)] p-3.5 text-start text-xs text-[var(--error-ink)]">
               <p className="leading-relaxed">{errorMsg}</p>
-              {cloudErrorCanRetryLocal && stagedClip && (
+              <div className="flex flex-wrap items-center gap-2">
+                {cloudErrorCanRetryLocal && stagedClip && (
+                  <button
+                    type="button"
+                    onClick={() => void startProcessing(true)}
+                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] shadow-xs"
+                  >
+                    <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    {t.runLocalInstead}
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void startProcessing(true)}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] shadow-xs"
+                  onClick={handleShareDiag}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
                 >
-                  <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {t.runLocalInstead}
+                  <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{t.diagShareCopy}</span>
                 </button>
-              )}
+                {diagNotice && (
+                  <span className="text-[11px] font-medium text-[var(--ink-primary)]">
+                    {diagNotice}
+                  </span>
+                )}
+              </div>
             </div>
           )}
         </section>
@@ -1380,6 +1682,7 @@ export default function App() {
             lang={lang}
             onChangeLang={setLang}
             isOnline={isOnline}
+            lastError={errorMsg}
           />
         )}
       </Suspense>

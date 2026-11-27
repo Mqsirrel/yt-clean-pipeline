@@ -126,6 +126,13 @@ export default defineConfig({
       },
     },
   },
+  define: {
+    __APP_BUILD_ID__: JSON.stringify(
+      process.env.CF_PAGES_COMMIT_SHA?.slice(0, 7) ||
+        process.env.GITHUB_SHA?.slice(0, 7) ||
+        new Date().toISOString().slice(0, 16).replace(/[:T]/g, "")
+    ),
+  },
   optimizeDeps: {
     exclude: ["onnxruntime-web", "@audio/neural-separate", "@audio/neural-runtime"],
   },

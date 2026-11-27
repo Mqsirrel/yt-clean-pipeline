@@ -236,6 +236,9 @@ export async function createOrtSession(
   const sessionOpts: Record<string, unknown> = {
     enableCpuMemArena: false,
     enableMemPattern: false,
+    // Keep INT8 models quantized in-place: even "basic" runs ConstantFolding which
+    // pre-dequantizes weights to Float32 (+480 MB instant WASM spike on iOS).
+    graphOptimizationLevel: "disabled",
     ...opts.sessionOptions,
     executionProviders: [opts.backend],
   };

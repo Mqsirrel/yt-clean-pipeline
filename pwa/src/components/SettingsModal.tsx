@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import {
+  Bell,
+  Bug,
   CheckCircle2,
   ChevronDown,
   Cloud,
+  Copy,
   Download,
   HardDrive,
   Loader2,
@@ -13,8 +16,18 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import {
+  clearDiagLogs,
+  formatDiagnosticReport,
+  shareOrCopyDiagnosticReport,
+} from "../lib/diagnostics.ts";
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  type NotifPermission,
+} from "../lib/notifications.ts";
 import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 
@@ -35,6 +48,7 @@ interface Props {
   lang: Language;
   onChangeLang: (lang: Language) => void;
   isOnline: boolean;
+  lastError?: string | null;
 }
 
 export function SettingsModal({
@@ -54,6 +68,7 @@ export function SettingsModal({
   lang,
   onChangeLang,
   isOnline,
+  lastError,
 }: Props) {
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
   const [tokenInput, setTokenInput] = useState(hfToken);
@@ -62,6 +77,10 @@ export function SettingsModal({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [cloudOpen, setCloudOpen] = useState(() => Boolean(hfSpaceUrl && hfToken));
   const [confirmClear, setConfirmClear] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<NotifPermission>(() =>
+    getNotificationPermission()
+  );
+  const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const t = MESSAGES[lang];
   const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
@@ -73,6 +92,8 @@ export function SettingsModal({
       setTestMsg(null);
       setConfirmClear(false);
       setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim()));
+      setNotifPerm(getNotificationPermission());
+      setDiagNotice(null);
     }
   }, [open, hfSpaceUrl, hfToken]);
 
@@ -324,6 +345,35 @@ export function SettingsModal({
             </div>
           </div>
 
+          <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-primary)]">
+                <Bell className="h-4 w-4 text-[var(--ink-muted)]" />
+                <span>{t.notifSectionLabel}</span>
+              </div>
+              {notifPerm === "granted" ? (
+                <span className="rounded-full bg-[var(--sage-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--sage-ink)]">
+                  {t.notifEnabled}
+                </span>
+              ) : notifPerm === "denied" ? (
+                <span className="text-[11px] text-[var(--ink-muted)]">{t.notifBlocked}</span>
+              ) : notifPerm === "default" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void requestNotificationPermission().then((p) => setNotifPerm(p));
+                  }}
+                  className="rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+                >
+                  {t.notifEnableBtn}
+                </button>
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+              {t.notifHint}
+            </p>
+          </div>
+
           <div className="flex items-center justify-between border-t border-[var(--border-hairline)] pt-3">
             <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
               <HardDrive className="h-4 w-4 text-[var(--ink-muted)]" />
@@ -358,7 +408,49 @@ export function SettingsModal({
           </div>
         </section>
 
-        {/* 3. Collapsed Cloud Boost (Optional, hidden until expanded or configured) */}
+        {/* 3. Diagnostics & Feedback */}
+        <section className="mt-4 space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-primary)]">
+              <Bug className="h-4 w-4 text-[var(--accent)]" />
+              <span>{t.diagTitle}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                clearDiagLogs();
+                setDiagNotice(t.diagCleared);
+              }}
+              className="rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]"
+            >
+              {t.diagClear}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const report = formatDiagnosticReport({ cacheStatus, lastError });
+              void shareOrCopyDiagnosticReport(report).then((res) => {
+                if (res === "shared") setDiagNotice(t.diagShared);
+                else if (res === "copied") setDiagNotice(t.diagCopied);
+              });
+            }}
+            className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
+          >
+            <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>{t.diagShareCopy}</span>
+          </button>
+
+          {diagNotice && (
+            <p className="rounded-xl bg-[var(--sage-soft)] px-3 py-1.5 text-center text-[11px] font-medium text-[var(--sage-ink)]">
+              {diagNotice}
+            </p>
+          )}
+          <p className="text-[11px] text-[var(--ink-muted)]">{t.diagPrivacyNote}</p>
+        </section>
+
+        {/* 4. Collapsed Cloud Boost (Optional, hidden until expanded or configured) */}
         <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
           <button
             type="button"

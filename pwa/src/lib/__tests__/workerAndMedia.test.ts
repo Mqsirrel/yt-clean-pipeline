@@ -479,4 +479,84 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     }
     expect(maxDiffVoice).toBeLessThan(1e-4);
   });
+
+  it("forces graphOptimizationLevel=disabled, threads=1 in lowRam, emits stage events, and skips SHA on verified cache hits", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const modelUrl = getSameOriginModelUrl("mrx", baseUrl);
+    const EXPECTED_MRX_SHA =
+      "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424";
+    const cacheMap = new Map<string, Response>([
+      [
+        modelUrl,
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { "X-Verified-Sha256": EXPECTED_MRX_SHA },
+        }),
+      ],
+    ]);
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const shaSpy = vi.fn(async () => EXPECTED_MRX_SHA);
+    const loadSession = vi.fn(async (_bytes, _opts) => ({
+      inputs: [{ name: "mag", dims: [1, 10, 10], type: "float32" as const }],
+      outputs: [{ name: "mask" }],
+      backend: "wasm" as const,
+      run: vi.fn(async () => ({})),
+      free: vi.fn(),
+    }));
+    const separateFn = vi.fn(async (audio: Float32Array[], opts) => {
+      await opts.session?.("mrx", opts);
+      return {
+        stems: {
+          dialogue: audio.map((c) => new Float32Array(c)),
+          effects: audio.map(() => new Float32Array(audio[0].length)),
+        },
+        sampleRate: 44100,
+        residual: audio.map(() => new Float32Array(audio[0].length)),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      separateFn: separateFn as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => false,
+      isCrossOriginIsolated: () => true,
+      getHardwareConcurrency: () => 8,
+      computeSha256: shaSpy,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "lr1",
+        channelData: [new Float32Array(500).fill(0.1)],
+        sampleRate: 44100,
+        model: "mrx",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(shaSpy).not.toHaveBeenCalled();
+    expect(loadSession).toHaveBeenCalledTimes(1);
+    const passedOpts = loadSession.mock.calls[0]?.[1] as {
+      threads?: number;
+      sessionOptions?: { graphOptimizationLevel?: string };
+    };
+    expect(passedOpts.threads).toBe(1);
+    expect(passedOpts.sessionOptions?.graphOptimizationLevel).toBe("disabled");
+    expect(sent.some((m) => m.type === "stage" && m.stage === "model_load_start")).toBe(true);
+    expect(sent.some((m) => m.type === "stage" && m.stage === "model_load_done")).toBe(true);
+    expect(resolveSafeWasmThreads(true, 8, true)).toBe(1);
+  });
 });

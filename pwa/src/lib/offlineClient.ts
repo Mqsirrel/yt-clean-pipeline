@@ -14,6 +14,13 @@ export interface OfflineChunkResult {
   backendUsed: "webgpu" | "wasm";
 }
 
+export interface OfflineStageEvent {
+  stage: string;
+  backend?: string;
+  threads?: number;
+  loadMs?: number;
+}
+
 class OfflineSeparatorClient {
   private worker: Worker | null = null;
   private counter = 0;
@@ -120,6 +127,8 @@ class OfflineSeparatorClient {
     sfxGain: number;
     loudnorm?: boolean;
     postCleanup?: boolean;
+    lowRam?: boolean;
+    onStage?: (info: OfflineStageEvent) => void;
     signal?: AbortSignal;
   }): Promise<OfflineChunkResult> {
     if (params.signal?.aborted) {
@@ -140,7 +149,14 @@ class OfflineSeparatorClient {
       const onMsg = (ev: MessageEvent) => {
         const d = ev.data;
         if (d?.id !== id) return;
-        if (d.type === "chunk_done") {
+        if (d.type === "stage") {
+          params.onStage?.({
+            stage: d.stage,
+            backend: d.backend,
+            threads: d.threads,
+            loadMs: d.loadMs,
+          });
+        } else if (d.type === "chunk_done") {
           cleanup();
           resolve({
             channelData: d.channelData,
@@ -176,6 +192,7 @@ class OfflineSeparatorClient {
           sfxGain: params.sfxGain,
           loudnorm: Boolean(params.loudnorm),
           postCleanup: params.postCleanup ?? true,
+          lowRam: params.lowRam,
           baseUrl: this.getBaseUrl(),
         },
         transfers
@@ -190,6 +207,8 @@ class OfflineSeparatorClient {
     preset: "speech_sfx" | "speech_only";
     sfxGain: number;
     loudnorm: boolean;
+    lowRam?: boolean;
+    onStage?: (info: OfflineStageEvent) => void;
     onProgress?: (pct: number, detail: string) => void;
     signal?: AbortSignal;
   }): Promise<OfflineSeparateResult> {
@@ -211,7 +230,14 @@ class OfflineSeparatorClient {
       const onMsg = (ev: MessageEvent) => {
         const d = ev.data;
         if (d?.id !== id) return;
-        if (d.type === "progress") {
+        if (d.type === "stage") {
+          params.onStage?.({
+            stage: d.stage,
+            backend: d.backend,
+            threads: d.threads,
+            loadMs: d.loadMs,
+          });
+        } else if (d.type === "progress") {
           params.onProgress?.(d.pct, d.detail);
         } else if (d.type === "done") {
           cleanup();
@@ -250,6 +276,7 @@ class OfflineSeparatorClient {
           preset: params.preset,
           sfxGain: params.sfxGain,
           loudnorm: params.loudnorm,
+          lowRam: params.lowRam,
           baseUrl: this.getBaseUrl(),
         },
         transfers

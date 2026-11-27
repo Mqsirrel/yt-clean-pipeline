@@ -138,6 +138,26 @@ export interface Messages {
   restoreVoiceDesc: string;
   summaryDualTrack: string;
   safeLowRamNotice: string;
+  diagTitle: string;
+  diagShareCopy: string;
+  diagCopied: string;
+  diagShared: string;
+  diagClear: string;
+  diagCleared: string;
+  diagPrivacyNote: string;
+  notifSectionLabel: string;
+  notifEnabled: string;
+  notifBlocked: string;
+  notifEnableBtn: string;
+  notifHint: string;
+  notifDoneTitle: string;
+  notifDoneBody: string;
+  activeKeepOpenHint: string;
+  activeCloudLeaveHint: string;
+  pendingCloudTitle: string;
+  pendingCloudDesc: string;
+  pendingCloudResumeBtn: string;
+  pendingCloudDismissBtn: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -264,6 +284,26 @@ export const MESSAGES: Record<Language, Messages> = {
     restoreVoiceDesc: "Cloud MossFormer2 voice polish",
     summaryDualTrack: "Dual track",
     safeLowRamNotice: "Previous run hit device memory limits — Ultra-Low-RAM mode enabled automatically.",
+    diagTitle: "Diagnostics & feedback",
+    diagShareCopy: "Share / Copy debug logs",
+    diagCopied: "Logs copied!",
+    diagShared: "Logs ready to share!",
+    diagClear: "Clear",
+    diagCleared: "Cleared",
+    diagPrivacyNote: "Device & timing info only — no filenames or tokens.",
+    notifSectionLabel: "Completion alerts",
+    notifEnabled: "Enabled",
+    notifBlocked: "Blocked in browser settings",
+    notifEnableBtn: "Enable",
+    notifHint: "iOS suspends on-device processing if you leave the app; Cloud Boost can finish while away.",
+    notifDoneTitle: "YT Clean finished",
+    notifDoneBody: "Your clean video is ready to save.",
+    activeKeepOpenHint: "Keep this screen open until finished.",
+    activeCloudLeaveHint: "Cloud Boost running — safe to leave and come back.",
+    pendingCloudTitle: "Unfinished Cloud Boost job found",
+    pendingCloudDesc: "Tap Resume to check status and download your clean file.",
+    pendingCloudResumeBtn: "Resume & Download",
+    pendingCloudDismissBtn: "Dismiss",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -388,5 +428,25 @@ export const MESSAGES: Record<Language, Messages> = {
     restoreVoiceDesc: "تنقية الصوت بالسحابة (MossFormer2)",
     summaryDualTrack: "مساران",
     safeLowRamNotice: "توقف التشغيل السابق بسبب الذاكرة — تم تفعيل وضع الذاكرة المنخفضة تلقائيًا.",
+    diagTitle: "سجل التشخيص والأخطاء",
+    diagShareCopy: "مشاركة / نسخ سجل التشخيص",
+    diagCopied: "تم نسخ السجل!",
+    diagShared: "تم تجهيز السجل للمشاركة!",
+    diagClear: "مسح",
+    diagCleared: "تم المسح",
+    diagPrivacyNote: "بيانات الجهاز والتوقيت فقط — بدون أسماء ملفات أو رموز.",
+    notifSectionLabel: "تنبيهات الانتهاء",
+    notifEnabled: "مفعّلة",
+    notifBlocked: "مرفوضة من إعدادات المتصفح",
+    notifEnableBtn: "تفعيل",
+    notifHint: "يُجمّد iOS المعالجة المحلية عند الخروج من التطبيق؛ المعالجة السحابية تستمر وتعود لإكمالها.",
+    notifDoneTitle: "اكتملت إزالة الموسيقى",
+    notifDoneBody: "الملف النظيف جاهز للحفظ.",
+    activeKeepOpenHint: "أبقِ الشاشة مفتوحة حتى تنتهي المعالجة.",
+    activeCloudLeaveHint: "المعالجة السحابية جارية — يمكنك الخروج والعودة لاحقًا.",
+    pendingCloudTitle: "توجد مهمة سحابية سابقة",
+    pendingCloudDesc: "اضغط استئناف لتحميل النتيجة النظيفة.",
+    pendingCloudResumeBtn: "استئناف وتحميل النتيجة",
+    pendingCloudDismissBtn: "تجاهل",
   },
 };

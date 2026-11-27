@@ -5,6 +5,7 @@ import {
   spliceCrossfadeChunk,
   type StreamingGainState,
 } from "./audioMath.ts";
+import { isMobileOrIos } from "./media.ts";
 import { offlineClient } from "./offlineClient.ts";
 
 export type LiveCleanStatus = "idle" | "buffering" | "playing" | "paused" | "error";
@@ -390,6 +391,7 @@ export class LiveCleanEngine {
           sfxGain: this.sfxGain,
           loudnorm: false,
           postCleanup: true,
+          lowRam: isMobileOrIos(),
           signal: abort.signal,
         });
 

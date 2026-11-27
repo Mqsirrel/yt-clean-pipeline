@@ -189,6 +189,20 @@ export function humanizeStageDetail(
     };
   }
 
+  if (lower.includes("loading ai engine") || lower.includes("loading engine")) {
+    return {
+      step: 2,
+      label: isAr ? "تحميل محرك العزل…" : "Loading AI engine…",
+    };
+  }
+
+  if (lower.includes("resuming cloud")) {
+    return {
+      step: 2,
+      label: isAr ? "استئناف المعالجة السحابية…" : "Resuming cloud job…",
+    };
+  }
+
   if (lower.includes("upload") || lower.includes("waking") || lower.includes("sending audio")) {
     return {
       step: 2,
@@ -274,8 +288,8 @@ export function humanizeErrorMessage(err: unknown, lang: Language = "en"): strin
   }
   if (lower.includes("webcodecs") || lower.includes("aac/opus")) {
     return isAr
-      ? "المتصفح لم يدعم حفظ الصوت داخل الفيديو. جرّب ملف MP4 أو MOV قياسي."
-      : "Browser could not encode audio to MP4. Try a standard MP4 or MOV file.";
+      ? "هذا المتصفح لا يدعم ترميز الصوت للفيديو محليًا (يتطلب Safari 26+ على iPhone أو التسريع السحابي)."
+      : "This browser lacks WebCodecs MP4 audio encoding (needs Safari 26+ on iPhone or Cloud Boost).";
   }
   if (lower.includes("failed to fetch") || lower.includes("networkerror")) {
     return isAr

@@ -16,7 +16,18 @@ import {
   spliceCrossfadeChunk,
 } from "../audioMath.ts";
 import { remuxWithCleanM4a } from "../media.ts";
-import { normalizeSpaceUrl, separateOnHFSpace } from "../hfSpace.ts";
+import {
+  clearDiagLogs,
+  formatDiagnosticReport,
+  getDiagEntries,
+  logDiag,
+} from "../diagnostics.ts";
+import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "../hfSpace.ts";
+import {
+  clearPendingCloudJob,
+  loadPendingCloudJob,
+  savePendingCloudJob,
+} from "../pendingCloudJob.ts";
 import {
   SFX_GAIN_MAP,
   formatEngineDisplay,
@@ -573,5 +584,158 @@ describe("streaming audioMath & dual-track / HF upgrades", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+}
+
+describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete (globalThis as { localStorage?: Storage }).localStorage;
+  });
+
+  it("caps diagnostic logs, strips filename/token keys, and redacts inline hf tokens", () => {
+    const ls = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = ls;
+    clearDiagLogs();
+
+    for (let i = 0; i < 140; i++) {
+      logDiag("chunk_progress", {
+        idx: i,
+        fileName: "secret_video.mp4",
+        hfToken: "hf_secret_abc",
+        note: "Bearer hf_inline_token_123456 ok",
+      });
+    }
+
+    const entries = getDiagEntries();
+    expect(entries.length).toBeLessThanOrEqual(120);
+    expect(entries.at(-1)?.data?.idx).toBe(139);
+    expect(entries.at(-1)?.data?.fileName).toBeUndefined();
+    expect(entries.at(-1)?.data?.hfToken).toBeUndefined();
+
+    const report = formatDiagnosticReport({ lastError: "Failed with hf_leakedToken99" });
+    expect(report).not.toContain("secret_video.mp4");
+    expect(report).not.toContain("hf_secret_abc");
+    expect(report).not.toContain("hf_inline_token_123456");
+    expect(report).not.toContain("hf_leakedToken99");
+    expect(report).toContain("hf_[REDACTED]");
+  });
+
+  it("saves, expires, and clears pendingCloudJob in localStorage", async () => {
+    const ls = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = ls;
+
+    savePendingCloudJob({
+      eventId: "ev_123",
+      spaceUrl: "https://user-space.hf.space",
+      title: "clip",
+      filename: "clip.mp4",
+      mimeType: "video/mp4",
+      hasVideo: true,
+      durationSec: 42,
+      preset: "speech_sfx",
+      dualTrack: false,
+      opfsFileName: null,
+      createdAt: 1000,
+    });
+
+    expect(loadPendingCloudJob(2000)?.eventId).toBe("ev_123");
+    expect(loadPendingCloudJob(1000 + 61 * 60 * 1000)).toBeNull();
+
+    savePendingCloudJob({
+      eventId: "ev_456",
+      spaceUrl: "https://user-space.hf.space",
+      title: "clip2",
+      filename: "clip2.mp4",
+      mimeType: "video/mp4",
+      hasVideo: false,
+      durationSec: 12,
+      preset: "speech_only",
+      dualTrack: false,
+      opfsFileName: null,
+      createdAt: Date.now(),
+    });
+    await clearPendingCloudJob();
+    expect(loadPendingCloudJob()).toBeNull();
+  });
+
+  it("emits onEventId during separateOnHFSpace and resumes cleanly via resumeHFSpaceJob", async () => {
+    const encoder = new TextEncoder();
+    const ssePayload = `event: complete\ndata: ${JSON.stringify([
+      { url: "/gradio_api/file=/tmp/resumed/clean.m4a" },
+      JSON.stringify({ model_used: "BandIt Plus", gpu_name: "NVIDIA H200", elapsed_sec: 1.9 }),
+    ])}\n\n`;
+
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(["/tmp/in.m4a"]), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ event_id: "ev_resume_1" }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(ssePayload));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(new Uint8Array([9, 8, 7]), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(encoder.encode(ssePayload));
+              c.close();
+            },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(new Uint8Array([5, 4, 3]), { status: 200 }));
+
+    let capturedEventId = "";
+    const res1 = await separateOnHFSpace({
+      spaceUrl: "user/space",
+      hfToken: "hf_tok",
+      audioBlob: new Blob([new Uint8Array([1])]),
+      filename: "a.m4a",
+      preset: "speech_sfx",
+      sfxGain: 1,
+      loudnorm: true,
+      onEventId: (id) => {
+        capturedEventId = id;
+      },
+    });
+    expect(capturedEventId).toBe("ev_resume_1");
+    expect(res1.cleanBlob.size).toBe(3);
+
+    const res2 = await resumeHFSpaceJob({
+      spaceUrl: "https://user-space.hf.space",
+      hfToken: "hf_tok",
+      eventId: capturedEventId,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(res2.modelUsed).toBe("BandIt Plus");
+    expect(await res2.cleanBlob.arrayBuffer()).toEqual(new Uint8Array([5, 4, 3]).buffer);
   });
 });

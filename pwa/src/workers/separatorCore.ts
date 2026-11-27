@@ -15,6 +15,13 @@ export interface CacheCheckResult {
   webgpu: boolean;
 }
 
+export interface StageEventInfo {
+  stage: "model_load_start" | "model_load_done";
+  backend: "webgpu" | "wasm";
+  threads: number;
+  loadMs?: number;
+}
+
 export type WorkerRequest =
   | { type: "check_cache" }
   | { type: "prefetch"; model: OfflineModelId }
@@ -29,6 +36,7 @@ export type WorkerRequest =
       sfxGain: number;
       loudnorm: boolean;
       postCleanup?: boolean;
+      lowRam?: boolean;
       baseUrl: string;
     }
   | {
@@ -40,6 +48,7 @@ export type WorkerRequest =
       preset: "speech_sfx" | "speech_only";
       sfxGain: number;
       loudnorm: boolean;
+      lowRam?: boolean;
       baseUrl: string;
     };
 
@@ -75,14 +84,25 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 export function resolveSafeWasmThreads(
   crossOriginIsolated: boolean,
-  hardwareConcurrency: number
+  hardwareConcurrency: number,
+  lowRam = false
 ): number {
-  if (!crossOriginIsolated) return 1;
+  if (lowRam || !crossOriginIsolated) return 1;
   const cores =
     Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0
       ? hardwareConcurrency
       : 2;
   return Math.min(4, Math.max(1, Math.floor(cores / 2)));
+}
+
+export function defaultIsLowRamDevice(): boolean {
+  const nav = globalThis.navigator as
+    | (Navigator & { maxTouchPoints?: number })
+    | undefined;
+  if (!nav?.userAgent) return false;
+  if (/iPad|iPhone|iPod|Android/i.test(nav.userAgent)) return true;
+  if (/Macintosh/i.test(nav.userAgent) && (nav.maxTouchPoints ?? 0) > 1) return true;
+  return false;
 }
 
 export function getHostedModelUrl(model: OfflineModelId): string {
@@ -98,8 +118,13 @@ export function getSameOriginModelUrl(model: OfflineModelId, baseUrl: string): s
 }
 
 async function defaultComputeSha256(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  const buffer =
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+      ? bytes.buffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const digest = await crypto.subtle.digest("SHA-256", buffer as ArrayBuffer);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -264,7 +289,28 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       const hitKey = hitSame ? sameOriginUrl : hostedUrl;
       if (hit) {
         const bytes = new Uint8Array(await hit.arrayBuffer());
-        if (!expectedSha || (await computeSha256(bytes)) === expectedSha) {
+        const verifiedHeader = hit.headers.get("X-Verified-Sha256");
+        if (!expectedSha || verifiedHeader === expectedSha) {
+          return bytes;
+        }
+        if ((await computeSha256(bytes)) === expectedSha) {
+          const stampedBlob = new Blob([bytes.buffer as ArrayBuffer], {
+            type: "application/octet-stream",
+          });
+          await store
+            .put(
+              hitKey,
+              new Response(stampedBlob, {
+                status: 200,
+                statusText: "OK",
+                headers: {
+                  "Content-Type": "application/octet-stream",
+                  "Content-Length": String(stampedBlob.size),
+                  "X-Verified-Sha256": expectedSha,
+                },
+              })
+            )
+            .catch(() => {});
           return bytes;
         }
         await store.delete(hitKey).catch(() => {});
@@ -315,16 +361,20 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       const blob = new Blob([bytes.buffer as ArrayBuffer], {
         type: "application/octet-stream",
       });
+      const headers: Record<string, string> = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(blob.size),
+      };
+      if (expectedSha) {
+        headers["X-Verified-Sha256"] = expectedSha;
+      }
       await store
         .put(
           sameOriginUrl,
           new Response(blob, {
             status: 200,
             statusText: "OK",
-            headers: {
-              "Content-Type": "application/octet-stream",
-              "Content-Length": String(blob.size),
-            },
+            headers,
           })
         )
         .catch(() => {});
@@ -352,9 +402,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
   async function getOrCreateRealSession(
     model: OfflineModelId,
     device: "webgpu" | "wasm",
-    baseUrl: string
+    baseUrl: string,
+    lowRam = false,
+    onStage?: (info: StageEventInfo) => void
   ): Promise<OrtSession> {
-    const key = `${model}:${device}:${baseUrl}`;
+    const key = `${model}:${device}:${lowRam ? "lr" : "std"}:${baseUrl}`;
     if (activeSession?.key === key) {
       return activeSession.real;
     }
@@ -371,8 +423,18 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
     const desiredThreads = resolveSafeWasmThreads(
       isCrossOriginIsolated(),
-      getHardwareConcurrency()
+      getHardwareConcurrency(),
+      lowRam
     );
+    let actualThreads = desiredThreads;
+    onStage?.({ stage: "model_load_start", backend: device, threads: desiredThreads });
+    const tLoad = performance.now();
+
+    const sessionOptions = {
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+      graphOptimizationLevel: "disabled",
+    };
 
     try {
       const modelBytes = await fetchModelBytesSafe(model, baseUrl);
@@ -381,21 +443,28 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         real = await loadSession(modelBytes, {
           backend: device,
           threads: desiredThreads,
-          sessionOptions: { enableCpuMemArena: false, enableMemPattern: false },
+          sessionOptions,
           wasmPaths,
         });
       } catch (firstErr) {
         if (desiredThreads > 1 && device === "wasm") {
+          actualThreads = 1;
           real = await loadSession(modelBytes, {
             backend: "wasm",
             threads: 1,
-            sessionOptions: { enableCpuMemArena: false, enableMemPattern: false },
+            sessionOptions,
             wasmPaths,
           });
         } else {
           throw firstErr;
         }
       }
+      onStage?.({
+        stage: "model_load_done",
+        backend: device,
+        threads: actualThreads,
+        loadMs: Math.round(performance.now() - tLoad),
+      });
       activeSession = { key, real, revokeBlob };
       return real;
     } catch (err) {
@@ -413,12 +482,20 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     sfxGain: number;
     loudnorm: boolean;
     postCleanup: boolean;
+    lowRam: boolean;
     baseUrl: string;
+    onStage?: (info: StageEventInfo) => void;
     onChunkProgress?: (chunk: number, totalChunks: number) => void;
   }): Promise<Float32Array[]> {
     // Fast fused Float32 MRX path with direct ort.Tensor.dispose()
     if (params.model === "mrx" && !customSeparateFn) {
-      const session = await getOrCreateRealSession("mrx", params.device, params.baseUrl);
+      const session = await getOrCreateRealSession(
+        "mrx",
+        params.device,
+        params.baseUrl,
+        params.lowRam,
+        params.onStage
+      );
       const fused = await separateMrxChunkFused(params.sliceData, {
         session,
         preset: params.preset,
@@ -446,7 +523,13 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       weights: `${params.baseUrl}models/`,
       session: async () =>
         wrapSeparateSession(
-          await getOrCreateRealSession(params.model, params.device, params.baseUrl)
+          await getOrCreateRealSession(
+            params.model,
+            params.device,
+            params.baseUrl,
+            params.lowRam,
+            params.onStage
+          )
         ),
       progress: params.onChunkProgress
         ? ({ chunk, totalChunks }) => params.onChunkProgress?.(chunk, totalChunks)
@@ -558,6 +641,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       if (msg.type === "separate_chunk") {
         const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
+        const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const reportStage = (info: StageEventInfo) => {
+          post({ type: "stage", id: msg.id, ...info });
+        };
 
         let finalChannels: Float32Array[];
         try {
@@ -570,7 +657,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             sfxGain: msg.sfxGain,
             loudnorm: msg.loudnorm,
             postCleanup: msg.postCleanup ?? true,
+            lowRam: effectiveLowRam,
             baseUrl: msg.baseUrl,
+            onStage: reportStage,
           });
         } catch (err) {
           if (backendUsed === "webgpu") {
@@ -584,7 +673,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               sfxGain: msg.sfxGain,
               loudnorm: msg.loudnorm,
               postCleanup: msg.postCleanup ?? true,
+              lowRam: effectiveLowRam,
               baseUrl: msg.baseUrl,
+              onStage: reportStage,
             });
           } else {
             throw err;
@@ -609,6 +700,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         const t0 = performance.now();
         const useWebGpu = msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
+        const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const reportStage = (info: StageEventInfo) => {
+          post({ type: "stage", id: msg.id, ...info });
+        };
 
         const separateWindowWithFallback = async (
           sliceData: Float32Array[],
@@ -639,7 +734,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               sfxGain: msg.sfxGain,
               loudnorm: applyLoudnorm,
               postCleanup: true,
+              lowRam: effectiveLowRam,
               baseUrl: msg.baseUrl,
+              onStage: reportStage,
               onChunkProgress: reportChunk,
             });
           } catch (err) {
@@ -660,7 +757,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                 sfxGain: msg.sfxGain,
                 loudnorm: applyLoudnorm,
                 postCleanup: true,
+                lowRam: effectiveLowRam,
                 baseUrl: msg.baseUrl,
+                onStage: reportStage,
                 onChunkProgress: reportChunk,
               });
             }
