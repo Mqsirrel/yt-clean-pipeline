@@ -41,7 +41,13 @@ import {
   shareOrCopyDiagnosticReport,
 } from "./lib/diagnostics.ts";
 import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "./lib/hfSpace.ts";
-import { notifyJobFinished } from "./lib/notifications.ts";
+import {
+  clearLocalCheckpoint,
+  loadLocalCheckpoint,
+  readCheckpointOriginalFile,
+  type LocalCheckpoint,
+} from "./lib/localCheckpoint.ts";
+import { ensurePushToken, notifyJobFinished } from "./lib/notifications.ts";
 import {
   clearPendingCloudJob,
   loadPendingCloudJob,
@@ -76,10 +82,13 @@ import {
   type OfflineLibraryItem,
 } from "./lib/offlineLibrary.ts";
 import {
+  LS_INFLIGHT_SEP,
+  LS_SAFE_LOW_RAM,
   SFX_GAIN_MAP,
   humanizeErrorMessage,
   humanizeStageDetail,
   resolveProcessingPlan,
+  resolveSafeLowRamBootState,
   type AudioPreset,
   type ProcessingPreference,
   type QualityPreference,
@@ -97,8 +106,6 @@ const LS_SFX_LEVEL = "ytclean_sfx_level";
 const LS_LOUDNORM = "ytclean_loudnorm";
 const LS_DUAL_TRACK = "ytclean_dual_track";
 const LS_RESTORE_VOICE = "ytclean_restore_voice";
-const LS_INFLIGHT_SEP = "ytclean_inflight_sep";
-const LS_SAFE_LOW_RAM = "ytclean_safe_low_ram";
 
 function readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -158,26 +165,9 @@ export default function App() {
       return false;
     }
   });
-  const [safeLowRam, setSafeLowRam] = useState<boolean>(() => {
-    try {
-      const crashed = localStorage.getItem(LS_INFLIGHT_SEP) === "1";
-      if (crashed) {
-        localStorage.removeItem(LS_INFLIGHT_SEP);
-        localStorage.setItem(LS_SAFE_LOW_RAM, "1");
-        return true;
-      }
-      return localStorage.getItem(LS_SAFE_LOW_RAM) === "1";
-    } catch {
-      return false;
-    }
-  });
-  const [safeLowRamNotice, setSafeLowRamNotice] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(LS_SAFE_LOW_RAM) === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [initialBootRam] = useState(() => resolveSafeLowRamBootState());
+  const [safeLowRam, setSafeLowRam] = useState<boolean>(initialBootRam.safeLowRam);
+  const [safeLowRamNotice, setSafeLowRamNotice] = useState<boolean>(initialBootRam.showNotice);
   const [liveWatchOpen, setLiveWatchOpen] = useState(false);
   const [themePref, setThemePref] = useState<ThemePreference>(() =>
     readEnum(LS_THEME, ["light", "dark", "system"], "light")
@@ -238,12 +228,16 @@ export default function App() {
   const [pendingCloudJob, setPendingCloudJob] = useState<PendingCloudJob | null>(() =>
     loadPendingCloudJob()
   );
+  const [pendingLocalCkpt, setPendingLocalCkpt] = useState<LocalCheckpoint | null>(() =>
+    loadLocalCheckpoint()
+  );
   const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const processingRef = useRef(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const resumeCloudRef = useRef<(() => Promise<void>) | null>(null);
 
   const refreshLibrary = useCallback(async () => {
     const items = await listLibraryItems().catch(() => [] as OfflineLibraryItem[]);
@@ -292,6 +286,7 @@ export default function App() {
       if (document.visibilityState !== "visible") return;
       if (!processingRef.current) {
         setPendingCloudJob(loadPendingCloudJob());
+        setPendingLocalCkpt(loadLocalCheckpoint());
         return;
       }
       const navWithWake = navigator as Navigator & {
@@ -323,6 +318,18 @@ export default function App() {
       else if (res === "copied") setDiagNotice(t.diagCopied);
     });
   };
+
+  const handleResetSafeLowRam = useCallback(() => {
+    try {
+      localStorage.removeItem(LS_SAFE_LOW_RAM);
+      localStorage.removeItem(LS_INFLIGHT_SEP);
+    } catch {
+      // Ignore storage errors
+    }
+    setSafeLowRam(false);
+    setSafeLowRamNotice(false);
+    logDiag("low_ram_reset");
+  }, []);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -420,6 +427,7 @@ export default function App() {
   const handleSelectFile = async (file: File) => {
     if (processing || inspectingFile || previewLoading) return;
     setErrorMsg(null);
+    setSafeLowRamNotice(false);
     setCloudErrorCanRetryLocal(false);
     setFallbackNotice(null);
     setPreviewAudio(null);
@@ -454,6 +462,7 @@ export default function App() {
   const handleQuickPreview = async () => {
     if (!stagedClip || processing || previewLoading) return;
     setErrorMsg(null);
+    setSafeLowRamNotice(false);
     setPreviewLoading(true);
     setPreviewMode("clean");
     try {
@@ -601,6 +610,7 @@ export default function App() {
     }
 
     setErrorMsg(null);
+    setSafeLowRamNotice(false);
     setCloudErrorCanRetryLocal(false);
     setFallbackNotice(null);
     setProcessing(true);
@@ -641,6 +651,8 @@ export default function App() {
       setStageDetail(
         cacheStatus[modelToUse] ? "Reading audio…" : "Downloading engine (once)…"
       );
+      await clearLocalCheckpoint().catch(() => {});
+      setPendingLocalCkpt(null);
       try {
         localStorage.setItem(LS_INFLIGHT_SEP, "1");
       } catch {
@@ -655,6 +667,7 @@ export default function App() {
         loudnorm,
         dualTrack,
         safeLowRam,
+        enableCheckpoint: true,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -672,6 +685,10 @@ export default function App() {
       const opfsStagePromise = info.hasVideo
         ? stageOriginalFileInOpfs(file).catch(() => null)
         : Promise.resolve(null);
+      const pushTokenPromise = ensurePushToken(
+        new URL("./", window.location.href).href,
+        lang
+      ).catch(() => null);
 
       const extracted = await extractCompressedAudio(file, (pct, detail) => {
         setProgressPct(pct);
@@ -682,6 +699,7 @@ export default function App() {
         throw new Error("Cancelled");
       }
 
+      const pushToken = (await pushTokenPromise) || undefined;
       const hfRes = await separateOnHFSpace({
         spaceUrl: hfSpaceUrl,
         hfToken,
@@ -691,6 +709,7 @@ export default function App() {
         sfxGain,
         loudnorm,
         restoreVoice: hasCloudBoost && restoreVoice,
+        pushToken,
         onEventId: (eventId) => {
           const baseJob: PendingCloudJob = {
             eventId,
@@ -805,6 +824,7 @@ export default function App() {
       if (!(err instanceof Error && err.message === "Cancelled")) {
         logDiag("job_error", { msg: err instanceof Error ? err.message : String(err) });
         setErrorMsg(humanizeErrorMessage(err, lang));
+        setPendingLocalCkpt(loadLocalCheckpoint());
       } else {
         logDiag("job_cancelled");
       }
@@ -817,8 +837,111 @@ export default function App() {
       abortRef.current = null;
       setProcessing(false);
       setActiveTarget(null);
+      setPendingLocalCkpt(loadLocalCheckpoint());
       await wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
+    }
+  };
+
+  const handleResumeLocalCheckpoint = async () => {
+    if (!pendingLocalCkpt || processing) return;
+    const ckpt = pendingLocalCkpt;
+    setErrorMsg(null);
+    setSafeLowRamNotice(false);
+    setCloudErrorCanRetryLocal(false);
+    setFallbackNotice(null);
+    setProcessing(true);
+    const pctInit =
+      ckpt.durationSec > 0
+        ? Math.min(86, Math.max(18, Math.round(18 + (ckpt.resumeFromSec / ckpt.durationSec) * 70)))
+        : 25;
+    setProgressPct(pctInit);
+    setElapsedLive(0);
+    setStageDetail("Reading audio…");
+    setActiveTarget("device");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const t0 = performance.now();
+
+    try {
+      const origFile = await readCheckpointOriginalFile(ckpt);
+      if (!origFile) {
+        await clearLocalCheckpoint(ckpt);
+        setPendingLocalCkpt(null);
+        throw new Error("Original media for resume is no longer in offline storage.");
+      }
+
+      try {
+        localStorage.setItem(LS_INFLIGHT_SEP, "1");
+      } catch {
+        // Ignore
+      }
+
+      const remuxed = await streamSeparateAndRemux({
+        file: origFile,
+        baseName: ckpt.title,
+        model: "mrx",
+        preset: ckpt.preset,
+        sfxGain: ckpt.sfxGain,
+        loudnorm: ckpt.loudnorm,
+        dualTrack: ckpt.dualTrack,
+        safeLowRam,
+        enableCheckpoint: true,
+        resumeCheckpoint: ckpt,
+        onProgress: (pct, detail) => {
+          setProgressPct(pct);
+          setStageDetail(detail);
+        },
+        signal: controller.signal,
+      });
+
+      const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const newItem: OfflineLibraryItem = {
+        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
+        title: ckpt.title,
+        filename: remuxed.filename,
+        mimeType: remuxed.mimeType,
+        hasVideo: remuxed.hasVideo,
+        sizeBytes: remuxed.blob.size,
+        durationSec: remuxed.durationSec,
+        engine: "On-device",
+        preset: ckpt.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
+        elapsedSec,
+        createdAt: new Date().toISOString(),
+        blob: remuxed.blob,
+      };
+      await saveLibraryItem(newItem);
+      await remuxed.cleanupTemp?.();
+      try {
+        localStorage.removeItem(LS_SAFE_LOW_RAM);
+      } catch {
+        // Ignore
+      }
+      setSafeLowRam(false);
+      setSafeLowRamNotice(false);
+      setPendingLocalCkpt(null);
+      await refreshLibrary();
+      setProgressPct(100);
+      setStageDetail("Done!");
+      setPlayingItem(newItem);
+      logDiag("ckpt_resume_done", { elapsedSec });
+      void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
+    } catch (err) {
+      if (!(err instanceof Error && err.message === "Cancelled")) {
+        logDiag("ckpt_resume_error", { msg: err instanceof Error ? err.message : String(err) });
+        setErrorMsg(humanizeErrorMessage(err, lang));
+      }
+    } finally {
+      try {
+        localStorage.removeItem(LS_INFLIGHT_SEP);
+      } catch {
+        // Ignore
+      }
+      abortRef.current = null;
+      setProcessing(false);
+      setActiveTarget(null);
+      setPendingLocalCkpt(loadLocalCheckpoint());
     }
   };
 
@@ -826,6 +949,7 @@ export default function App() {
     if (!pendingCloudJob || processing) return;
     const job = pendingCloudJob;
     setErrorMsg(null);
+    setSafeLowRamNotice(false);
     setCloudErrorCanRetryLocal(false);
     setFallbackNotice(null);
     setProcessing(true);
@@ -909,6 +1033,31 @@ export default function App() {
       setActiveTarget(null);
     }
   };
+
+  resumeCloudRef.current = handleResumeCloudJob;
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("resumeCloud") === "1") {
+      params.delete("resumeCloud");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+      if (loadPendingCloudJob() && !processingRef.current) {
+        void resumeCloudRef.current?.();
+      }
+    }
+
+    if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+      const onSwMessage = (ev: MessageEvent) => {
+        if (ev.data?.type === "resume_cloud_job" && loadPendingCloudJob() && !processingRef.current) {
+          void resumeCloudRef.current?.();
+        }
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+      return () => navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    }
+  }, []);
 
   const anyOfflineCached = cacheStatus.mrx || cacheStatus.tiger;
   const stageInfo = humanizeStageDetail(stageDetail, progressPct, lang);
@@ -1060,7 +1209,7 @@ export default function App() {
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={handleShareDiag}
@@ -1069,11 +1218,79 @@ export default function App() {
                   <Bug className="h-3 w-3 text-[var(--accent)]" />
                   <span>{t.diagShareCopy}</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleResetSafeLowRam}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>{t.safeLowRamResetBtn}</span>
+                </button>
                 {diagNotice && (
                   <span className="text-[11px] font-medium text-[var(--sage-ink)]">
                     {diagNotice}
                   </span>
                 )}
+              </div>
+            </div>
+          )}
+
+          {pendingLocalCkpt && !processing && (
+            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3.5 py-3 text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="font-semibold text-[var(--ink-primary)]">
+                    {t.pendingLocalTitle(
+                      pendingLocalCkpt.durationSec > 0
+                        ? Math.min(
+                            99,
+                            Math.max(
+                              1,
+                              Math.round(
+                                (pendingLocalCkpt.resumeFromSec /
+                                  pendingLocalCkpt.durationSec) *
+                                  100
+                              )
+                            )
+                          )
+                        : 50
+                    )}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
+                    {t.pendingLocalDesc}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearLocalCheckpoint(pendingLocalCkpt);
+                    setPendingLocalCkpt(null);
+                  }}
+                  aria-label={t.pendingCloudDismissBtn}
+                  className="shrink-0 rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleResumeLocalCheckpoint()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>{t.pendingLocalResumeBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearLocalCheckpoint(pendingLocalCkpt);
+                    setPendingLocalCkpt(null);
+                  }}
+                  className="inline-flex min-h-[36px] items-center rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-hover)]"
+                >
+                  {t.pendingCloudDismissBtn}
+                </button>
               </div>
             </div>
           )}
@@ -1730,6 +1947,8 @@ export default function App() {
             onChangeLang={setLang}
             isOnline={isOnline}
             lastError={errorMsg}
+            safeLowRam={safeLowRam}
+            onResetSafeLowRam={handleResetSafeLowRam}
           />
         )}
       </Suspense>

@@ -10,6 +10,7 @@ frontend/dist/
 pwa/node_modules/
 pwa/dist/
 pwa/public/ort/
+pwa/public/models/
 *.tsbuildinfo
 .env
 *.log

@@ -1,4 +1,5 @@
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+import mrxDqMeta from "../workers/mrxDqMeta.json";
 
 export const MODEL_CACHE_NAME = "audio-neural";
 export const PWA_CACHE_NAME = "ytclean-pwa-v1";
@@ -13,6 +14,14 @@ export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
   tiger:
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
 };
+
+export function getFastMrxUrl(baseUrl?: string): string {
+  const base =
+    baseUrl ??
+    (typeof window !== "undefined" ? new URL("./", window.location.href).href : "https://localhost/");
+  const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+  return `${normalizedBase}models/mrx/${mrxDqMeta.file}`;
+}
 
 export function getSameOriginModelUrl(model: OfflineModelId, baseUrl?: string): string {
   const base =
@@ -50,14 +59,15 @@ export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCh
   }
   try {
     const store = await caches.open(MODEL_CACHE_NAME);
-    const [mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+    const [mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+      store.match(getFastMrxUrl(baseUrl)),
       store.match(getSameOriginModelUrl("mrx", baseUrl)),
       store.match(OFFLINE_MODEL_URLS.mrx),
       store.match(getSameOriginModelUrl("tiger", baseUrl)),
       store.match(OFFLINE_MODEL_URLS.tiger),
     ]);
     return {
-      mrx: Boolean(mrxSame || mrxHosted),
+      mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
     };
@@ -214,19 +224,36 @@ export async function prefetchOfflineBundle(
   onProgress?.(2);
   const baseUrl = new URL("./", window.location.href).href;
   const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
+  const fastMrxUrl = model === "mrx" ? getFastMrxUrl(baseUrl) : null;
   const modelStore = await caches.open(MODEL_CACHE_NAME);
-  const existingModel = await modelStore.match(sameOriginUrl);
+  const existingModel =
+    (fastMrxUrl ? await modelStore.match(fastMrxUrl) : undefined) ||
+    (await modelStore.match(sameOriginUrl));
 
   if (!existingModel) {
-    let res = await fetch(sameOriginUrl, { mode: "same-origin", cache: "no-store" });
-    const ct = res.headers.get("content-type") || "";
-    // Fallback for local vite preview when Cloudflare Worker proxy isn't active
-    if (!res.ok || ct.includes("text/html")) {
-      res = await fetch(OFFLINE_MODEL_URLS[model], {
-        mode: "cors",
-        credentials: "omit",
-        cache: "no-store",
-      });
+    let targetKey = sameOriginUrl;
+    let res: Response | null = null;
+    if (fastMrxUrl) {
+      const fastRes = await fetch(fastMrxUrl, { mode: "same-origin", cache: "no-store" }).catch(
+        () => null
+      );
+      const fastCt = fastRes?.headers.get("content-type") || "";
+      if (fastRes && fastRes.ok && !fastCt.includes("text/html")) {
+        res = fastRes;
+        targetKey = fastMrxUrl;
+      }
+    }
+    if (!res) {
+      res = await fetch(sameOriginUrl, { mode: "same-origin", cache: "no-store" });
+      const ct = res.headers.get("content-type") || "";
+      // Fallback for local vite preview when Cloudflare Worker proxy isn't active
+      if (!res.ok || ct.includes("text/html")) {
+        res = await fetch(OFFLINE_MODEL_URLS[model], {
+          mode: "cors",
+          credentials: "omit",
+          cache: "no-store",
+        });
+      }
     }
     if (!res.ok) {
       throw new Error(`Model download failed (${res.status})`);
@@ -237,7 +264,7 @@ export async function prefetchOfflineBundle(
         onProgress?.(pct);
       }
     });
-    await putCleanResponseInCache(modelStore, sameOriginUrl, blob, "application/octet-stream");
+    await putCleanResponseInCache(modelStore, targetKey, blob, "application/octet-stream");
   }
   onProgress?.(74);
 

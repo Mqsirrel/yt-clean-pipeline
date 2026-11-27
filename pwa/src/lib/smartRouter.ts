@@ -15,6 +15,29 @@ export const SFX_GAIN_MAP: Record<SfxLevel, number> = {
 };
 
 export const LONG_CLIP_THRESHOLD_SEC = 90;
+export const LS_INFLIGHT_SEP = "ytclean_inflight_sep";
+export const LS_SAFE_LOW_RAM = "ytclean_safe_low_ram";
+
+export function resolveSafeLowRamBootState(
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">
+): { safeLowRam: boolean; showNotice: boolean } {
+  try {
+    const s = storage ?? globalThis.localStorage;
+    if (!s) return { safeLowRam: false, showNotice: false };
+    const crashed = s.getItem(LS_INFLIGHT_SEP) === "1";
+    if (crashed) {
+      s.removeItem(LS_INFLIGHT_SEP);
+      s.setItem(LS_SAFE_LOW_RAM, "1");
+      return { safeLowRam: true, showNotice: true };
+    }
+    return {
+      safeLowRam: s.getItem(LS_SAFE_LOW_RAM) === "1",
+      showNotice: false,
+    };
+  } catch {
+    return { safeLowRam: false, showNotice: false };
+  }
+}
 
 export interface RoutingPlan {
   target: "device" | "cloud";
@@ -109,7 +132,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   if (target === "cloud") {
     estimatedSec = Math.max(8, Math.round(durationSec * 0.08 + 8));
   } else if (offlineModel === "mrx") {
-    estimatedSec = Math.max(4, Math.round(durationSec * 0.35 + 3));
+    estimatedSec = Math.max(4, Math.round(durationSec * 0.28 + 3));
   } else if (cacheStatus.webgpu) {
     estimatedSec = Math.max(6, Math.round(durationSec * 0.5 + 4));
   } else {

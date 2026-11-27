@@ -9,6 +9,7 @@ export interface HFSeparateParams {
   sfxGain: number;
   loudnorm: boolean;
   restoreVoice?: boolean;
+  pushToken?: string;
   onEventId?: (eventId: string) => void;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
@@ -270,17 +271,19 @@ export async function separateOnHFSpace(
     throw new Error("HF Space upload did not return a temporary file path.");
   }
 
-  // 2) Enqueue ZeroGPU prediction (with legacy 4-arg fallback if Space wasn't redeployed yet)
+  // 2) Enqueue ZeroGPU prediction (with progressive fallback if Space wasn't redeployed yet)
   params.onProgress?.(32, "Waking ZeroGPU (H200 / Blackwell)...");
-  const submitCall = (includeRestoreVoice: boolean) => {
+  const submitCall = (argMode: "withPush" | "withRestore" | "base") => {
     const payload: unknown[] = [
       { path: serverPath, meta: { _type: "gradio.FileData" } },
       params.preset,
       params.sfxGain,
       params.loudnorm,
     ];
-    if (includeRestoreVoice) {
-      payload.push(true);
+    if (argMode === "withPush") {
+      payload.push(Boolean(params.restoreVoice), params.pushToken || "");
+    } else if (argMode === "withRestore") {
+      payload.push(Boolean(params.restoreVoice));
     }
     return fetch(`${baseUrl}/gradio_api/call/separate`, {
       method: "POST",
@@ -293,9 +296,17 @@ export async function separateOnHFSpace(
     });
   };
 
-  let callRes = await submitCall(Boolean(params.restoreVoice));
+  let callRes: Response;
+  if (params.pushToken) {
+    callRes = await submitCall("withPush");
+    if (!callRes.ok && (callRes.status === 400 || callRes.status === 422)) {
+      callRes = await submitCall(params.restoreVoice ? "withRestore" : "base");
+    }
+  } else {
+    callRes = await submitCall(params.restoreVoice ? "withRestore" : "base");
+  }
   if (!callRes.ok && params.restoreVoice && (callRes.status === 400 || callRes.status === 422)) {
-    callRes = await submitCall(false);
+    callRes = await submitCall("base");
   }
   if (!callRes.ok) {
     const errText = await callRes.text().catch(() => callRes.statusText);

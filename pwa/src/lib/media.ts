@@ -26,7 +26,17 @@ import {
   type StreamingGainState,
 } from "./audioMath.ts";
 import { logDiag } from "./diagnostics.ts";
+import {
+  clearLocalCheckpoint,
+  createLocalCheckpointWriter,
+  LOCAL_CKPT_MIN_DURATION_SEC,
+  replayCheckpointPcmToSource,
+  saveLocalCheckpoint,
+  type LocalCheckpoint,
+  type LocalCheckpointWriter,
+} from "./localCheckpoint.ts";
 import { offlineClient } from "./offlineClient.ts";
+import { stageOriginalFileInOpfs } from "./pendingCloudJob.ts";
 import type { OfflineModelId } from "../workers/separator.worker.ts";
 
 export function isMobileOrIos(): boolean {
@@ -75,6 +85,8 @@ export interface StreamSeparateRemuxParams {
   loudnorm: boolean;
   dualTrack?: boolean;
   safeLowRam?: boolean;
+  enableCheckpoint?: boolean;
+  resumeCheckpoint?: LocalCheckpoint;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
 }
@@ -689,6 +701,8 @@ export async function streamSeparateAndRemux(
     loudnorm,
     dualTrack = false,
     safeLowRam = false,
+    enableCheckpoint = false,
+    resumeCheckpoint,
     onProgress,
     signal,
   } = params;
@@ -792,7 +806,11 @@ export async function streamSeparateAndRemux(
     const monoThreshold = model === "mrx" ? FAST_MONO_THRESHOLD_SEC : LONG_MONO_THRESHOLD_SEC;
     const downmixMono =
       sourceChannels > 1 && (safeLowRam || info.durationSec > monoThreshold);
-    const outChannels = downmixMono ? 1 : Math.max(1, sourceChannels);
+    const outChannels = resumeCheckpoint
+      ? Math.max(1, resumeCheckpoint.outChannels)
+      : downmixMono
+        ? 1
+        : Math.max(1, sourceChannels);
 
     output = new Output({
       format: new Mp4OutputFormat({ fastStart: false }),
@@ -856,12 +874,13 @@ export async function streamSeparateAndRemux(
     const winCfg =
       model === "mrx"
         ? safeLowRam
-          ? { winSec: 1.5, ovSec: 0.25, yieldMs: 40 }
+          ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
           : isMobile
-            ? { winSec: 2.0, ovSec: 0.25, yieldMs: 25 }
-            : { winSec: STREAM_WINDOW_SEC, ovSec: STREAM_OVERLAP_SEC, yieldMs: 15 }
+            ? { winSec: 3.0, ovSec: 0.25, yieldMs: 8 }
+            : { winSec: STREAM_WINDOW_SEC, ovSec: 0.35, yieldMs: 5 }
         : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
 
+    const forceSingleThread = Boolean(safeLowRam);
     const windowFrames = Math.round(winCfg.winSec * TARGET_SEPARATION_SAMPLE_RATE);
     const overlapFrames = Math.round(winCfg.ovSec * TARGET_SEPARATION_SAMPLE_RATE);
     const stepFrames = Math.max(1, windowFrames - overlapFrames);
@@ -870,19 +889,116 @@ export async function streamSeparateAndRemux(
         ? Math.max(1, Math.round(info.durationSec * TARGET_SEPARATION_SAMPLE_RATE))
         : 0;
     const isShortClip =
-      totalExpectedFrames > 0 && totalExpectedFrames <= windowFrames + overlapFrames;
+      !resumeCheckpoint &&
+      totalExpectedFrames > 0 &&
+      totalExpectedFrames <= windowFrames + overlapFrames;
 
+    const useCheckpoint = Boolean(
+      (enableCheckpoint || resumeCheckpoint) &&
+        info.durationSec > LOCAL_CKPT_MIN_DURATION_SEC
+    );
+    const ckptId =
+      resumeCheckpoint?.id ??
+      `lc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const pcmOpfsFileName =
+      resumeCheckpoint?.pcmOpfsFileName ?? `ytclean_ckpt_${ckptId}.pcm`;
+    let origOpfsFileName: string | null = resumeCheckpoint?.origOpfsFileName ?? null;
+    const origStagePromise: Promise<string | null> =
+      useCheckpoint && !origOpfsFileName
+        ? stageOriginalFileInOpfs(file).catch(() => null)
+        : Promise.resolve(origOpfsFileName);
+    if (useCheckpoint && !origOpfsFileName) {
+      void origStagePromise.then((name) => {
+        if (name) origOpfsFileName = name;
+      });
+    }
+
+    let ckptWriter: LocalCheckpointWriter | null = null;
     const sink = new AudioBufferSink(audioTrack);
     const pendingChunks: Float32Array[][] = Array.from({ length: outChannels }, () => []);
     let pendingFrames = 0;
     let processedInputFrames = 0;
-    let emittedFrames = 0;
+    let emittedFrames = resumeCheckpoint?.emittedFrames ?? 0;
+    let resumeFromSec = resumeCheckpoint?.resumeFromSec ?? 0;
     let chunkCount = 0;
     const tailState: {
       raw: Float32Array[] | null;
       clean: Float32Array[] | null;
     } = { raw: null, clean: null };
     const gainState: StreamingGainState = { currentGain: 1 };
+
+    if (resumeCheckpoint && emittedFrames > 0) {
+      onProgress?.(11, "Reading audio…");
+      await replayCheckpointPcmToSource(
+        resumeCheckpoint.pcmOpfsFileName,
+        outChannels,
+        emittedFrames,
+        TARGET_SEPARATION_SAMPLE_RATE,
+        async (channels, sliceEndSec) => {
+          applyStreamingGainInPlace(
+            channels,
+            gainState,
+            loudnorm,
+            TARGET_SEPARATION_SAMPLE_RATE
+          );
+          await feedPcmInSlices(cleanAudioSource, channels, TARGET_SEPARATION_SAMPLE_RATE);
+          await Promise.all([
+            vPumper?.pumpUpTo(sliceEndSec + 2),
+            origAPumper?.pumpUpTo(sliceEndSec + 2),
+          ]);
+        }
+      );
+      processedInputFrames = Math.round(resumeFromSec * TARGET_SEPARATION_SAMPLE_RATE);
+      logDiag("ckpt_replayed", {
+        emittedFrames,
+        resumeFromSec: Number(resumeFromSec.toFixed(1)),
+      });
+    }
+
+    if (useCheckpoint) {
+      ckptWriter = await createLocalCheckpointWriter(
+        pcmOpfsFileName,
+        outChannels,
+        emittedFrames
+      );
+    }
+
+    let prevWrite: Promise<void> = Promise.resolve();
+    let writeError: unknown = null;
+    const enqueueWrite = async (fn: () => Promise<void>) => {
+      await prevWrite;
+      if (writeError) throw writeError;
+      prevWrite = fn().catch((err) => {
+        writeError = err;
+      });
+    };
+    const flushWrites = async () => {
+      await prevWrite;
+      if (writeError) throw writeError;
+    };
+
+    const persistCkptMeta = () => {
+      if (!ckptWriter) return;
+      saveLocalCheckpoint({
+        id: ckptId,
+        title: baseName,
+        filename: file.name,
+        mimeType: file.type || (info.hasVideo ? "video/mp4" : "audio/mp4"),
+        hasVideo: info.hasVideo,
+        durationSec: info.durationSec,
+        sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+        outChannels,
+        preset,
+        sfxGain,
+        loudnorm,
+        dualTrack,
+        origOpfsFileName,
+        pcmOpfsFileName,
+        emittedFrames,
+        resumeFromSec,
+        createdAt: Date.now(),
+      });
+    };
 
     const takeFrontFrames = (count: number): Float32Array[] => {
       const out = Array.from({ length: outChannels }, () => new Float32Array(count));
@@ -944,6 +1060,8 @@ export async function streamSeparateAndRemux(
           winSec: winCfg.winSec,
           channels: outChannels,
           effectiveLowRam,
+          forceSingleThread,
+          resumed: Boolean(resumeCheckpoint),
         });
       }
 
@@ -957,11 +1075,13 @@ export async function streamSeparateAndRemux(
         loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
         postCleanup: true,
         lowRam: effectiveLowRam,
+        forceSingleThread,
         onStage: (st) => {
           logDiag(st.stage, {
             backend: st.backend,
             threads: st.threads,
             loadMs: st.loadMs,
+            modelVariant: st.modelVariant,
           });
           if (st.stage === "model_load_done") {
             onProgress?.(16, "Removing music…");
@@ -978,29 +1098,9 @@ export async function streamSeparateAndRemux(
       }
       finalBackendUsed = sepRes.backendUsed;
 
-      const { emit, nextTail } = spliceCrossfadeChunk(
-        tailState.clean,
-        sepRes.channelData,
-        overlapFrames,
-        isLast
-      );
-      tailState.clean = nextTail;
-
-      const emitLen = emit[0]?.length ?? 0;
-      if (emitLen > 0) {
-        if (!(isShortClip && isLast && emittedFrames === 0)) {
-          applyStreamingGainInPlace(emit, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
-        }
-        await feedPcmInSlices(cleanAudioSource, emit, TARGET_SEPARATION_SAMPLE_RATE);
-        emittedFrames += emitLen;
-        const emittedSec = emittedFrames / TARGET_SEPARATION_SAMPLE_RATE;
-        await Promise.all([
-          vPumper?.pumpUpTo(emittedSec + 2),
-          origAPumper?.pumpUpTo(emittedSec + 2),
-        ]);
-      }
-
       processedInputFrames += freshLen;
+      const snapshotProcessedFrames = processedInputFrames;
+      const snapshotChunkNum = chunkCount;
       const frac =
         totalExpectedFrames > 0
           ? Math.min(1, processedInputFrames / totalExpectedFrames)
@@ -1008,81 +1108,163 @@ export async function streamSeparateAndRemux(
       const pct = Math.min(88, Math.max(18, Math.round(18 + frac * 70)));
       onProgress?.(pct, "Removing music…");
 
+      await enqueueWrite(async () => {
+        const { emit, nextTail } = spliceCrossfadeChunk(
+          tailState.clean,
+          sepRes.channelData,
+          overlapFrames,
+          isLast
+        );
+        tailState.clean = nextTail;
+
+        const emitLen = emit[0]?.length ?? 0;
+        if (emitLen > 0) {
+          if (ckptWriter && !isLast) {
+            await ckptWriter.appendPlanar(emit);
+          }
+          if (!(isShortClip && isLast && emittedFrames === 0)) {
+            applyStreamingGainInPlace(emit, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
+          }
+          await feedPcmInSlices(cleanAudioSource, emit, TARGET_SEPARATION_SAMPLE_RATE);
+          emittedFrames += emitLen;
+          resumeFromSec = snapshotProcessedFrames / TARGET_SEPARATION_SAMPLE_RATE;
+          const emittedSec = emittedFrames / TARGET_SEPARATION_SAMPLE_RATE;
+          await Promise.all([
+            vPumper?.pumpUpTo(emittedSec + 2),
+            origAPumper?.pumpUpTo(emittedSec + 2),
+          ]);
+          if (ckptWriter && !isLast && snapshotChunkNum % 3 === 0) {
+            persistCkptMeta();
+          }
+        }
+      });
+
       if (!isLast && winCfg.yieldMs > 0) {
         await sleep(winCfg.yieldMs);
       }
     };
 
-    for await (const wrapped of sink.buffers()) {
-      if (signal?.aborted) throw new Error("Cancelled");
-      const buf = wrapped.buffer;
-      const srcRate = buf.sampleRate;
-      const bufCh = buf.numberOfChannels;
+    try {
+      const sinkIter = resumeFromSec > 0 ? sink.buffers(resumeFromSec) : sink.buffers();
+      for await (const wrapped of sinkIter) {
+        if (signal?.aborted) throw new Error("Cancelled");
+        const buf = wrapped.buffer;
+        const srcRate = buf.sampleRate;
+        const bufCh = buf.numberOfChannels;
 
-      if (downmixMono) {
-        const mono = new Float32Array(buf.length);
-        const scale = 1 / bufCh;
-        for (let ch = 0; ch < bufCh; ch++) {
-          const src = buf.getChannelData(ch);
-          for (let i = 0; i < buf.length; i++) {
-            mono[i] += src[i] * scale;
+        let skipSamples = 0;
+        if (resumeFromSec > 0) {
+          const bufEndSec = wrapped.timestamp + buf.duration;
+          if (bufEndSec <= resumeFromSec + 1e-5) {
+            continue;
           }
+          if (wrapped.timestamp < resumeFromSec) {
+            skipSamples = Math.min(
+              buf.length,
+              Math.max(0, Math.round((resumeFromSec - wrapped.timestamp) * srcRate))
+            );
+          }
+          if (skipSamples >= buf.length) continue;
         }
-        const resampled = resampleLinear(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
-        pendingChunks[0].push(resampled);
-        pendingFrames += resampled.length;
+
+        const sliceLen = buf.length - skipSamples;
+        if (downmixMono) {
+          const mono = new Float32Array(sliceLen);
+          const scale = 1 / bufCh;
+          for (let ch = 0; ch < bufCh; ch++) {
+            const src = buf.getChannelData(ch);
+            for (let i = 0; i < sliceLen; i++) {
+              mono[i] += src[skipSamples + i] * scale;
+            }
+          }
+          const resampled = resampleLinear(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+          pendingChunks[0].push(resampled);
+          pendingFrames += resampled.length;
+        } else {
+          let addedFrames = 0;
+          for (let ch = 0; ch < outChannels; ch++) {
+            const rawCh = buf.getChannelData(Math.min(ch, bufCh - 1));
+            const copy = new Float32Array(
+              skipSamples > 0 ? rawCh.subarray(skipSamples) : rawCh
+            );
+            const resampled = resampleLinear(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+            pendingChunks[ch].push(resampled);
+            if (ch === 0) addedFrames = resampled.length;
+          }
+          pendingFrames += addedFrames;
+        }
+
+        // First window takes full windowFrames, subsequent windows advance by stepFrames + prepend overlapFrames
+        const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
+        while (!isShortClip && pendingFrames >= neededFresh + overlapFrames) {
+          const batch = takeFrontFrames(
+            tailState.raw === null ? windowFrames : stepFrames
+          );
+          await processWindow(batch, false);
+        }
+      }
+
+      if (pendingFrames > 0) {
+        const remaining = takeFrontFrames(pendingFrames);
+        await processWindow(remaining, true);
+      }
+
+      await flushWrites();
+
+      if (tailState.clean && (tailState.clean[0]?.length ?? 0) > 0) {
+        applyStreamingGainInPlace(tailState.clean, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
+        await feedPcmInSlices(cleanAudioSource, tailState.clean, TARGET_SEPARATION_SAMPLE_RATE);
+        emittedFrames += tailState.clean[0].length;
+        tailState.clean = null;
+      }
+
+      cleanAudioSource.close();
+      onProgress?.(92, "Saving video…");
+      await Promise.all([vPumper?.flushAndClose(), origAPumper?.flushAndClose()]);
+      onProgress?.(97, "Saving video…");
+      await output.finalize();
+      logDiag("stream_done", { chunks: chunkCount, mode: lowRamTarget.mode });
+
+      await ckptWriter?.close();
+      if (useCheckpoint) {
+        await clearLocalCheckpoint({
+          pcmOpfsFileName,
+          origOpfsFileName: origOpfsFileName ?? (await origStagePromise),
+        });
+      }
+
+      const isVideo = Boolean(videoSource);
+      const mimeType = isVideo ? "video/mp4" : "audio/mp4";
+      const blob = await lowRamTarget.toBlob(mimeType);
+
+      return {
+        blob,
+        filename: isVideo ? `${baseName} [clean].mp4` : `${baseName} [clean].m4a`,
+        mimeType,
+        hasVideo: isVideo,
+        durationSec: info.durationSec || emittedFrames / TARGET_SEPARATION_SAMPLE_RATE,
+        cleanupTemp: lowRamTarget.cleanup,
+        backendUsed: finalBackendUsed,
+        modelUsed: model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
+      };
+    } catch (innerErr) {
+      await flushWrites().catch(() => {});
+      if (innerErr instanceof Error && innerErr.message === "Cancelled") {
+        await ckptWriter?.abort();
+        if (useCheckpoint) {
+          await clearLocalCheckpoint({
+            pcmOpfsFileName,
+            origOpfsFileName: origOpfsFileName ?? (await origStagePromise),
+          });
+        }
       } else {
-        let addedFrames = 0;
-        for (let ch = 0; ch < outChannels; ch++) {
-          const copy = new Float32Array(buf.getChannelData(Math.min(ch, bufCh - 1)));
-          const resampled = resampleLinear(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
-          pendingChunks[ch].push(resampled);
-          if (ch === 0) addedFrames = resampled.length;
+        await ckptWriter?.close().catch(() => {});
+        if (useCheckpoint && emittedFrames > 0) {
+          persistCkptMeta();
         }
-        pendingFrames += addedFrames;
       }
-
-      // First window takes full STREAM_WINDOW_SEC, subsequent windows advance by stepFrames + prepend overlapFrames
-      const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
-      while (!isShortClip && pendingFrames >= neededFresh + overlapFrames) {
-        const batch = takeFrontFrames(
-          tailState.raw === null ? windowFrames : stepFrames
-        );
-        await processWindow(batch, false);
-      }
+      throw innerErr;
     }
-
-    if (pendingFrames > 0) {
-      const remaining = takeFrontFrames(pendingFrames);
-      await processWindow(remaining, true);
-    } else if (tailState.clean && (tailState.clean[0]?.length ?? 0) > 0) {
-      applyStreamingGainInPlace(tailState.clean, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
-      await feedPcmInSlices(cleanAudioSource, tailState.clean, TARGET_SEPARATION_SAMPLE_RATE);
-      emittedFrames += tailState.clean[0].length;
-      tailState.clean = null;
-    }
-
-    cleanAudioSource.close();
-    onProgress?.(92, "Saving video…");
-    await Promise.all([vPumper?.flushAndClose(), origAPumper?.flushAndClose()]);
-    onProgress?.(97, "Saving video…");
-    await output.finalize();
-    logDiag("stream_done", { chunks: chunkCount, mode: lowRamTarget.mode });
-
-    const isVideo = Boolean(videoSource);
-    const mimeType = isVideo ? "video/mp4" : "audio/mp4";
-    const blob = await lowRamTarget.toBlob(mimeType);
-
-    return {
-      blob,
-      filename: isVideo ? `${baseName} [clean].mp4` : `${baseName} [clean].m4a`,
-      mimeType,
-      hasVideo: isVideo,
-      durationSec: info.durationSec || emittedFrames / TARGET_SEPARATION_SAMPLE_RATE,
-      cleanupTemp: lowRamTarget.cleanup,
-      backendUsed: finalBackendUsed,
-      modelUsed: model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
-    };
   } catch (err) {
     await vPumper?.cleanup();
     await origAPumper?.cleanup();

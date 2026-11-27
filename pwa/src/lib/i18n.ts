@@ -158,6 +158,13 @@ export interface Messages {
   pendingCloudDesc: string;
   pendingCloudResumeBtn: string;
   pendingCloudDismissBtn: string;
+  safeLowRamActiveLabel: string;
+  safeLowRamResetBtn: string;
+  safeLowRamResetDone: string;
+  notifPushReady: string;
+  pendingLocalTitle: (pct: number) => string;
+  pendingLocalDesc: string;
+  pendingLocalResumeBtn: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -304,6 +311,13 @@ export const MESSAGES: Record<Language, Messages> = {
     pendingCloudDesc: "Tap Resume to check status and download your clean file.",
     pendingCloudResumeBtn: "Resume & Download",
     pendingCloudDismissBtn: "Dismiss",
+    safeLowRamActiveLabel: "Ultra-Low-RAM recovery mode active",
+    safeLowRamResetBtn: "Reset to fast mode",
+    safeLowRamResetDone: "Fast mode restored",
+    notifPushReady: "Lock-screen alerts active (Cloud Boost)",
+    pendingLocalTitle: (pct) => `Unfinished local job (${pct}%)`,
+    pendingLocalDesc: "Tap Resume to continue from the last saved chunk.",
+    pendingLocalResumeBtn: "Resume local job",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -448,5 +462,12 @@ export const MESSAGES: Record<Language, Messages> = {
     pendingCloudDesc: "اضغط استئناف لتحميل النتيجة النظيفة.",
     pendingCloudResumeBtn: "استئناف وتحميل النتيجة",
     pendingCloudDismissBtn: "تجاهل",
+    safeLowRamActiveLabel: "وضع الذاكرة المنخفضة مفعّل",
+    safeLowRamResetBtn: "العودة للوضع السريع",
+    safeLowRamResetDone: "تمت استعادة الوضع السريع",
+    notifPushReady: "تنبيهات شاشة القفل مفعّلة (التسريع السحابي)",
+    pendingLocalTitle: (pct) => `مهمة محلية غير مكتملة (${pct}%)`,
+    pendingLocalDesc: "اضغط استئناف للمتابعة من آخر جزء محفوظ.",
+    pendingLocalResumeBtn: "استئناف المعالجة المحلية",
   },
 };

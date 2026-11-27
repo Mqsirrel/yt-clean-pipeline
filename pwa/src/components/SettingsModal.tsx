@@ -24,7 +24,9 @@ import {
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import {
+  ensurePushToken,
   getNotificationPermission,
+  isPushSupportedInBrowser,
   requestNotificationPermission,
   type NotifPermission,
 } from "../lib/notifications.ts";
@@ -49,6 +51,8 @@ interface Props {
   onChangeLang: (lang: Language) => void;
   isOnline: boolean;
   lastError?: string | null;
+  safeLowRam?: boolean;
+  onResetSafeLowRam?: () => void;
 }
 
 export function SettingsModal({
@@ -69,6 +73,8 @@ export function SettingsModal({
   onChangeLang,
   isOnline,
   lastError,
+  safeLowRam = false,
+  onResetSafeLowRam,
 }: Props) {
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
   const [tokenInput, setTokenInput] = useState(hfToken);
@@ -361,7 +367,12 @@ export function SettingsModal({
                 <button
                   type="button"
                   onClick={() => {
-                    void requestNotificationPermission().then((p) => setNotifPerm(p));
+                    void requestNotificationPermission().then((p) => {
+                      setNotifPerm(p);
+                      if (p === "granted") {
+                        void ensurePushToken(new URL("./", window.location.href).href, lang);
+                      }
+                    });
                   }}
                   className="rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
                 >
@@ -369,6 +380,11 @@ export function SettingsModal({
                 </button>
               ) : null}
             </div>
+            {notifPerm === "granted" && isPushSupportedInBrowser() && (
+              <p className="text-[11px] font-medium text-[var(--sage-ink)]">
+                {t.notifPushReady}
+              </p>
+            )}
             <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
               {t.notifHint}
             </p>
@@ -446,6 +462,23 @@ export function SettingsModal({
             <p className="rounded-xl bg-[var(--sage-soft)] px-3 py-1.5 text-center text-[11px] font-medium text-[var(--sage-ink)]">
               {diagNotice}
             </p>
+          )}
+          {safeLowRam && onResetSafeLowRam && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2">
+              <span className="text-[11px] text-[var(--ink-secondary)]">
+                {t.safeLowRamActiveLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onResetSafeLowRam();
+                  setDiagNotice(t.safeLowRamResetDone);
+                }}
+                className="shrink-0 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                {t.safeLowRamResetBtn}
+              </button>
+            </div>
           )}
           <p className="text-[11px] text-[var(--ink-muted)]">{t.diagPrivacyNote}</p>
         </section>

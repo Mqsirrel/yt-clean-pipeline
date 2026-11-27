@@ -11,17 +11,21 @@ import { separateMrxChunkFused } from "../../workers/mrxFastEngine.ts";
 import { wrapRawOrtSession } from "../../workers/ortSession.ts";
 import {
   createSeparatorCore,
+  getSameOriginFastMrxUrl,
   getSameOriginModelUrl,
   resolveSafeWasmThreads,
 } from "../../workers/separatorCore.ts";
+import mrxDqMeta from "../../workers/mrxDqMeta.json";
 
 describe("separatorCore worker engine", () => {
-  it("caps WASM thread count based on crossOriginIsolated & core count", () => {
+  it("caps WASM thread count based on crossOriginIsolated, lowRam & forceSingleThread", () => {
     expect(resolveSafeWasmThreads(false, 16)).toBe(1);
     expect(resolveSafeWasmThreads(true, 1)).toBe(1);
     expect(resolveSafeWasmThreads(true, 4)).toBe(2);
     expect(resolveSafeWasmThreads(true, 8)).toBe(4);
     expect(resolveSafeWasmThreads(true, 16)).toBe(4);
+    expect(resolveSafeWasmThreads(true, 8, true, false)).toBe(2);
+    expect(resolveSafeWasmThreads(true, 8, true, true)).toBe(1);
   });
 
   it("reuses one persistent ONNX session across chunks and frees only on release_session", async () => {
@@ -523,6 +527,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     const core = createSeparatorCore({
       loadSession: loadSession as never,
       separateFn: separateFn as never,
+      fetchFn: (async () => new Response("missing", { status: 404 })) as never,
       openCache: async () => fakeCache,
       hasWebGpu: async () => false,
       isCrossOriginIsolated: () => true,
@@ -542,6 +547,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
         sfxGain: 0,
         loudnorm: false,
         lowRam: true,
+        forceSingleThread: true,
         baseUrl,
       },
       (p) => sent.push(p as Record<string, unknown>)
@@ -557,7 +563,88 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     expect(passedOpts.sessionOptions?.graphOptimizationLevel).toBe("disabled");
     expect(sent.some((m) => m.type === "stage" && m.stage === "model_load_start")).toBe(true);
     expect(sent.some((m) => m.type === "stage" && m.stage === "model_load_done")).toBe(true);
-    expect(resolveSafeWasmThreads(true, 8, true)).toBe(1);
+    expect(resolveSafeWasmThreads(true, 8, true, true)).toBe(1);
+  });
+
+  it("prefers mrx-dq.int8.onnx with graphOptimizationLevel='all' and 2 threads on isolated lowRam devices", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const fastMrxUrl = getSameOriginFastMrxUrl(baseUrl);
+    const cacheMap = new Map<string, Response>([
+      [
+        fastMrxUrl,
+        new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { "X-Verified-Sha256": mrxDqMeta.sha256 },
+        }),
+      ],
+    ]);
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const loadSession = vi.fn(
+      async (
+        _bytes?: unknown,
+        _opts?: { backend?: string; threads?: number; sessionOptions?: Record<string, unknown> }
+      ) => ({
+        inputs: [{ name: "mag", dims: [1, 10, 10], type: "float32" as const }],
+        outputs: [{ name: "mask" }],
+        backend: "wasm" as const,
+        run: vi.fn(async () => ({})),
+        free: vi.fn(),
+      })
+    );
+    const separateFn = vi.fn(async (audio: Float32Array[], opts) => {
+      await opts.session?.("mrx", opts);
+      return {
+        stems: {
+          dialogue: audio.map((c) => new Float32Array(c)),
+          effects: audio.map(() => new Float32Array(audio[0].length)),
+        },
+        sampleRate: 44100,
+        residual: audio.map(() => new Float32Array(audio[0].length)),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      separateFn: separateFn as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => true,
+      isCrossOriginIsolated: () => true,
+      getHardwareConcurrency: () => 4,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "dq1",
+        channelData: [new Float32Array(500).fill(0.1)],
+        sampleRate: 44100,
+        model: "mrx",
+        preset: "speech_sfx",
+        sfxGain: 1,
+        loudnorm: false,
+        lowRam: true,
+        forceSingleThread: false,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(loadSession).toHaveBeenCalledTimes(1);
+    const opts = loadSession.mock.calls[0]?.[1];
+    expect(opts?.backend).toBe("wasm");
+    expect(opts?.threads).toBe(2);
+    expect(opts?.sessionOptions?.graphOptimizationLevel).toBe("all");
+    expect(
+      sent.some(
+        (m) => m.type === "stage" && m.stage === "model_load_done" && m.modelVariant === "mrx-dq"
+      )
+    ).toBe(true);
   });
 
   it("skips WebGPU and runs WASM when lowRam=true even for tiger when hasWebGpu is true", async () => {
@@ -631,7 +718,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
 
     expect(loadSession).toHaveBeenCalledTimes(1);
     expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("wasm");
-    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(1);
+    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(2);
     expect(sent.at(-1)?.backendUsed).toBe("wasm");
   });
 });

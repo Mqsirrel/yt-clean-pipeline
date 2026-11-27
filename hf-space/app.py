@@ -44,6 +44,9 @@ except ImportError:  # Allows importing and unit-testing locally without ZeroGPU
 
 
 CACHE_ROOT = Path(os.environ.get("YTCLEAN_HF_CACHE", "/tmp/ytclean_cache"))
+PUSH_RELAY_URL = os.environ.get(
+    "YTCLEAN_PUSH_RELAY_URL", "https://yt-clean.mqrin.workers.dev/api/push/notify"
+)
 BANDIT_MODEL_NAME = "model_bandit_plus_dnr_sdr_11.47.chpt"
 BANDIT_CKPT_URL = (
     "https://huggingface.co/Pragmaticl/music-source-separation-training-model/"
@@ -691,12 +694,31 @@ def _separate_on_gpu(
     return model_used, gpu_name, voice_restored
 
 
+def _notify_push_relay(push_token: str) -> bool:
+    """Fire best-effort Web Push notification via Worker relay after separation finishes."""
+    token = (push_token or "").strip()
+    if not token or not PUSH_RELAY_URL:
+        return False
+    try:
+        import httpx
+
+        resp = httpx.post(
+            PUSH_RELAY_URL,
+            json={"pushToken": token},
+            timeout=6.0,
+        )
+        return 200 <= resp.status_code < 300
+    except Exception:
+        return False
+
+
 def separate(
     audio_file: str | None,
     preset: str = "speech_sfx",
     sfx_gain: float = 1.0,
     loudnorm: bool = True,
     restore_voice: bool = False,
+    push_token: str = "",
 ) -> tuple[str, str]:
     """Separate music from speech/SFX and return (clean.m4a path, metadata JSON)."""
     if not audio_file or not Path(audio_file).is_file():
@@ -727,11 +749,13 @@ def separate(
     input_flac.unlink(missing_ok=True)
     clean_flac.unlink(missing_ok=True)
 
+    push_notified = _notify_push_relay(push_token)
     meta = {
         "model_used": model_used,
         "gpu_name": gpu_name,
         "preset": preset,
         "voice_restored": bool(voice_restored),
+        "push_notified": bool(push_notified),
         "elapsed_sec": round(time.monotonic() - t0, 2),
     }
     return str(clean_m4a), json.dumps(meta)
@@ -756,6 +780,7 @@ def build_demo() -> gr.Blocks:
                 restore_voice_in = gr.Checkbox(
                     value=False, label="Restore Voice Clarity (MossFormer2)"
                 )
+                push_token_in = gr.Textbox(value="", visible=False)
                 run_btn = gr.Button("Remove Music", variant="primary")
         with gr.Row():
             audio_out = gr.Audio(label="Cleaned Audio (.m4a)", type="filepath")
@@ -763,7 +788,7 @@ def build_demo() -> gr.Blocks:
 
         run_btn.click(
             fn=separate,
-            inputs=[audio_in, preset_in, sfx_gain_in, loudnorm_in, restore_voice_in],
+            inputs=[audio_in, preset_in, sfx_gain_in, loudnorm_in, restore_voice_in, push_token_in],
             outputs=[audio_out, meta_out],
             api_name="separate",
         )

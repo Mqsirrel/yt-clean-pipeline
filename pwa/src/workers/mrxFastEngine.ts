@@ -14,6 +14,42 @@ const scratchCache = new Map<
   number,
   { timeFrame: Float64Array; frameRe: Float64Array; frameIm: Float64Array }
 >();
+const olaCache = new Map<number, { ola: Float32Array; env: Float32Array }>();
+
+function getOlaBuffers(n: number, outLen: number): { ola: Float32Array; env: Float32Array } {
+  let entry = olaCache.get(n);
+  if (!entry || entry.ola.length < outLen) {
+    entry = {
+      ola: new Float32Array(outLen),
+      env: new Float32Array(outLen),
+    };
+    olaCache.set(n, entry);
+  } else {
+    entry.ola.fill(0, 0, outLen);
+    entry.env.fill(0, 0, outLen);
+  }
+  return entry;
+}
+
+/**
+ * Cache-blocked transpose from frame-major [T, F] into bin-major [F, T]
+ * so inner FFT synthesis stays sequential and L1-cache friendly across 4,097 bins.
+ */
+function transposeTfToFt(srcTf: Float32Array, dstFt: Float32Array, T: number, F: number): void {
+  const BLOCK = 32;
+  for (let t0 = 0; t0 < T; t0 += BLOCK) {
+    const tMax = Math.min(T, t0 + BLOCK);
+    for (let f0 = 0; f0 < F; f0 += BLOCK) {
+      const fMax = Math.min(F, f0 + BLOCK);
+      for (let t = t0; t < tMax; t++) {
+        const srcRow = t * F;
+        for (let f = f0; f < fMax; f++) {
+          dstFt[f * T + t] = srcTf[srcRow + f];
+        }
+      }
+    }
+  }
+}
 
 function getHannTables(n: number): { win: Float32Array; winSq: Float32Array } {
   let entry = hannF32Cache.get(n);
@@ -113,7 +149,7 @@ function computeChannelSpecs(
 
     const re = new Float32Array(T * F);
     const im = new Float32Array(T * F);
-    const mag = new Float32Array(F * T);
+    const magTf = new Float32Array(T * F);
 
     for (let t = 0; t < T; t++) {
       const pos = t * MRX_HOP - pad;
@@ -134,9 +170,12 @@ function computeChannelSpecs(
         const jv = jOut[f];
         re[rowBase + f] = rv;
         im[rowBase + f] = jv;
-        mag[f * T + t] = Math.sqrt(rv * rv + jv * jv) * invSqrtN;
+        magTf[rowBase + f] = Math.sqrt(rv * rv + jv * jv) * invSqrtN;
       }
     }
+
+    const mag = new Float32Array(F * T);
+    transposeTfToFt(magTf, mag, T, F);
 
     specs[r] = { n, T, F, re, im };
     const inputName = session.inputs?.[r]?.name ?? `mag_${n}`;
@@ -186,8 +225,7 @@ function synthesizeFusedChannel(
     const { frameRe, frameIm } = getScratch(n);
 
     const outLen = (T - 1) * MRX_HOP + n;
-    const ola = new Float32Array(outLen);
-    const env = new Float32Array(outLen);
+    const { ola, env } = getOlaBuffers(n, outLen);
 
     for (let t = 0; t < T; t++) {
       const rowBase = t * F;

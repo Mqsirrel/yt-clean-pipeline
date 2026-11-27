@@ -4,10 +4,12 @@ import separate, {
   type Session as SeparateSession,
 } from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
+import mrxDqMeta from "./mrxDqMeta.json";
 import { separateMrxChunkFused } from "./mrxFastEngine.ts";
 import { createOrtSession, type OrtSession } from "./ortSession.ts";
 
 export type OfflineModelId = "mrx" | "tiger";
+export type ModelVariant = "mrx-dq" | "mrx-legacy" | "tiger";
 
 export interface CacheCheckResult {
   mrx: boolean;
@@ -20,6 +22,7 @@ export interface StageEventInfo {
   backend: "webgpu" | "wasm";
   threads: number;
   loadMs?: number;
+  modelVariant?: ModelVariant;
 }
 
 export type WorkerRequest =
@@ -37,6 +40,7 @@ export type WorkerRequest =
       loudnorm: boolean;
       postCleanup?: boolean;
       lowRam?: boolean;
+      forceSingleThread?: boolean;
       baseUrl: string;
     }
   | {
@@ -49,6 +53,7 @@ export type WorkerRequest =
       sfxGain: number;
       loudnorm: boolean;
       lowRam?: boolean;
+      forceSingleThread?: boolean;
       baseUrl: string;
     };
 
@@ -85,13 +90,17 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export function resolveSafeWasmThreads(
   crossOriginIsolated: boolean,
   hardwareConcurrency: number,
-  lowRam = false
+  lowRam = false,
+  forceSingleThread = false
 ): number {
-  if (lowRam || !crossOriginIsolated) return 1;
+  if (!crossOriginIsolated || forceSingleThread) return 1;
   const cores =
     Number.isFinite(hardwareConcurrency) && hardwareConcurrency > 0
       ? hardwareConcurrency
       : 2;
+  if (lowRam) {
+    return Math.min(2, Math.max(1, cores));
+  }
   return Math.min(4, Math.max(1, Math.floor(cores / 2)));
 }
 
@@ -109,6 +118,11 @@ export function getHostedModelUrl(model: OfflineModelId): string {
   const preset = models[model];
   const rev = REVISIONS[model];
   return `https://huggingface.co/${preset.repo}/resolve/${rev}/${preset.file}`;
+}
+
+export function getSameOriginFastMrxUrl(baseUrl: string): string {
+  const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  return `${normalizedBase}models/mrx/${mrxDqMeta.file}`;
 }
 
 export function getSameOriginModelUrl(model: OfflineModelId, baseUrl: string): string {
@@ -260,60 +274,152 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       return { mrx: false, tiger: false, webgpu };
     }
     const baseUrl = getDefaultBaseUrl();
-    const [mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+    const [mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
+      store.match(getSameOriginFastMrxUrl(baseUrl)),
       store.match(getSameOriginModelUrl("mrx", baseUrl)),
       store.match(getHostedModelUrl("mrx")),
       store.match(getSameOriginModelUrl("tiger", baseUrl)),
       store.match(getHostedModelUrl("tiger")),
     ]);
     return {
-      mrx: Boolean(mrxSame || mrxHosted),
+      mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
     };
   }
 
+  async function readCachedVerifiedBytes(
+    store: Cache,
+    key: string,
+    expectedSha: string | null | undefined
+  ): Promise<Uint8Array | null> {
+    const hit = await store.match(key);
+    if (!hit) return null;
+    const bytes = new Uint8Array(await hit.arrayBuffer());
+    const verifiedHeader = hit.headers.get("X-Verified-Sha256");
+    if (!expectedSha || verifiedHeader === expectedSha) {
+      return bytes;
+    }
+    if ((await computeSha256(bytes)) === expectedSha) {
+      const stampedBlob = new Blob([bytes.buffer as ArrayBuffer], {
+        type: "application/octet-stream",
+      });
+      await store
+        .put(
+          key,
+          new Response(stampedBlob, {
+            status: 200,
+            statusText: "OK",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(stampedBlob.size),
+              "X-Verified-Sha256": expectedSha,
+            },
+          })
+        )
+        .catch(() => {});
+      return bytes;
+    }
+    await store.delete(key).catch(() => {});
+    return null;
+  }
+
+  async function readResponseToBytes(res: Response): Promise<Uint8Array> {
+    // Never call res.clone() inside Worker on iOS Safari; read into Uint8Array once.
+    const reader = res.body?.getReader?.();
+    if (!reader) {
+      return new Uint8Array(await res.arrayBuffer());
+    }
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length > 0) {
+        chunks.push(value);
+        loaded += value.length;
+      }
+    }
+    const bytes = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      bytes.set(c, offset);
+      offset += c.length;
+    }
+    return bytes;
+  }
+
+  async function storeVerifiedBytes(
+    store: Cache,
+    key: string,
+    bytes: Uint8Array,
+    sha: string | null | undefined
+  ): Promise<void> {
+    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+      type: "application/octet-stream",
+    });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(blob.size),
+    };
+    if (sha) {
+      headers["X-Verified-Sha256"] = sha;
+    }
+    await store
+      .put(
+        key,
+        new Response(blob, {
+          status: 200,
+          statusText: "OK",
+          headers,
+        })
+      )
+      .catch(() => {});
+  }
+
   async function fetchModelBytesSafe(
     model: OfflineModelId,
     baseUrl: string
-  ): Promise<Uint8Array> {
+  ): Promise<{ bytes: Uint8Array; variant: ModelVariant }> {
     const expectedSha = models[model].sha256;
     const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
     const hostedUrl = getHostedModelUrl(model);
     const store = await openCache("audio-neural");
 
+    // Prefer native dynamic-INT8 MRX (mrx-dq.int8.onnx) when available
+    if (model === "mrx") {
+      const fastUrl = getSameOriginFastMrxUrl(baseUrl);
+      if (store) {
+        const fastCached = await readCachedVerifiedBytes(store, fastUrl, mrxDqMeta.sha256);
+        if (fastCached) {
+          return { bytes: fastCached, variant: "mrx-dq" };
+        }
+      }
+
+      const fastRes = await fetchFn(fastUrl, { mode: "same-origin" }).catch(() => null);
+      const fastCt = fastRes?.headers.get("content-type") || "";
+      if (fastRes && fastRes.ok && !fastCt.includes("text/html")) {
+        const fastBytes = await readResponseToBytes(fastRes);
+        const fastActualSha = await computeSha256(fastBytes);
+        if (fastActualSha === mrxDqMeta.sha256) {
+          if (store) {
+            await storeVerifiedBytes(store, fastUrl, fastBytes, mrxDqMeta.sha256);
+          }
+          return { bytes: fastBytes, variant: "mrx-dq" };
+        }
+      }
+    }
+
+    const fallbackVariant: ModelVariant = model === "tiger" ? "tiger" : "mrx-legacy";
+
     if (store) {
-      const hitSame = await store.match(sameOriginUrl);
-      const hitHosted = hitSame ? null : await store.match(hostedUrl);
-      const hit = hitSame || hitHosted;
-      const hitKey = hitSame ? sameOriginUrl : hostedUrl;
-      if (hit) {
-        const bytes = new Uint8Array(await hit.arrayBuffer());
-        const verifiedHeader = hit.headers.get("X-Verified-Sha256");
-        if (!expectedSha || verifiedHeader === expectedSha) {
-          return bytes;
-        }
-        if ((await computeSha256(bytes)) === expectedSha) {
-          const stampedBlob = new Blob([bytes.buffer as ArrayBuffer], {
-            type: "application/octet-stream",
-          });
-          await store
-            .put(
-              hitKey,
-              new Response(stampedBlob, {
-                status: 200,
-                statusText: "OK",
-                headers: {
-                  "Content-Type": "application/octet-stream",
-                  "Content-Length": String(stampedBlob.size),
-                  "X-Verified-Sha256": expectedSha,
-                },
-              })
-            )
-            .catch(() => {});
-          return bytes;
-        }
-        await store.delete(hitKey).catch(() => {});
+      const cachedSame = await readCachedVerifiedBytes(store, sameOriginUrl, expectedSha);
+      if (cachedSame) {
+        return { bytes: cachedSame, variant: fallbackVariant };
+      }
+      const cachedHosted = await readCachedVerifiedBytes(store, hostedUrl, expectedSha);
+      if (cachedHosted) {
+        return { bytes: cachedHosted, variant: fallbackVariant };
       }
     }
 
@@ -326,30 +432,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       throw new Error(`Failed to download ${model} (${res.status})`);
     }
 
-    // Never call res.clone() inside Worker on iOS Safari; read into Uint8Array once.
-    let bytes: Uint8Array;
-    const reader = res.body?.getReader?.();
-    if (reader) {
-      const chunks: Uint8Array[] = [];
-      let loaded = 0;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.length > 0) {
-          chunks.push(value);
-          loaded += value.length;
-        }
-      }
-      bytes = new Uint8Array(loaded);
-      let offset = 0;
-      for (const c of chunks) {
-        bytes.set(c, offset);
-        offset += c.length;
-      }
-    } else {
-      bytes = new Uint8Array(await res.arrayBuffer());
-    }
-
+    const bytes = await readResponseToBytes(res);
     if (expectedSha) {
       const actual = await computeSha256(bytes);
       if (actual !== expectedSha) {
@@ -358,29 +441,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     }
 
     if (store) {
-      const blob = new Blob([bytes.buffer as ArrayBuffer], {
-        type: "application/octet-stream",
-      });
-      const headers: Record<string, string> = {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(blob.size),
-      };
-      if (expectedSha) {
-        headers["X-Verified-Sha256"] = expectedSha;
-      }
-      await store
-        .put(
-          sameOriginUrl,
-          new Response(blob, {
-            status: 200,
-            statusText: "OK",
-            headers,
-          })
-        )
-        .catch(() => {});
+      await storeVerifiedBytes(store, sameOriginUrl, bytes, expectedSha);
     }
 
-    return bytes;
+    return { bytes, variant: fallbackVariant };
   }
 
   function wrapSeparateSession(real: OrtSession): SeparateSession {
@@ -404,9 +468,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     device: "webgpu" | "wasm",
     baseUrl: string,
     lowRam = false,
+    forceSingleThread = false,
     onStage?: (info: StageEventInfo) => void
   ): Promise<OrtSession> {
-    const key = `${model}:${device}:${lowRam ? "lr" : "std"}:${baseUrl}`;
+    const key = `${model}:${device}:${lowRam ? "lr" : "std"}:${forceSingleThread ? "1t" : "mt"}:${baseUrl}`;
     if (activeSession?.key === key) {
       return activeSession.real;
     }
@@ -424,20 +489,30 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     const desiredThreads = resolveSafeWasmThreads(
       isCrossOriginIsolated(),
       getHardwareConcurrency(),
-      lowRam
+      lowRam,
+      forceSingleThread
     );
     let actualThreads = desiredThreads;
-    onStage?.({ stage: "model_load_start", backend: device, threads: desiredThreads });
     const tLoad = performance.now();
 
-    const sessionOptions = {
-      enableCpuMemArena: false,
-      enableMemPattern: false,
-      graphOptimizationLevel: "disabled",
-    };
-
     try {
-      const modelBytes = await fetchModelBytesSafe(model, baseUrl);
+      const { bytes: modelBytes, variant } = await fetchModelBytesSafe(model, baseUrl);
+      onStage?.({
+        stage: "model_load_start",
+        backend: device,
+        threads: desiredThreads,
+        modelVariant: variant,
+      });
+
+      const sessionOptions = {
+        enableCpuMemArena: false,
+        enableMemPattern: false,
+        // mrx-dq uses native DynamicQuantizeLSTM + MatMulInteger kernels so "all" stays
+        // compact in RAM while fusing MatMulIntegerToFloat; legacy/tiger keep "disabled"
+        // to avoid ConstantFolding expanding INT8 weights to Float32 (+485 MB spike).
+        graphOptimizationLevel: variant === "mrx-dq" ? "all" : "disabled",
+      };
+
       let real: OrtSession;
       try {
         real = await loadSession(modelBytes, {
@@ -464,6 +539,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         backend: device,
         threads: actualThreads,
         loadMs: Math.round(performance.now() - tLoad),
+        modelVariant: variant,
       });
       activeSession = { key, real, revokeBlob };
       return real;
@@ -483,6 +559,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     loudnorm: boolean;
     postCleanup: boolean;
     lowRam: boolean;
+    forceSingleThread: boolean;
     baseUrl: string;
     onStage?: (info: StageEventInfo) => void;
     onChunkProgress?: (chunk: number, totalChunks: number) => void;
@@ -494,6 +571,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         params.device,
         params.baseUrl,
         params.lowRam,
+        params.forceSingleThread,
         params.onStage
       );
       const fused = await separateMrxChunkFused(params.sliceData, {
@@ -528,6 +606,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             params.device,
             params.baseUrl,
             params.lowRam,
+            params.forceSingleThread,
             params.onStage
           )
         ),
@@ -640,6 +719,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
       if (msg.type === "separate_chunk") {
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const forceSingleThread = Boolean(msg.forceSingleThread);
         const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
@@ -658,6 +738,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             loudnorm: msg.loudnorm,
             postCleanup: msg.postCleanup ?? true,
             lowRam: effectiveLowRam,
+            forceSingleThread,
             baseUrl: msg.baseUrl,
             onStage: reportStage,
           });
@@ -674,6 +755,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               loudnorm: msg.loudnorm,
               postCleanup: msg.postCleanup ?? true,
               lowRam: effectiveLowRam,
+              forceSingleThread,
               baseUrl: msg.baseUrl,
               onStage: reportStage,
             });
@@ -699,6 +781,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       if (msg.type === "separate") {
         const t0 = performance.now();
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
+        const forceSingleThread = Boolean(msg.forceSingleThread);
         const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
@@ -735,6 +818,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               loudnorm: applyLoudnorm,
               postCleanup: true,
               lowRam: effectiveLowRam,
+              forceSingleThread,
               baseUrl: msg.baseUrl,
               onStage: reportStage,
               onChunkProgress: reportChunk,
@@ -758,6 +842,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                 loudnorm: applyLoudnorm,
                 postCleanup: true,
                 lowRam: effectiveLowRam,
+                forceSingleThread,
                 baseUrl: msg.baseUrl,
                 onStage: reportStage,
                 onChunkProgress: reportChunk,

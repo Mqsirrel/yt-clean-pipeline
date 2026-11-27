@@ -133,7 +133,41 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "YT Clean finished",
+    body: "Tap to finish saving your clean video.",
+    resumeCloud: true,
+  };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === "object") {
+        payload = { ...payload, ...parsed };
+      }
+    }
+  } catch {
+    try {
+      const text = event.data?.text();
+      if (text) payload.body = text;
+    } catch {
+      // Keep defaults
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title || "YT Clean finished", {
+      body: payload.body || "Tap to finish saving your clean video.",
+      icon: "./icon.svg",
+      badge: "./icon.svg",
+      tag: "ytclean-done",
+      data: { resumeCloud: Boolean(payload.resumeCloud ?? true) },
+    })
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
+  const shouldResume = Boolean(event.notification?.data?.resumeCloud);
   event.notification.close();
   event.waitUntil(
     self.clients
@@ -141,11 +175,14 @@ self.addEventListener("notificationclick", (event) => {
       .then((clients) => {
         for (const client of clients) {
           if ("focus" in client) {
+            if (shouldResume && "postMessage" in client) {
+              client.postMessage({ type: "resume_cloud_job" });
+            }
             return client.focus();
           }
         }
         if (self.clients.openWindow) {
-          return self.clients.openWindow("./");
+          return self.clients.openWindow(shouldResume ? "./?resumeCloud=1" : "./");
         }
         return undefined;
       })

@@ -278,3 +278,62 @@ def test_cleanup_expired_work_dirs_and_roformer_lock(tmp_path: Path) -> None:
         app._MODEL_STATE.pop("roformer_sep", None)
         if orig_state is not None:
             app._MODEL_STATE["roformer_sep"] = orig_state
+
+
+def test_notify_push_relay_and_separate_push_token(tmp_path: Path) -> None:
+    app = _load_hf_app()
+
+    # 1) Empty token is a safe no-op
+    assert app._notify_push_relay("") is False
+
+    # 2) Valid token posts JSON and returns True on 2xx
+    posted: list[tuple[str, dict]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakeErrResp:
+        status_code = 502
+
+    def fake_post(url: str, json=None, timeout=None):
+        posted.append((url, json))
+        return _FakeResp()
+
+    with patch("httpx.post", side_effect=fake_post):
+        assert app._notify_push_relay("v1.testtoken") is True
+        assert posted[-1][0] == app.PUSH_RELAY_URL
+        assert posted[-1][1] == {"pushToken": "v1.testtoken"}
+
+    # 3) Non-2xx or network exception never raises out of _notify_push_relay
+    with patch("httpx.post", return_value=_FakeErrResp()):
+        assert app._notify_push_relay("v1.testtoken") is False
+    with patch("httpx.post", side_effect=RuntimeError("network down")):
+        assert app._notify_push_relay("v1.testtoken") is False
+
+    # 4) separate() accepts optional 6th arg push_token and records push_notified
+    sr = 44100
+    t = np.linspace(0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
+    stereo = np.stack([0.1 * np.sin(2 * np.pi * 220 * t), 0.1 * np.sin(2 * np.pi * 220 * t)], axis=1)
+    src_wav = tmp_path / "input_push.wav"
+    sf.write(src_wav, stereo, sr)
+
+    def fake_sep_gpu(in_flac: str, out_flac: str, preset: str, sfx_gain: float) -> tuple[str, str]:
+        data, rate = sf.read(in_flac, dtype="float32")
+        sf.write(out_flac, data, rate, format="FLAC", subtype="PCM_24")
+        return "model_bandit_plus_dnr_sdr_11.47.chpt", "NVIDIA H200"
+
+    with (
+        patch.object(app, "_separate_on_gpu", side_effect=fake_sep_gpu),
+        patch("httpx.post", side_effect=fake_post),
+    ):
+        _, meta_json = app.separate(
+            str(src_wav),
+            preset="speech_sfx",
+            sfx_gain=1.0,
+            loudnorm=False,
+            restore_voice=False,
+            push_token="v1.hook",
+        )
+    meta = json.loads(meta_json)
+    assert meta["push_notified"] is True
+

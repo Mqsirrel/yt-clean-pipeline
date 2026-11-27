@@ -1,5 +1,17 @@
+import {
+  encryptWebPushPayload,
+  sealPushSubscription,
+  signVapidJwt,
+  unsealPushSubscription,
+  type PushSubscriptionShape,
+} from "./src/lib/webPushCrypto.ts";
+
 interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> };
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_JWK?: string;
+  VAPID_SUBJECT?: string;
+  PUSH_SIGNING_SECRET?: string;
 }
 
 interface CfRequestInit extends RequestInit {
@@ -16,6 +28,8 @@ const MODEL_UPSTREAMS: Record<string, string> = {
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
 };
 
+const FAST_MRX_PATH = "/models/mrx/mrx-dq.int8.onnx";
+
 function applyIsolationAndCorsHeaders(
   url: URL,
   assetResponse: Response
@@ -23,19 +37,30 @@ function applyIsolationAndCorsHeaders(
   const ct = assetResponse.headers.get("content-type") || "";
   const isHtml =
     ct.includes("text/html") || url.pathname === "/" || url.pathname === "/index.html";
-  const isRuntimeOrAsset =
-    url.pathname.startsWith("/ort/") || url.pathname.startsWith("/assets/");
+  const isJsModuleOrWorker =
+    (url.pathname.startsWith("/assets/") && /\.js$/i.test(url.pathname)) ||
+    (url.pathname.startsWith("/ort/") && /\.(?:m?js)$/i.test(url.pathname)) ||
+    url.pathname === "/sw.js";
+  const isSameOriginAsset =
+    url.pathname.startsWith("/ort/") ||
+    url.pathname.startsWith("/assets/") ||
+    url.pathname.startsWith("/models/") ||
+    url.pathname === "/sw.js" ||
+    url.pathname === "/manifest.webmanifest" ||
+    url.pathname === "/icon.svg" ||
+    url.pathname === "/precache-manifest.json";
 
-  if (!isHtml && !isRuntimeOrAsset) {
+  if (!isHtml && !isSameOriginAsset) {
     return assetResponse;
   }
 
   const headers = new Headers(assetResponse.headers);
-  if (isHtml) {
+  // Safari/WebKit requires COEP: require-corp (it ignores credentialless) to enable SharedArrayBuffer.
+  if (isHtml || isJsModuleOrWorker) {
     headers.set("Cross-Origin-Opener-Policy", "same-origin");
-    headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+    headers.set("Cross-Origin-Embedder-Policy", "require-corp");
   }
-  if (isRuntimeOrAsset) {
+  if (isSameOriginAsset) {
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
   }
   return new Response(assetResponse.body, {
@@ -45,9 +70,192 @@ function applyIsolationAndCorsHeaders(
   });
 }
 
+async function serveSplitFastMrx(request: Request, url: URL, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  const part0Req = new Request(new URL(`${FAST_MRX_PATH}.part0`, url.origin).toString(), {
+    method: request.method,
+  });
+  const part1Req = new Request(new URL(`${FAST_MRX_PATH}.part1`, url.origin).toString(), {
+    method: request.method,
+  });
+
+  const [r0, r1] = await Promise.all([env.ASSETS.fetch(part0Req), env.ASSETS.fetch(part1Req)]);
+  if (!r0.ok || !r1.ok) {
+    return new Response("Fast model asset not found", { status: 404 });
+  }
+
+  const l0 = Number(r0.headers.get("content-length") || 0);
+  const l1 = Number(r1.headers.get("content-length") || 0);
+  const headers = new Headers();
+  headers.set("Content-Type", "application/octet-stream");
+  headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  if (l0 > 0 && l1 > 0) {
+    headers.set("Content-Length", String(l0 + l1));
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        for (const resp of [r0, r1]) {
+          if (!resp.body) continue;
+          const reader = resp.body.getReader();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) controller.enqueue(value);
+          }
+        }
+        controller.close();
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+  });
+
+  return new Response(stream, { status: 200, headers });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<Response> {
+  const pushConfigured = Boolean(
+    env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_JWK && env.PUSH_SIGNING_SECRET
+  );
+
+  if (url.pathname === "/api/push/vapid-public-key" && request.method === "GET") {
+    return jsonResponse({
+      enabled: pushConfigured,
+      publicKey: pushConfigured ? env.VAPID_PUBLIC_KEY : null,
+    });
+  }
+
+  if (!pushConfigured || !env.PUSH_SIGNING_SECRET || !env.VAPID_PRIVATE_JWK) {
+    return jsonResponse({ error: "Web Push secrets are not configured on Worker." }, 503);
+  }
+
+  if (url.pathname === "/api/push/seal" && request.method === "POST") {
+    try {
+      const body = (await request.json()) as {
+        subscription?: PushSubscriptionShape;
+        lang?: "en" | "ar";
+      };
+      if (!body?.subscription) {
+        return jsonResponse({ error: "Missing subscription." }, 400);
+      }
+      const pushToken = await sealPushSubscription(
+        body.subscription,
+        env.PUSH_SIGNING_SECRET,
+        { lang: body.lang === "ar" ? "ar" : "en" }
+      );
+      return jsonResponse({ pushToken });
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : "Failed to seal subscription." },
+        400
+      );
+    }
+  }
+
+  if (url.pathname === "/api/push/notify" && request.method === "POST") {
+    try {
+      const body = (await request.json()) as {
+        pushToken?: string;
+        title?: string;
+        body?: string;
+      };
+      if (!body?.pushToken) {
+        return jsonResponse({ error: "Missing pushToken." }, 400);
+      }
+      const sub = await unsealPushSubscription(body.pushToken, env.PUSH_SIGNING_SECRET);
+      const isAr = sub.lang === "ar";
+      const notifTitle =
+        body.title || (isAr ? "اكتملت إزالة الموسيقى" : "YT Clean finished");
+      const notifBody =
+        body.body ||
+        (isAr
+          ? "اضغط لحفظ الفيديو النظيف في مكتبتك."
+          : "Tap to finish saving your clean video.");
+
+      const payloadBytes = new TextEncoder().encode(
+        JSON.stringify({
+          title: notifTitle,
+          body: notifBody,
+          resumeCloud: true,
+        })
+      );
+      const encrypted = await encryptWebPushPayload(
+        payloadBytes,
+        sub.keys.p256dh,
+        sub.keys.auth
+      );
+      const ep = new URL(sub.endpoint);
+      const audience = `${ep.protocol}//${ep.host}`;
+      const authHeader = await signVapidJwt(
+        audience,
+        env.VAPID_SUBJECT || "mailto:admin@yt-clean.mqrin.workers.dev",
+        env.VAPID_PRIVATE_JWK
+      );
+
+      const pushRes = await fetch(sub.endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: authHeader,
+          "Content-Encoding": "aes128gcm",
+          "Content-Type": "application/octet-stream",
+          TTL: "3600",
+          Urgency: "high",
+        },
+        body: encrypted,
+      });
+
+      if (!pushRes.ok) {
+        const errText = await pushRes.text().catch(() => pushRes.statusText);
+        return jsonResponse(
+          { ok: false, status: pushRes.status, error: errText.slice(0, 200) },
+          502
+        );
+      }
+
+      return jsonResponse({ ok: true, status: pushRes.status });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, error: err instanceof Error ? err.message : "Push relay failed." },
+        400
+      );
+    }
+  }
+
+  return jsonResponse({ error: "Not Found" }, 404);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/api/push/")) {
+      return handlePushRoutes(request, url, env);
+    }
+
+    if (url.pathname === FAST_MRX_PATH) {
+      return serveSplitFastMrx(request, url, env);
+    }
+
     const upstreamUrl = MODEL_UPSTREAMS[url.pathname];
     if (!upstreamUrl) {
       const assetResponse = await env.ASSETS.fetch(request);

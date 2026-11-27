@@ -65,6 +65,12 @@ if (!hasWorker || !hasOpfsWorker || !hasOrtWasm) {
   );
 }
 
+const mrxPart0 = join(distDir, "models", "mrx", "mrx-dq.int8.onnx.part0");
+const mrxPart1 = join(distDir, "models", "mrx", "mrx-dq.int8.onnx.part1");
+if (!existsSync(mrxPart0) || !existsSync(mrxPart1)) {
+  fail("dist/models/mrx/mrx-dq.int8.onnx.part0/1 missing. Run .venv/bin/python pwa/scripts/build-mrx-dq.py.");
+}
+
 for (const rel of assets) {
   if (rel === "./") continue;
   const target = join(distDir, rel.replace(/^\.\//, ""));

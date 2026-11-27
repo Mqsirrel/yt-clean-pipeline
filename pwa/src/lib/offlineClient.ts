@@ -19,6 +19,7 @@ export interface OfflineStageEvent {
   backend?: string;
   threads?: number;
   loadMs?: number;
+  modelVariant?: string;
 }
 
 class OfflineSeparatorClient {
@@ -128,6 +129,7 @@ class OfflineSeparatorClient {
     loudnorm?: boolean;
     postCleanup?: boolean;
     lowRam?: boolean;
+    forceSingleThread?: boolean;
     onStage?: (info: OfflineStageEvent) => void;
     signal?: AbortSignal;
   }): Promise<OfflineChunkResult> {
@@ -155,6 +157,7 @@ class OfflineSeparatorClient {
             backend: d.backend,
             threads: d.threads,
             loadMs: d.loadMs,
+            modelVariant: d.modelVariant,
           });
         } else if (d.type === "chunk_done") {
           cleanup();
@@ -193,6 +196,7 @@ class OfflineSeparatorClient {
           loudnorm: Boolean(params.loudnorm),
           postCleanup: params.postCleanup ?? true,
           lowRam: params.lowRam,
+          forceSingleThread: params.forceSingleThread,
           baseUrl: this.getBaseUrl(),
         },
         transfers
@@ -208,6 +212,7 @@ class OfflineSeparatorClient {
     sfxGain: number;
     loudnorm: boolean;
     lowRam?: boolean;
+    forceSingleThread?: boolean;
     onStage?: (info: OfflineStageEvent) => void;
     onProgress?: (pct: number, detail: string) => void;
     signal?: AbortSignal;
@@ -236,6 +241,7 @@ class OfflineSeparatorClient {
             backend: d.backend,
             threads: d.threads,
             loadMs: d.loadMs,
+            modelVariant: d.modelVariant,
           });
         } else if (d.type === "progress") {
           params.onProgress?.(d.pct, d.detail);
@@ -277,6 +283,7 @@ class OfflineSeparatorClient {
           sfxGain: params.sfxGain,
           loudnorm: params.loudnorm,
           lowRam: params.lowRam,
+          forceSingleThread: params.forceSingleThread,
           baseUrl: this.getBaseUrl(),
         },
         transfers
