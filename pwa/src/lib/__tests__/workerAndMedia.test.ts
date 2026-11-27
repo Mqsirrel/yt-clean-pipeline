@@ -71,6 +71,7 @@ describe("separatorCore worker engine", () => {
     const core = createSeparatorCore({
       loadSession: loadSession as never,
       separateFn: separateFn as never,
+      fetchFn: (async () => new Response("Not Found", { status: 404 })) as never,
       openCache: async () => fakeCache,
       hasWebGpu: async () => false,
       isCrossOriginIsolated: () => true,
@@ -611,6 +612,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     const core = createSeparatorCore({
       loadSession: loadSession as never,
       separateFn: separateFn as never,
+      fetchFn: (async () => new Response("Not Found", { status: 404 })) as never,
       openCache: async () => fakeCache,
       hasWebGpu: async () => true,
       isCrossOriginIsolated: () => true,
@@ -693,6 +695,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     const core = createSeparatorCore({
       loadSession: loadSession as never,
       separateFn: separateFn as never,
+      fetchFn: (async () => new Response("Not Found", { status: 404 })) as never,
       openCache: async () => fakeCache,
       hasWebGpu: async () => true,
       isCrossOriginIsolated: () => true,
@@ -720,5 +723,93 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
     expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("wasm");
     expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(2);
     expect(sent.at(-1)?.backendUsed).toBe("wasm");
+  });
+
+  it("emits stage='fallback' events when mrx-dq is unavailable and when multi-threaded WASM falls back to 1 thread", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const legacyMrxUrl = getSameOriginModelUrl("mrx", baseUrl);
+    const LEGACY_MRX_SHA =
+      "d876c92d224f5d8cd2207d528b23369da895a6de71fb24132416fcb16f9f8424";
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) =>
+        String(key) === legacyMrxUrl
+          ? new Response(new Uint8Array([1, 2, 3, 4]), {
+              status: 200,
+              headers: { "X-Verified-Sha256": LEGACY_MRX_SHA },
+            })
+          : undefined
+      ),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    let calls = 0;
+    const loadSession = vi.fn(
+      async (_bytes?: unknown, opts?: { backend?: string; threads?: number }) => {
+        calls += 1;
+        if (calls === 1 && (opts?.threads ?? 1) > 1) {
+          throw new Error("pthread init blocked");
+        }
+        return {
+          inputs: [{ name: "mag", dims: [1, 10, 10], type: "float32" as const }],
+          outputs: [{ name: "mask" }],
+          backend: "wasm" as const,
+          run: vi.fn(async () => ({})),
+          free: vi.fn(),
+        };
+      }
+    );
+
+    const separateFn = vi.fn(async (audio: Float32Array[], opts) => {
+      await opts.session?.("mrx", opts);
+      return {
+        stems: {
+          dialogue: audio.map((c) => new Float32Array(c)),
+          effects: audio.map(() => new Float32Array(audio[0].length)),
+        },
+        sampleRate: 44100,
+        residual: audio.map(() => new Float32Array(audio[0].length)),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      separateFn: separateFn as never,
+      openCache: async () => fakeCache,
+      fetchFn: vi.fn(async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch,
+      hasWebGpu: async () => false,
+      isCrossOriginIsolated: () => true,
+      getHardwareConcurrency: () => 4,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "fb_1",
+        channelData: [new Float32Array(500).fill(0.1)],
+        sampleRate: 44100,
+        model: "mrx",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        forceSingleThread: false,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(loadSession).toHaveBeenCalledTimes(2);
+    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(2);
+    expect(loadSession.mock.calls[1]?.[1]?.threads).toBe(1);
+
+    const fallbacks = sent.filter((m) => m.type === "stage" && m.stage === "fallback");
+    expect(
+      fallbacks.some((m) => m.fallbackFrom === "mrx-dq" && m.fallbackTo === "mrx-legacy")
+    ).toBe(true);
+    expect(
+      fallbacks.some((m) => m.fallbackFrom === "threads:2" && m.fallbackTo === "threads:1")
+    ).toBe(true);
   });
 });

@@ -140,6 +140,8 @@ export interface Messages {
   safeLowRamNotice: string;
   diagTitle: string;
   diagShareCopy: string;
+  diagSaveTxt: string;
+  diagSavedTxt: string;
   diagCopied: string;
   diagShared: string;
   diagClear: string;
@@ -293,6 +295,8 @@ export const MESSAGES: Record<Language, Messages> = {
     safeLowRamNotice: "Previous run hit device memory limits — Ultra-Low-RAM mode enabled automatically.",
     diagTitle: "Diagnostics & feedback",
     diagShareCopy: "Share / Copy debug logs",
+    diagSaveTxt: "Save .txt",
+    diagSavedTxt: "Diagnostics .txt saved!",
     diagCopied: "Logs copied!",
     diagShared: "Logs ready to share!",
     diagClear: "Clear",
@@ -444,6 +448,8 @@ export const MESSAGES: Record<Language, Messages> = {
     safeLowRamNotice: "توقف التشغيل السابق بسبب الذاكرة — تم تفعيل وضع الذاكرة المنخفضة تلقائيًا.",
     diagTitle: "سجل التشخيص والأخطاء",
     diagShareCopy: "مشاركة / نسخ سجل التشخيص",
+    diagSaveTxt: "حفظ .txt",
+    diagSavedTxt: "تم حفظ ملف التشخيص (.txt)!",
     diagCopied: "تم نسخ السجل!",
     diagShared: "تم تجهيز السجل للمشاركة!",
     diagClear: "مسح",

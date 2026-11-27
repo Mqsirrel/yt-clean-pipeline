@@ -18,9 +18,14 @@ import {
 import { remuxWithCleanM4a } from "../media.ts";
 import {
   clearDiagLogs,
+  collectAsyncEnvironmentExtras,
+  createDiagRunId,
   formatDiagnosticReport,
+  formatDiagnosticReportAsync,
   getDiagEntries,
   logDiag,
+  resetCachedDiagEnvForTests,
+  saveDiagnosticReportTxt,
 } from "../diagnostics.ts";
 import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "../hfSpace.ts";
 import {
@@ -624,6 +629,8 @@ function createMemoryStorage(): Storage {
 describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    resetCachedDiagEnvForTests();
     delete (globalThis as { localStorage?: Storage }).localStorage;
   });
 
@@ -632,9 +639,13 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     (globalThis as { localStorage?: Storage }).localStorage = ls;
     clearDiagLogs();
 
+    const runId = createDiagRunId();
+    expect(runId.startsWith("r_")).toBe(true);
+
     for (let i = 0; i < 140; i++) {
       logDiag("chunk_progress", {
         idx: i,
+        runId,
         fileName: "secret_video.mp4",
         hfToken: "hf_secret_abc",
         note: "Bearer hf_inline_token_123456 ok",
@@ -644,6 +655,7 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     const entries = getDiagEntries();
     expect(entries.length).toBeLessThanOrEqual(120);
     expect(entries.at(-1)?.data?.idx).toBe(139);
+    expect(entries.at(-1)?.data?.runId).toBe(runId);
     expect(entries.at(-1)?.data?.fileName).toBeUndefined();
     expect(entries.at(-1)?.data?.hfToken).toBeUndefined();
 
@@ -653,6 +665,100 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     expect(report).not.toContain("hf_inline_token_123456");
     expect(report).not.toContain("hf_leakedToken99");
     expect(report).toContain("hf_[REDACTED]");
+  });
+
+  it("captures active swCache and storage quota via collectAsyncEnvironmentExtras and formatDiagnosticReportAsync", async () => {
+    const ls = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = ls;
+    resetCachedDiagEnvForTests();
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["audio-neural", "ytclean-pwa-wasm", "ytclean-pwa-abc12345"]),
+    });
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0",
+      onLine: true,
+      serviceWorker: { controller: {} },
+      storage: {
+        getDirectory: vi.fn(),
+        estimate: vi.fn(async () => ({
+          usage: 45.5 * 1024 * 1024,
+          quota: 1024 * 1024 * 1024,
+        })),
+      },
+    });
+
+    const extras = await collectAsyncEnvironmentExtras(500);
+    expect(extras.swCache).toBe("ytclean-pwa-abc12345");
+    expect(extras.storageUsageMb).toBe(45.5);
+    expect(extras.storageQuotaMb).toBe(1024);
+
+    const parsed = JSON.parse(await formatDiagnosticReportAsync());
+    expect(parsed.env.swControlled).toBe(true);
+    expect(parsed.env.swCache).toBe("ytclean-pwa-abc12345");
+    expect(parsed.env.storageUsageMb).toBe(45.5);
+    expect(parsed.env.storageQuotaMb).toBe(1024);
+
+    resetCachedDiagEnvForTests();
+    vi.stubGlobal("caches", { keys: vi.fn(async () => Promise.reject(new Error("blocked"))) });
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0",
+      onLine: true,
+      storage: {
+        estimate: vi.fn(async () => Promise.reject(new Error("denied"))),
+      },
+    });
+    const fallbackExtras = await collectAsyncEnvironmentExtras(500);
+    expect(fallbackExtras).toEqual({
+      swCache: null,
+      storageUsageMb: null,
+      storageQuotaMb: null,
+    });
+  });
+
+  it("shares .txt diagnostic file on touch devices and falls back to anchor download on desktop", async () => {
+    const shareSpy = vi.fn(async () => {});
+    const canShareSpy = vi.fn(() => true);
+    vi.stubGlobal("navigator", {
+      userAgent: "iPhone",
+      maxTouchPoints: 5,
+      canShare: canShareSpy,
+      share: shareSpy,
+    });
+
+    const touchRes = await saveDiagnosticReportTxt('{"ok":true}');
+    expect(touchRes).toBe("shared");
+    expect(canShareSpy).toHaveBeenCalledTimes(1);
+    expect(shareSpy).toHaveBeenCalledTimes(1);
+    const sharedArg = (shareSpy.mock.calls[0] as unknown[] | undefined)?.[0] as
+      | { files?: File[] }
+      | undefined;
+    expect(sharedArg?.files?.[0]?.name).toMatch(/^yt-clean-diagnostics-\d{8}-\d{6}\.txt$/);
+
+    // Desktop fallback via anchor download
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64)",
+      maxTouchPoints: 0,
+    });
+    const clickSpy = vi.fn();
+    const appendSpy = vi.fn();
+    const removeSpy = vi.fn();
+    vi.stubGlobal("document", {
+      body: { appendChild: appendSpy, removeChild: removeSpy },
+      createElement: vi.fn(() => ({
+        href: "",
+        download: "",
+        style: {},
+        click: clickSpy,
+      })),
+    });
+    const createObjSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:diag-1");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const desktopRes = await saveDiagnosticReportTxt('{"ok":true}');
+    expect(desktopRes).toBe("downloaded");
+    expect(createObjSpy).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
   });
 
   it("saves, expires, and clears pendingCloudJob in localStorage", async () => {

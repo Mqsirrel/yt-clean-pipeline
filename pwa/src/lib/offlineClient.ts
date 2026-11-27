@@ -20,6 +20,9 @@ export interface OfflineStageEvent {
   threads?: number;
   loadMs?: number;
   modelVariant?: string;
+  fallbackFrom?: string;
+  fallbackTo?: string;
+  reason?: string;
 }
 
 class OfflineSeparatorClient {
@@ -158,6 +161,9 @@ class OfflineSeparatorClient {
             threads: d.threads,
             loadMs: d.loadMs,
             modelVariant: d.modelVariant,
+            fallbackFrom: d.fallbackFrom,
+            fallbackTo: d.fallbackTo,
+            reason: d.reason,
           });
         } else if (d.type === "chunk_done") {
           cleanup();
@@ -242,6 +248,9 @@ class OfflineSeparatorClient {
             threads: d.threads,
             loadMs: d.loadMs,
             modelVariant: d.modelVariant,
+            fallbackFrom: d.fallbackFrom,
+            fallbackTo: d.fallbackTo,
+            reason: d.reason,
           });
         } else if (d.type === "progress") {
           params.onProgress?.(d.pct, d.detail);

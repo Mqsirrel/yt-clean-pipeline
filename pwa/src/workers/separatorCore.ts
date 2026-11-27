@@ -18,11 +18,14 @@ export interface CacheCheckResult {
 }
 
 export interface StageEventInfo {
-  stage: "model_load_start" | "model_load_done";
+  stage: "model_load_start" | "model_load_done" | "fallback";
   backend: "webgpu" | "wasm";
   threads: number;
   loadMs?: number;
   modelVariant?: ModelVariant;
+  fallbackFrom?: string;
+  fallbackTo?: string;
+  reason?: string;
 }
 
 export type WorkerRequest =
@@ -380,13 +383,14 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
   async function fetchModelBytesSafe(
     model: OfflineModelId,
     baseUrl: string
-  ): Promise<{ bytes: Uint8Array; variant: ModelVariant }> {
+  ): Promise<{ bytes: Uint8Array; variant: ModelVariant; fallbackReason?: string }> {
     const expectedSha = models[model].sha256;
     const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
     const hostedUrl = getHostedModelUrl(model);
     const store = await openCache("audio-neural");
 
     // Prefer native dynamic-INT8 MRX (mrx-dq.int8.onnx) when available
+    let dqReason: string | undefined;
     if (model === "mrx") {
       const fastUrl = getSameOriginFastMrxUrl(baseUrl);
       if (store) {
@@ -407,6 +411,13 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           }
           return { bytes: fastBytes, variant: "mrx-dq" };
         }
+        dqReason = "mrx_dq_sha_mismatch";
+      } else if (fastRes) {
+        dqReason = fastCt.includes("text/html")
+          ? "mrx_dq_html"
+          : `mrx_dq_http_${fastRes.status}`;
+      } else {
+        dqReason = "mrx_dq_fetch_error";
       }
     }
 
@@ -415,11 +426,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     if (store) {
       const cachedSame = await readCachedVerifiedBytes(store, sameOriginUrl, expectedSha);
       if (cachedSame) {
-        return { bytes: cachedSame, variant: fallbackVariant };
+        return { bytes: cachedSame, variant: fallbackVariant, fallbackReason: dqReason };
       }
       const cachedHosted = await readCachedVerifiedBytes(store, hostedUrl, expectedSha);
       if (cachedHosted) {
-        return { bytes: cachedHosted, variant: fallbackVariant };
+        return { bytes: cachedHosted, variant: fallbackVariant, fallbackReason: dqReason };
       }
     }
 
@@ -444,7 +455,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       await storeVerifiedBytes(store, sameOriginUrl, bytes, expectedSha);
     }
 
-    return { bytes, variant: fallbackVariant };
+    return { bytes, variant: fallbackVariant, fallbackReason: dqReason };
   }
 
   function wrapSeparateSession(real: OrtSession): SeparateSession {
@@ -496,7 +507,21 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     const tLoad = performance.now();
 
     try {
-      const { bytes: modelBytes, variant } = await fetchModelBytesSafe(model, baseUrl);
+      const { bytes: modelBytes, variant, fallbackReason } = await fetchModelBytesSafe(
+        model,
+        baseUrl
+      );
+      if (fallbackReason) {
+        onStage?.({
+          stage: "fallback",
+          backend: device,
+          threads: desiredThreads,
+          modelVariant: variant,
+          fallbackFrom: "mrx-dq",
+          fallbackTo: variant,
+          reason: fallbackReason,
+        });
+      }
       onStage?.({
         stage: "model_load_start",
         backend: device,
@@ -524,6 +549,15 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       } catch (firstErr) {
         if (desiredThreads > 1 && device === "wasm") {
           actualThreads = 1;
+          onStage?.({
+            stage: "fallback",
+            backend: "wasm",
+            threads: 1,
+            modelVariant: variant,
+            fallbackFrom: `threads:${desiredThreads}`,
+            fallbackTo: "threads:1",
+            reason: firstErr instanceof Error ? firstErr.message : String(firstErr),
+          });
           real = await loadSession(modelBytes, {
             backend: "wasm",
             threads: 1,
@@ -745,6 +779,19 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         } catch (err) {
           if (backendUsed === "webgpu") {
             backendUsed = "wasm";
+            reportStage({
+              stage: "fallback",
+              backend: "wasm",
+              threads: resolveSafeWasmThreads(
+                isCrossOriginIsolated(),
+                getHardwareConcurrency(),
+                effectiveLowRam,
+                forceSingleThread
+              ),
+              fallbackFrom: "webgpu",
+              fallbackTo: "wasm",
+              reason: err instanceof Error ? err.message : String(err),
+            });
             finalChannels = await runChunkCore({
               sliceData: msg.channelData,
               sampleRate: msg.sampleRate,
@@ -826,6 +873,19 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           } catch (err) {
             if (backendUsed === "webgpu") {
               backendUsed = "wasm";
+              reportStage({
+                stage: "fallback",
+                backend: "wasm",
+                threads: resolveSafeWasmThreads(
+                  isCrossOriginIsolated(),
+                  getHardwareConcurrency(),
+                  effectiveLowRam,
+                  forceSingleThread
+                ),
+                fallbackFrom: "webgpu",
+                fallbackTo: "wasm",
+                reason: err instanceof Error ? err.message : String(err),
+              });
               post({
                 type: "progress",
                 id: msg.id,

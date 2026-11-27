@@ -7,6 +7,7 @@ import {
   Cloud,
   Copy,
   Download,
+  FileDown,
   HardDrive,
   Loader2,
   Monitor,
@@ -19,6 +20,8 @@ import {
 import {
   clearDiagLogs,
   formatDiagnosticReport,
+  primeDiagnosticsEnv,
+  saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "../lib/diagnostics.ts";
 import { checkSpaceHealth } from "../lib/hfSpace.ts";
@@ -100,6 +103,7 @@ export function SettingsModal({
       setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim()));
       setNotifPerm(getNotificationPermission());
       setDiagNotice(null);
+      void primeDiagnosticsEnv();
     }
   }, [open, hfSpaceUrl, hfToken]);
 
@@ -443,20 +447,36 @@ export function SettingsModal({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              const report = formatDiagnosticReport({ cacheStatus, lastError });
-              void shareOrCopyDiagnosticReport(report).then((res) => {
-                if (res === "shared") setDiagNotice(t.diagShared);
-                else if (res === "copied") setDiagNotice(t.diagCopied);
-              });
-            }}
-            className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
-          >
-            <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>{t.diagShareCopy}</span>
-          </button>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const report = formatDiagnosticReport({ cacheStatus, lastError });
+                void shareOrCopyDiagnosticReport(report).then((res) => {
+                  if (res === "shared") setDiagNotice(t.diagShared);
+                  else if (res === "copied") setDiagNotice(t.diagCopied);
+                });
+              }}
+              className="flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
+            >
+              <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>{t.diagShareCopy}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const report = formatDiagnosticReport({ cacheStatus, lastError });
+                void saveDiagnosticReportTxt(report).then((res) => {
+                  if (res === "shared") setDiagNotice(t.diagShared);
+                  else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
+                });
+              }}
+              className="flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
+            >
+              <FileDown className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>{t.diagSaveTxt}</span>
+            </button>
+          </div>
 
           {diagNotice && (
             <p className="rounded-xl bg-[var(--sage-soft)] px-3 py-1.5 text-center text-[11px] font-medium text-[var(--sage-ink)]">

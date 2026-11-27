@@ -7,6 +7,7 @@ import {
   Cloud,
   Copy,
   Cpu,
+  FileDown,
   Film,
   Loader2,
   Moon,
@@ -36,8 +37,11 @@ const SettingsModal = lazy(() =>
 );
 import { encodeWavBlob, sanitizeStem } from "./lib/audioMath.ts";
 import {
+  createDiagRunId,
   formatDiagnosticReport,
   logDiag,
+  primeDiagnosticsEnv,
+  saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "./lib/diagnostics.ts";
 import { normalizeSpaceUrl, resumeHFSpaceJob, separateOnHFSpace } from "./lib/hfSpace.ts";
@@ -238,6 +242,7 @@ export default function App() {
   const processingRef = useRef(false);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const resumeCloudRef = useRef<(() => Promise<void>) | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
 
   const refreshLibrary = useCallback(async () => {
     const items = await listLibraryItems().catch(() => [] as OfflineLibraryItem[]);
@@ -274,6 +279,13 @@ export default function App() {
     if (pendingCloudJob) {
       logDiag("cloud_resume_found", { hasVideo: pendingCloudJob.hasVideo });
     }
+    void primeDiagnosticsEnv().then((envExtras) => {
+      logDiag("env_probe", {
+        swCache: envExtras.swCache,
+        usageMb: envExtras.storageUsageMb,
+        quotaMb: envExtras.storageQuotaMb,
+      });
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -283,6 +295,11 @@ export default function App() {
 
   useEffect(() => {
     const onVisibility = () => {
+      logDiag("app_visibility", {
+        state: document.visibilityState,
+        processing: processingRef.current,
+        runId: activeRunIdRef.current ?? undefined,
+      });
       if (document.visibilityState !== "visible") return;
       if (!processingRef.current) {
         setPendingCloudJob(loadPendingCloudJob());
@@ -316,6 +333,14 @@ export default function App() {
     void shareOrCopyDiagnosticReport(report).then((res) => {
       if (res === "shared") setDiagNotice(t.diagShared);
       else if (res === "copied") setDiagNotice(t.diagCopied);
+    });
+  };
+
+  const handleSaveDiagTxt = () => {
+    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
+    void saveDiagnosticReportTxt(report).then((res) => {
+      if (res === "shared") setDiagNotice(t.diagShared);
+      else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
     });
   };
 
@@ -623,8 +648,11 @@ export default function App() {
     abortRef.current = controller;
     const t0 = performance.now();
     const sfxGain = SFX_GAIN_MAP[sfxLevel];
+    const runId = createDiagRunId();
+    activeRunIdRef.current = runId;
 
     logDiag("job_start", {
+      runId,
       target: plan.target,
       requestedQuality: qualityPref,
       model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
@@ -668,6 +696,7 @@ export default function App() {
         dualTrack,
         safeLowRam,
         enableCheckpoint: true,
+        runId,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -726,7 +755,7 @@ export default function App() {
           };
           savePendingCloudJob(baseJob);
           setPendingCloudJob(baseJob);
-          logDiag("cloud_event_saved", { hasVideo: info.hasVideo });
+          logDiag("cloud_event_saved", { runId, hasVideo: info.hasVideo });
           void opfsStagePromise.then((opfsName) => {
             if (opfsName && !cloudCompleted) {
               const updated = { ...baseJob, opfsFileName: opfsName };
@@ -750,7 +779,7 @@ export default function App() {
           setProgressPct(pct);
           setStageDetail(detail);
         },
-        { dualTrack }
+        { dualTrack, runId }
       );
       cloudCompleted = true;
       await clearPendingCloudJob(await opfsStagePromise);
@@ -774,6 +803,12 @@ export default function App() {
             throw cloudErr;
           }
           if (processingPref === "auto" && !forceLocal) {
+            logDiag("fallback", {
+              runId,
+              from: "cloud",
+              to: "device",
+              reason: cloudErr instanceof Error ? cloudErr.message : String(cloudErr),
+            });
             setFallbackNotice(t.fallbackNotice);
             setProgressPct(8);
             outcome = await runDevicePipeline(plan.fallbackOfflineModel);
@@ -787,7 +822,7 @@ export default function App() {
       }
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
-      logDiag("job_done", { elapsedSec, engine: outcome.engineLabel });
+      logDiag("job_done", { runId, elapsedSec, engine: outcome.engineLabel });
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title,
@@ -822,13 +857,18 @@ export default function App() {
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
-        logDiag("job_error", { msg: err instanceof Error ? err.message : String(err) });
+        logDiag("job_error", {
+          runId,
+          msg: err instanceof Error ? err.message : String(err),
+        });
         setErrorMsg(humanizeErrorMessage(err, lang));
         setPendingLocalCkpt(loadLocalCheckpoint());
       } else {
-        logDiag("job_cancelled");
+        logDiag("job_cancelled", { runId });
       }
     } finally {
+      activeRunIdRef.current = null;
+      void primeDiagnosticsEnv();
       try {
         localStorage.removeItem(LS_INFLIGHT_SEP);
       } catch {
@@ -863,6 +903,8 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const t0 = performance.now();
+    const runId = createDiagRunId();
+    activeRunIdRef.current = runId;
 
     try {
       const origFile = await readCheckpointOriginalFile(ckpt);
@@ -889,6 +931,7 @@ export default function App() {
         safeLowRam,
         enableCheckpoint: true,
         resumeCheckpoint: ckpt,
+        runId,
         onProgress: (pct, detail) => {
           setProgressPct(pct);
           setStageDetail(detail);
@@ -925,14 +968,19 @@ export default function App() {
       setProgressPct(100);
       setStageDetail("Done!");
       setPlayingItem(newItem);
-      logDiag("ckpt_resume_done", { elapsedSec });
+      logDiag("ckpt_resume_done", { runId, elapsedSec });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
-        logDiag("ckpt_resume_error", { msg: err instanceof Error ? err.message : String(err) });
+        logDiag("ckpt_resume_error", {
+          runId,
+          msg: err instanceof Error ? err.message : String(err),
+        });
         setErrorMsg(humanizeErrorMessage(err, lang));
       }
     } finally {
+      activeRunIdRef.current = null;
+      void primeDiagnosticsEnv();
       try {
         localStorage.removeItem(LS_INFLIGHT_SEP);
       } catch {
@@ -961,7 +1009,13 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const t0 = performance.now();
-    logDiag("cloud_resume_start", { hasVideo: job.hasVideo, hasOpfs: Boolean(job.opfsFileName) });
+    const runId = createDiagRunId();
+    activeRunIdRef.current = runId;
+    logDiag("cloud_resume_start", {
+      runId,
+      hasVideo: job.hasVideo,
+      hasOpfs: Boolean(job.opfsFileName),
+    });
 
     try {
       const hfRes = await resumeHFSpaceJob({
@@ -986,7 +1040,7 @@ export default function App() {
               setProgressPct(pct);
               setStageDetail(detail);
             },
-            { dualTrack: job.dualTrack }
+            { dualTrack: job.dualTrack, runId }
           )
         : {
             blob: hfRes.cleanBlob,
@@ -1020,14 +1074,19 @@ export default function App() {
       setProgressPct(100);
       setStageDetail("Done!");
       setPlayingItem(newItem);
-      logDiag("cloud_resume_done", { elapsedSec, remuxedVideo: remuxed.hasVideo });
+      logDiag("cloud_resume_done", { runId, elapsedSec, remuxedVideo: remuxed.hasVideo });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
-        logDiag("cloud_resume_error", { msg: err instanceof Error ? err.message : String(err) });
+        logDiag("cloud_resume_error", {
+          runId,
+          msg: err instanceof Error ? err.message : String(err),
+        });
         setErrorMsg(humanizeErrorMessage(err, lang));
       }
     } finally {
+      activeRunIdRef.current = null;
+      void primeDiagnosticsEnv();
       abortRef.current = null;
       setProcessing(false);
       setActiveTarget(null);
@@ -1217,6 +1276,14 @@ export default function App() {
                 >
                   <Bug className="h-3 w-3 text-[var(--accent)]" />
                   <span>{t.diagShareCopy}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveDiagTxt}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
+                >
+                  <FileDown className="h-3 w-3 text-[var(--accent)]" />
+                  <span>{t.diagSaveTxt}</span>
                 </button>
                 <button
                   type="button"
@@ -1859,6 +1926,14 @@ export default function App() {
                 >
                   <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span>{t.diagShareCopy}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveDiagTxt}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
+                >
+                  <FileDown className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{t.diagSaveTxt}</span>
                 </button>
                 {diagNotice && (
                   <span className="text-[11px] font-medium text-[var(--ink-primary)]">

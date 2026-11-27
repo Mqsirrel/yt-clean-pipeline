@@ -25,7 +25,7 @@ import {
   spliceCrossfadeChunk,
   type StreamingGainState,
 } from "./audioMath.ts";
-import { logDiag } from "./diagnostics.ts";
+import { createDiagRunId, logDiag } from "./diagnostics.ts";
 import {
   clearLocalCheckpoint,
   createLocalCheckpointWriter,
@@ -87,6 +87,7 @@ export interface StreamSeparateRemuxParams {
   safeLowRam?: boolean;
   enableCheckpoint?: boolean;
   resumeCheckpoint?: LocalCheckpoint;
+  runId?: string;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
 }
@@ -230,7 +231,8 @@ async function createOpfsWorkerTarget(
  * Use Origin Private File System (OPFS) via Dedicated Sync Worker (works on iOS Safari 15.2+)
  * or main-thread createWritable, falling back cleanly to BufferTarget in Private Browsing.
  */
-async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
+async function createLowRamMp4Target(runId?: string): Promise<LowRamMp4Target> {
+  let fallbackReason: string | undefined;
   try {
     if (typeof navigator !== "undefined" && navigator.storage?.getDirectory) {
       const root = await navigator.storage.getDirectory();
@@ -245,6 +247,12 @@ async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
       if (typeof handle.createWritable === "function") {
         const writable = (await handle.createWritable()) as unknown;
         if (writable instanceof WritableStream) {
+          logDiag("fallback", {
+            runId,
+            from: "opfs-sync-worker",
+            to: "opfs-writable",
+            reason: "sync_worker_unavailable",
+          });
           const target = new StreamTarget(writable as WritableStream<StreamTargetChunk>, {
             chunked: true,
             chunkSize: 4 * 1024 * 1024,
@@ -263,12 +271,25 @@ async function createLowRamMp4Target(): Promise<LowRamMp4Target> {
         }
         // Close unused non-WritableStream if any
         await (writable as { close?: () => Promise<void> })?.close?.().catch(() => {});
+        fallbackReason = "opfs_writable_not_stream";
+      } else {
+        fallbackReason = "opfs_writable_unsupported";
       }
       await root.removeEntry(tempName).catch(() => {});
+    } else {
+      fallbackReason = "opfs_api_missing";
     }
-  } catch {
+  } catch (err) {
     // Fall back silently to BufferTarget if OPFS is restricted
+    fallbackReason = err instanceof Error ? err.message : String(err);
   }
+
+  logDiag("fallback", {
+    runId,
+    from: "opfs",
+    to: "buffer",
+    reason: fallbackReason ?? "opfs_restricted",
+  });
 
   const bufferTarget = new BufferTarget();
   return {
@@ -738,10 +759,13 @@ export async function streamSeparateAndRemux(
     canStreamMediabunny = false;
   }
 
+  const runId = params.runId ?? createDiagRunId();
+  const tStream0 = performance.now();
   const isMobile = isMobileOrIos();
   const effectiveLowRam = Boolean(safeLowRam || isMobile);
 
   logDiag("stream_init", {
+    runId,
     hasVideo: info.hasVideo,
     durationSec: Number(info.durationSec.toFixed(1)),
     canStreamMediabunny,
@@ -753,12 +777,22 @@ export async function streamSeparateAndRemux(
   if (!canStreamMediabunny || !audioTrack || !chosenCodec) {
     input.dispose();
     if (info.hasVideo && !chosenCodec) {
-      logDiag("webcodecs_missing", { hasVideo: true });
+      logDiag("webcodecs_missing", { runId, hasVideo: true });
       throw new Error("Browser WebCodecs audio encoder (AAC/Opus) is required to mux MP4 video.");
     }
+    logDiag("fallback", {
+      runId,
+      from: "mediabunny-stream",
+      to: "full-decode",
+      reason: !chosenCodec ? "no_audio_encoder" : "audio_track_decode_unsupported",
+    });
+    const tDec0 = performance.now();
     const decoded = await decodeAudioToPcm(file, onProgress);
+    const decodeMs = Math.round(performance.now() - tDec0);
     if (signal?.aborted) throw new Error("Cancelled");
     onProgress?.(22, "Removing music…");
+    let modelLoadMs = 0;
+    const tInf0 = performance.now();
     const sepRes = await offlineClient.separate({
       channelData: decoded.channelData,
       sampleRate: decoded.sampleRate,
@@ -768,23 +802,46 @@ export async function streamSeparateAndRemux(
       loudnorm,
       lowRam: effectiveLowRam,
       onStage: (st) => {
+        if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
+          modelLoadMs += st.loadMs;
+        }
         logDiag(st.stage, {
+          runId,
           backend: st.backend,
           threads: st.threads,
           loadMs: st.loadMs,
+          modelVariant: st.modelVariant,
+          from: st.fallbackFrom,
+          to: st.fallbackTo,
+          reason: st.reason,
         });
       },
       onProgress,
       signal,
     });
+    const totalSepMs = performance.now() - tInf0;
+    const tMux0 = performance.now();
     const remuxed = await remuxWithCleanPcm(
       file,
       sepRes.channelData,
       sepRes.sampleRate,
       baseName,
       onProgress,
-      { dualTrack }
+      { dualTrack, runId }
     );
+    const muxMs = Math.round(performance.now() - tMux0);
+    const totalMs = Math.round(performance.now() - tStream0);
+    const audioDur = info.durationSec || decoded.durationSec;
+    logDiag("stream_done", {
+      runId,
+      mode: "full-decode",
+      totalMs,
+      modelLoadMs: Math.round(modelLoadMs),
+      decodeMs,
+      inferMs: Math.max(0, Math.round(totalSepMs - modelLoadMs)),
+      muxMs,
+      realTimeFactor: audioDur > 0 ? Number((totalMs / 1000 / audioDur).toFixed(2)) : null,
+    });
     return {
       ...remuxed,
       backendUsed: sepRes.backendUsed,
@@ -793,8 +850,8 @@ export async function streamSeparateAndRemux(
   }
 
   onProgress?.(10, "Reading audio…");
-  const lowRamTarget = await createLowRamMp4Target();
-  logDiag("target_ready", { mode: lowRamTarget.mode });
+  const lowRamTarget = await createLowRamMp4Target(runId);
+  logDiag("target_ready", { runId, mode: lowRamTarget.mode });
   let output: Output<Mp4OutputFormat, BufferTarget | StreamTarget> | null = null;
   let vPumper: InterleavedPacketPumper | null = null;
   let origAPumper: InterleavedPacketPumper | null = null;
@@ -950,6 +1007,7 @@ export async function streamSeparateAndRemux(
       );
       processedInputFrames = Math.round(resumeFromSec * TARGET_SEPARATION_SAMPLE_RATE);
       logDiag("ckpt_replayed", {
+        runId,
         emittedFrames,
         resumeFromSec: Number(resumeFromSec.toFixed(1)),
       });
@@ -963,17 +1021,34 @@ export async function streamSeparateAndRemux(
       );
     }
 
+    let decodeMs = 0;
+    let totalChunkMs = 0;
+    let modelLoadMs = 0;
+    let muxMs = 0;
+    let muxWaitMs = 0;
+
     let prevWrite: Promise<void> = Promise.resolve();
     let writeError: unknown = null;
     const enqueueWrite = async (fn: () => Promise<void>) => {
+      const tWait0 = performance.now();
       await prevWrite;
+      muxWaitMs += performance.now() - tWait0;
       if (writeError) throw writeError;
-      prevWrite = fn().catch((err) => {
+      prevWrite = (async () => {
+        const tMux0 = performance.now();
+        try {
+          await fn();
+        } finally {
+          muxMs += performance.now() - tMux0;
+        }
+      })().catch((err) => {
         writeError = err;
       });
     };
     const flushWrites = async () => {
+      const tWait0 = performance.now();
       await prevWrite;
+      muxWaitMs += performance.now() - tWait0;
       if (writeError) throw writeError;
     };
 
@@ -1057,6 +1132,7 @@ export async function streamSeparateAndRemux(
       if (thisChunkIdx === 0) {
         onProgress?.(13, "Loading AI engine…");
         logDiag("first_chunk_start", {
+          runId,
           winSec: winCfg.winSec,
           channels: outChannels,
           effectiveLowRam,
@@ -1077,11 +1153,18 @@ export async function streamSeparateAndRemux(
         lowRam: effectiveLowRam,
         forceSingleThread,
         onStage: (st) => {
+          if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
+            modelLoadMs += st.loadMs;
+          }
           logDiag(st.stage, {
+            runId,
             backend: st.backend,
             threads: st.threads,
             loadMs: st.loadMs,
             modelVariant: st.modelVariant,
+            from: st.fallbackFrom,
+            to: st.fallbackTo,
+            reason: st.reason,
           });
           if (st.stage === "model_load_done") {
             onProgress?.(16, "Removing music…");
@@ -1090,11 +1173,13 @@ export async function streamSeparateAndRemux(
         signal,
       });
       chunkCount += 1;
-      const chunkMs = Math.round(performance.now() - tChunk0);
+      const rawChunkMs = performance.now() - tChunk0;
+      totalChunkMs += rawChunkMs;
+      const chunkMs = Math.round(rawChunkMs);
       if (thisChunkIdx === 0) {
-        logDiag("first_chunk_done", { ms: chunkMs, backend: sepRes.backendUsed });
+        logDiag("first_chunk_done", { runId, ms: chunkMs, backend: sepRes.backendUsed });
       } else if (chunkCount % 5 === 0) {
-        logDiag("chunk_progress", { chunks: chunkCount, lastMs: chunkMs });
+        logDiag("chunk_progress", { runId, chunks: chunkCount, lastMs: chunkMs });
       }
       finalBackendUsed = sepRes.backendUsed;
 
@@ -1146,7 +1231,15 @@ export async function streamSeparateAndRemux(
 
     try {
       const sinkIter = resumeFromSec > 0 ? sink.buffers(resumeFromSec) : sink.buffers();
-      for await (const wrapped of sinkIter) {
+      const iter = sinkIter[Symbol.asyncIterator]();
+      while (true) {
+        const tDec0 = performance.now();
+        const step = await iter.next();
+        if (step.done) {
+          decodeMs += performance.now() - tDec0;
+          break;
+        }
+        const wrapped = step.value;
         if (signal?.aborted) throw new Error("Cancelled");
         const buf = wrapped.buffer;
         const srcRate = buf.sampleRate;
@@ -1156,6 +1249,7 @@ export async function streamSeparateAndRemux(
         if (resumeFromSec > 0) {
           const bufEndSec = wrapped.timestamp + buf.duration;
           if (bufEndSec <= resumeFromSec + 1e-5) {
+            decodeMs += performance.now() - tDec0;
             continue;
           }
           if (wrapped.timestamp < resumeFromSec) {
@@ -1164,7 +1258,10 @@ export async function streamSeparateAndRemux(
               Math.max(0, Math.round((resumeFromSec - wrapped.timestamp) * srcRate))
             );
           }
-          if (skipSamples >= buf.length) continue;
+          if (skipSamples >= buf.length) {
+            decodeMs += performance.now() - tDec0;
+            continue;
+          }
         }
 
         const sliceLen = buf.length - skipSamples;
@@ -1193,6 +1290,7 @@ export async function streamSeparateAndRemux(
           }
           pendingFrames += addedFrames;
         }
+        decodeMs += performance.now() - tDec0;
 
         // First window takes full windowFrames, subsequent windows advance by stepFrames + prepend overlapFrames
         const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
@@ -1211,6 +1309,7 @@ export async function streamSeparateAndRemux(
 
       await flushWrites();
 
+      const tFinalMux0 = performance.now();
       if (tailState.clean && (tailState.clean[0]?.length ?? 0) > 0) {
         applyStreamingGainInPlace(tailState.clean, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
         await feedPcmInSlices(cleanAudioSource, tailState.clean, TARGET_SEPARATION_SAMPLE_RATE);
@@ -1223,7 +1322,24 @@ export async function streamSeparateAndRemux(
       await Promise.all([vPumper?.flushAndClose(), origAPumper?.flushAndClose()]);
       onProgress?.(97, "Saving video…");
       await output.finalize();
-      logDiag("stream_done", { chunks: chunkCount, mode: lowRamTarget.mode });
+      muxMs += performance.now() - tFinalMux0;
+
+      const totalMs = Math.round(performance.now() - tStream0);
+      const audioDur = info.durationSec || emittedFrames / TARGET_SEPARATION_SAMPLE_RATE;
+      const realTimeFactor =
+        audioDur > 0 ? Number((totalMs / 1000 / audioDur).toFixed(2)) : null;
+      logDiag("stream_done", {
+        runId,
+        chunks: chunkCount,
+        mode: lowRamTarget.mode,
+        totalMs,
+        modelLoadMs: Math.round(modelLoadMs),
+        decodeMs: Math.round(decodeMs),
+        inferMs: Math.max(0, Math.round(totalChunkMs - modelLoadMs)),
+        muxMs: Math.round(muxMs),
+        muxWaitMs: Math.round(muxWaitMs),
+        realTimeFactor,
+      });
 
       await ckptWriter?.close();
       if (useCheckpoint) {
@@ -1288,7 +1404,7 @@ export async function remuxWithCleanM4a(
   cleanM4aBlob: Blob,
   baseName: string,
   onProgress?: (pct: number, detail: string) => void,
-  options?: { dualTrack?: boolean }
+  options?: { dualTrack?: boolean; runId?: string }
 ): Promise<RemuxResult> {
   const info = await inspectMediaFile(originalFile);
   if (!info.hasVideo) {
@@ -1302,9 +1418,10 @@ export async function remuxWithCleanM4a(
   }
 
   onProgress?.(90, "Saving video…");
+  const tRemux0 = performance.now();
   const origInput = new Input({ formats: ALL_FORMATS, source: new BlobSource(originalFile) });
   const cleanInput = new Input({ formats: ALL_FORMATS, source: new BlobSource(cleanM4aBlob) });
-  const lowRamTarget = await createLowRamMp4Target();
+  const lowRamTarget = await createLowRamMp4Target(options?.runId);
 
   try {
     const [videoTrack, cleanAudioTrack, origAudioTrack] = await Promise.all([
@@ -1406,7 +1523,12 @@ export async function remuxWithCleanM4a(
 
     onProgress?.(97, "Saving video…");
     await output.finalize();
-    logDiag("remux_m4a_done", { mode: lowRamTarget.mode, dualTrack: Boolean(dualMeta) });
+    logDiag("remux_m4a_done", {
+      runId: options?.runId,
+      mode: lowRamTarget.mode,
+      dualTrack: Boolean(dualMeta),
+      muxMs: Math.round(performance.now() - tRemux0),
+    });
 
     const blob = await lowRamTarget.toBlob("video/mp4");
     return {
@@ -1436,7 +1558,7 @@ export async function remuxWithCleanPcm(
   sampleRate: number,
   baseName: string,
   onProgress?: (pct: number, detail: string) => void,
-  options?: { dualTrack?: boolean }
+  options?: { dualTrack?: boolean; runId?: string }
 ): Promise<RemuxResult> {
   const info = await inspectMediaFile(originalFile);
   const totalFrames = channelData[0]?.length ?? 0;
@@ -1464,10 +1586,11 @@ export async function remuxWithCleanPcm(
   }
 
   onProgress?.(90, "Saving video…");
+  const tRemux0 = performance.now();
   const origInput = info.hasVideo
     ? new Input({ formats: ALL_FORMATS, source: new BlobSource(originalFile) })
     : null;
-  const lowRamTarget = await createLowRamMp4Target();
+  const lowRamTarget = await createLowRamMp4Target(options?.runId);
 
   try {
     const origAudioTrack = origInput ? await origInput.getPrimaryAudioTrack() : null;
@@ -1563,7 +1686,12 @@ export async function remuxWithCleanPcm(
     await Promise.all([feedAudio(), feedVideo(), feedOrigAudio()]);
     onProgress?.(97, "Saving video…");
     await output.finalize();
-    logDiag("remux_pcm_done", { mode: lowRamTarget.mode, dualTrack: Boolean(dualMeta) });
+    logDiag("remux_pcm_done", {
+      runId: options?.runId,
+      mode: lowRamTarget.mode,
+      dualTrack: Boolean(dualMeta),
+      muxMs: Math.round(performance.now() - tRemux0),
+    });
 
     const isVideo = Boolean(videoSource);
     const mimeType = isVideo ? "video/mp4" : "audio/mp4";

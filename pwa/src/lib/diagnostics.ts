@@ -1,6 +1,6 @@
 export const LS_DIAG_LOGS = "ytclean_diag_logs_v1";
 const MAX_DIAG_ENTRIES = 120;
-const MAX_DIAG_STORAGE_BYTES = 14 * 1024;
+const MAX_DIAG_STORAGE_BYTES = 18 * 1024;
 const SENSITIVE_KEY_RE = /file|name|title|token|auth|secret|url/i;
 
 export type DiagScalar = string | number | boolean | null;
@@ -9,6 +9,12 @@ export interface DiagEntry {
   ts: string;
   evt: string;
   data?: Record<string, DiagScalar>;
+}
+
+export interface DiagAsyncEnvExtras {
+  swCache: string | null;
+  storageUsageMb: number | null;
+  storageQuotaMb: number | null;
 }
 
 export interface DiagEnvironmentSnapshot {
@@ -25,6 +31,30 @@ export interface DiagEnvironmentSnapshot {
   hasOpfs: boolean;
   notifPerm: string;
   safeLowRam: boolean;
+  swControlled: boolean;
+  swCache: string | null;
+  storageUsageMb: number | null;
+  storageQuotaMb: number | null;
+}
+
+let cachedAsyncEnv: DiagAsyncEnvExtras = {
+  swCache: null,
+  storageUsageMb: null,
+  storageQuotaMb: null,
+};
+
+export function createDiagRunId(): string {
+  const tsPart = (Date.now() % 1_000_000).toString(36);
+  const randPart = Math.random().toString(36).slice(2, 6);
+  return `r_${tsPart}_${randPart}`;
+}
+
+export function resetCachedDiagEnvForTests(): void {
+  cachedAsyncEnv = {
+    swCache: null,
+    storageUsageMb: null,
+    storageQuotaMb: null,
+  };
 }
 
 function sanitizeString(raw: string): string {
@@ -112,7 +142,82 @@ export function clearDiagLogs(): void {
   }
 }
 
-export function collectEnvironmentSnapshot(): DiagEnvironmentSnapshot {
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function collectAsyncEnvironmentExtras(
+  timeoutMs = 1200
+): Promise<DiagAsyncEnvExtras> {
+  let swCache: string | null = null;
+  let storageUsageMb: number | null = null;
+  let storageQuotaMb: number | null = null;
+
+  try {
+    const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
+    if (cacheStorage && typeof cacheStorage.keys === "function") {
+      const keys = await withTimeout(cacheStorage.keys(), timeoutMs);
+      if (Array.isArray(keys)) {
+        const appCaches = keys
+          .filter((k) => k.startsWith("ytclean-pwa-") && k !== "ytclean-pwa-wasm")
+          .sort();
+        if (appCaches.length > 0) {
+          swCache = sanitizeString(appCaches.join(","));
+        }
+      }
+    }
+  } catch {
+    swCache = null;
+  }
+
+  try {
+    const nav = (globalThis as { navigator?: Navigator }).navigator;
+    if (nav?.storage && typeof nav.storage.estimate === "function") {
+      const est = await withTimeout(nav.storage.estimate(), timeoutMs);
+      if (est && typeof est.usage === "number" && Number.isFinite(est.usage)) {
+        storageUsageMb = Number((est.usage / (1024 * 1024)).toFixed(1));
+      }
+      if (est && typeof est.quota === "number" && Number.isFinite(est.quota)) {
+        storageQuotaMb = Number((est.quota / (1024 * 1024)).toFixed(1));
+      }
+    }
+  } catch {
+    storageUsageMb = null;
+    storageQuotaMb = null;
+  }
+
+  cachedAsyncEnv = {
+    swCache: swCache ?? cachedAsyncEnv.swCache,
+    storageUsageMb: storageUsageMb ?? cachedAsyncEnv.storageUsageMb,
+    storageQuotaMb: storageQuotaMb ?? cachedAsyncEnv.storageQuotaMb,
+  };
+
+  return { swCache, storageUsageMb, storageQuotaMb };
+}
+
+export async function primeDiagnosticsEnv(): Promise<DiagAsyncEnvExtras> {
+  try {
+    return await collectAsyncEnvironmentExtras();
+  } catch {
+    return cachedAsyncEnv;
+  }
+}
+
+export function collectEnvironmentSnapshot(
+  asyncOverride?: Partial<DiagAsyncEnvExtras>
+): DiagEnvironmentSnapshot {
   const buildId =
     typeof __APP_BUILD_ID__ !== "undefined" ? String(__APP_BUILD_ID__) : "dev";
   const g = globalThis as unknown as {
@@ -120,6 +225,7 @@ export function collectEnvironmentSnapshot(): DiagEnvironmentSnapshot {
       deviceMemory?: number;
       standalone?: boolean;
       gpu?: unknown;
+      serviceWorker?: { controller?: unknown };
     };
     AudioDecoder?: unknown;
     AudioEncoder?: unknown;
@@ -163,14 +269,28 @@ export function collectEnvironmentSnapshot(): DiagEnvironmentSnapshot {
     hasOpfs: Boolean(nav?.storage?.getDirectory),
     notifPerm: g.Notification?.permission ?? "unsupported",
     safeLowRam,
+    swControlled: Boolean(nav?.serviceWorker?.controller),
+    swCache:
+      asyncOverride && "swCache" in asyncOverride
+        ? (asyncOverride.swCache ?? null)
+        : cachedAsyncEnv.swCache,
+    storageUsageMb:
+      asyncOverride && "storageUsageMb" in asyncOverride
+        ? (asyncOverride.storageUsageMb ?? null)
+        : cachedAsyncEnv.storageUsageMb,
+    storageQuotaMb:
+      asyncOverride && "storageQuotaMb" in asyncOverride
+        ? (asyncOverride.storageQuotaMb ?? null)
+        : cachedAsyncEnv.storageQuotaMb,
   };
 }
 
 export function formatDiagnosticReport(extra?: {
   cacheStatus?: unknown;
   lastError?: string | null;
+  asyncEnv?: Partial<DiagAsyncEnvExtras>;
 }): string {
-  const env = collectEnvironmentSnapshot();
+  const env = collectEnvironmentSnapshot(extra?.asyncEnv);
   const events = getDiagEntries();
   const payload: Record<string, unknown> = {
     app: "YT Clean PWA",
@@ -185,6 +305,88 @@ export function formatDiagnosticReport(extra?: {
   }
   payload.events = events;
   return JSON.stringify(payload, null, 2);
+}
+
+export async function formatDiagnosticReportAsync(extra?: {
+  cacheStatus?: unknown;
+  lastError?: string | null;
+}): Promise<string> {
+  const asyncEnv = await primeDiagnosticsEnv();
+  return formatDiagnosticReport({ ...extra, asyncEnv });
+}
+
+function buildDiagnosticTxtFilename(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const datePart = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  const timePart = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `yt-clean-diagnostics-${datePart}-${timePart}.txt`;
+}
+
+export async function saveDiagnosticReportTxt(
+  report: string
+): Promise<"shared" | "downloaded" | "failed"> {
+  const filename = buildDiagnosticTxtFilename();
+  const nav = globalThis.navigator as
+    | (Navigator & {
+        share?: (data: { title?: string; files?: File[] }) => Promise<void>;
+        canShare?: (data: { files?: File[] }) => boolean;
+        maxTouchPoints?: number;
+      })
+    | undefined;
+
+  const isTouchLike =
+    Boolean(nav?.maxTouchPoints && nav.maxTouchPoints > 0) ||
+    /iPhone|iPad|iPod|Android/i.test(nav?.userAgent ?? "");
+
+  if (
+    isTouchLike &&
+    typeof File !== "undefined" &&
+    typeof nav?.share === "function" &&
+    typeof nav?.canShare === "function"
+  ) {
+    try {
+      const file = new File([report], filename, { type: "text/plain;charset=utf-8" });
+      if (nav.canShare({ files: [file] })) {
+        await nav.share({ title: "YT Clean Diagnostics", files: [file] });
+        return "shared";
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return "shared";
+      }
+    }
+  }
+
+  try {
+    if (
+      typeof document !== "undefined" &&
+      document.body &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore
+        }
+      }, 5000);
+      return "downloaded";
+    }
+  } catch {
+    // Ignore
+  }
+
+  return "failed";
 }
 
 export async function shareOrCopyDiagnosticReport(
