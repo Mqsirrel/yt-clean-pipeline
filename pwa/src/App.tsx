@@ -48,7 +48,7 @@ import {
 } from "./lib/colabClient.ts";
 import {
   createDiagRunId,
-  formatDiagnosticReport,
+  formatAgentDiagnosticReportAsync,
   logDiag,
   primeDiagnosticsEnv,
   saveDiagnosticReportTxt,
@@ -456,19 +456,21 @@ export default function App() {
   }, [diagNotice]);
 
   const handleShareDiag = () => {
-    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
-    void shareOrCopyDiagnosticReport(report).then((res) => {
-      if (res === "shared") setDiagNotice(t.diagShared);
-      else if (res === "copied") setDiagNotice(t.diagCopied);
-    });
+    void formatAgentDiagnosticReportAsync({ cacheStatus, lastError: errorMsg })
+      .then((report) => shareOrCopyDiagnosticReport(report))
+      .then((res) => {
+        if (res === "shared") setDiagNotice(t.diagShared);
+        else if (res === "copied") setDiagNotice(t.diagCopied);
+      });
   };
 
   const handleSaveDiagTxt = () => {
-    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
-    void saveDiagnosticReportTxt(report).then((res) => {
-      if (res === "shared") setDiagNotice(t.diagShared);
-      else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
-    });
+    void formatAgentDiagnosticReportAsync({ cacheStatus, lastError: errorMsg })
+      .then((report) => saveDiagnosticReportTxt(report))
+      .then((res) => {
+        if (res === "shared") setDiagNotice(t.diagShared);
+        else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
+      });
   };
 
   const handleResetSafeLowRam = useCallback(() => {
@@ -804,6 +806,7 @@ export default function App() {
     logDiag("job_start", {
       runId,
       target: plan.target,
+      cloudProvider: plan.cloudProvider,
       requestedQuality: qualityPref,
       model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
       preset,
@@ -862,7 +865,7 @@ export default function App() {
       setActiveTarget("cloud");
       let cloudCompleted = false;
       const opfsStagePromise = info.hasVideo
-        ? stageOriginalFileInOpfs(file).catch(() => null)
+        ? stageOriginalFileInOpfs(file, runId).catch(() => null)
         : Promise.resolve(null);
       const pushTokenPromise = ensurePushToken(
         new URL("./", window.location.href).href,
@@ -871,7 +874,8 @@ export default function App() {
 
       const wakePromise =
         plan.cloudProvider === "colab"
-          ? wakeColab(colabUrl, colabAccessKey, { signal: controller.signal }).then((wk) => {
+          ? wakeColab(colabUrl, colabAccessKey, { signal: controller.signal, runId }).then(
+              (wk) => {
               setColabState({
                 status: "ready",
                 tunnelUrl: wk.tunnelUrl,
@@ -922,6 +926,7 @@ export default function App() {
           title,
           pushToken,
           pushOrigin: typeof window !== "undefined" ? window.location.origin : undefined,
+          runId,
           onJobCreated: (meta) => {
             const baseJob: PendingCloudJob = {
               provider: "colab",
@@ -1320,6 +1325,7 @@ export default function App() {
           jobId: job.jobId,
           tunnelUrl: job.tunnelUrl,
           sessionToken: job.sessionToken,
+          runId,
           onProgress: (pct, detail) => {
             setProgressPct(pct);
             setStageDetail(detail);

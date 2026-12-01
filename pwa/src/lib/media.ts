@@ -1092,6 +1092,8 @@ export async function streamSeparateAndRemux(
     let modelLoadMs = 0;
     let muxMs = 0;
     let muxWaitMs = 0;
+    let silentSkippedChunks = 0;
+    let lastModelVariant: string | undefined;
 
     let prevWrite: Promise<void> = Promise.resolve();
     let writeError: unknown = null;
@@ -1220,52 +1222,68 @@ export async function streamSeparateAndRemux(
         }
       }
 
+      const isSilentWindow = peakAbs < 0.0005;
+      if (isSilentWindow) {
+        silentSkippedChunks += 1;
+      }
+
       const tChunk0 = performance.now();
-      const sepRes =
-        peakAbs < 0.0005
-          ? {
-              channelData: sliceData.map((arr) => new Float32Array(arr.length)),
-              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
-              backendUsed: finalBackendUsed,
-            }
-          : await offlineClient.separateChunk({
-              channelData: sliceData,
-              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
-              model,
-              preset,
-              sfxGain,
-              loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
-              postCleanup: true,
-              lowRam: effectiveLowRam,
-              forceSingleThread,
-              onStage: (st) => {
-                if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
-                  modelLoadMs += st.loadMs;
-                }
-                logDiag(st.stage, {
-                  runId,
-                  backend: st.backend,
-                  threads: st.threads,
-                  loadMs: st.loadMs,
-                  modelVariant: st.modelVariant,
-                  from: st.fallbackFrom,
-                  to: st.fallbackTo,
-                  reason: st.reason,
-                });
-                if (st.stage === "model_load_done") {
-                  onProgress?.(16, "Removing music…");
-                }
-              },
-              signal,
-            });
+      const sepRes = isSilentWindow
+        ? {
+            channelData: sliceData.map((arr) => new Float32Array(arr.length)),
+            sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+            backendUsed: finalBackendUsed,
+          }
+        : await offlineClient.separateChunk({
+            channelData: sliceData,
+            sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+            model,
+            preset,
+            sfxGain,
+            loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
+            postCleanup: true,
+            lowRam: effectiveLowRam,
+            forceSingleThread,
+            onStage: (st) => {
+              if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
+                modelLoadMs += st.loadMs;
+                if (st.modelVariant) lastModelVariant = st.modelVariant;
+              }
+              logDiag(st.stage, {
+                runId,
+                backend: st.backend,
+                threads: st.threads,
+                loadMs: st.loadMs,
+                modelVariant: st.modelVariant,
+                from: st.fallbackFrom,
+                to: st.fallbackTo,
+                reason: st.reason,
+              });
+              if (st.stage === "model_load_done") {
+                onProgress?.(16, "Removing music…");
+              }
+            },
+            signal,
+          });
       chunkCount += 1;
       const rawChunkMs = performance.now() - tChunk0;
       totalChunkMs += rawChunkMs;
       const chunkMs = Math.round(rawChunkMs);
       if (thisChunkIdx === 0) {
-        logDiag("first_chunk_done", { runId, ms: chunkMs, backend: sepRes.backendUsed });
+        logDiag("first_chunk_done", {
+          runId,
+          ms: chunkMs,
+          backend: sepRes.backendUsed,
+          model,
+          silentSkipped: silentSkippedChunks,
+        });
       } else if (chunkCount % 5 === 0) {
-        logDiag("chunk_progress", { runId, chunks: chunkCount, lastMs: chunkMs });
+        logDiag("chunk_progress", {
+          runId,
+          chunks: chunkCount,
+          lastMs: chunkMs,
+          silentSkipped: silentSkippedChunks,
+        });
       }
       finalBackendUsed = sepRes.backendUsed;
 
@@ -1416,7 +1434,12 @@ export async function streamSeparateAndRemux(
         audioDur > 0 ? Number((totalMs / 1000 / audioDur).toFixed(2)) : null;
       logDiag("stream_done", {
         runId,
+        model,
+        modelVariant: lastModelVariant,
+        backend: finalBackendUsed,
+        channels: outChannels,
         chunks: chunkCount,
+        silentSkipped: silentSkippedChunks,
         mode: lowRamTarget.mode,
         totalMs,
         modelLoadMs: Math.round(modelLoadMs),

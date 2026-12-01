@@ -90,7 +90,10 @@ export async function clearPendingCloudJob(
  * so if the user leaves the PWA during Cloud Boost and comes back later,
  * we can still remux the clean audio onto the original video.
  */
-export async function stageOriginalFileInOpfs(file: File): Promise<string | null> {
+export async function stageOriginalFileInOpfs(
+  file: File,
+  runId?: string
+): Promise<string | null> {
   if (
     file.size > MAX_OPFS_STAGE_BYTES ||
     typeof navigator === "undefined" ||
@@ -106,7 +109,11 @@ export async function stageOriginalFileInOpfs(file: File): Promise<string | null
     if (typeof Worker !== "undefined") {
       const staged = await stageViaWorker(root, file, fileName);
       if (staged) {
-        logDiag("cloud_opfs_staged", { sizeMb: Number((file.size / 1048576).toFixed(1)), mode: "sync-worker" });
+        logDiag("cloud_opfs_staged", {
+          runId,
+          sizeMb: Number((file.size / 1048576).toFixed(1)),
+          mode: "sync-worker",
+        });
         return fileName;
       }
     }
@@ -116,7 +123,11 @@ export async function stageOriginalFileInOpfs(file: File): Promise<string | null
       const writable = (await handle.createWritable()) as unknown;
       if (writable instanceof WritableStream) {
         await file.stream().pipeTo(writable);
-        logDiag("cloud_opfs_staged", { sizeMb: Number((file.size / 1048576).toFixed(1)), mode: "writable" });
+        logDiag("cloud_opfs_staged", {
+          runId,
+          sizeMb: Number((file.size / 1048576).toFixed(1)),
+          mode: "writable",
+        });
         return fileName;
       }
       await (writable as { close?: () => Promise<void> })?.close?.().catch(() => {});

@@ -28,7 +28,7 @@ import {
 } from "../lib/colabClient.ts";
 import {
   clearDiagLogs,
-  formatDiagnosticReport,
+  formatAgentDiagnosticReportAsync,
   primeDiagnosticsEnv,
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
@@ -575,11 +575,12 @@ export function SettingsModal({
             <button
               type="button"
               onClick={() => {
-                const report = formatDiagnosticReport({ cacheStatus, lastError });
-                void shareOrCopyDiagnosticReport(report).then((res) => {
-                  if (res === "shared") setDiagNotice(t.diagShared);
-                  else if (res === "copied") setDiagNotice(t.diagCopied);
-                });
+                void formatAgentDiagnosticReportAsync({ cacheStatus, lastError })
+                  .then((report) => shareOrCopyDiagnosticReport(report))
+                  .then((res) => {
+                    if (res === "shared") setDiagNotice(t.diagShared);
+                    else if (res === "copied") setDiagNotice(t.diagCopied);
+                  });
               }}
               className="flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
             >
@@ -589,11 +590,12 @@ export function SettingsModal({
             <button
               type="button"
               onClick={() => {
-                const report = formatDiagnosticReport({ cacheStatus, lastError });
-                void saveDiagnosticReportTxt(report).then((res) => {
-                  if (res === "shared") setDiagNotice(t.diagShared);
-                  else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
-                });
+                void formatAgentDiagnosticReportAsync({ cacheStatus, lastError })
+                  .then((report) => saveDiagnosticReportTxt(report))
+                  .then((res) => {
+                    if (res === "shared") setDiagNotice(t.diagShared);
+                    else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
+                  });
               }}
               className="flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
             >
