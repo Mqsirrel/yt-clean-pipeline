@@ -4,6 +4,7 @@ import { logDiag } from "../lib/diagnostics.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
 import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
+import { trackTelemetry } from "../lib/telemetry.ts";
 import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
 
 interface Props {
@@ -139,10 +140,17 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
               playsInline
               preload="metadata"
               onError={(e) => {
+                const code = e.currentTarget.error?.code ?? null;
                 logDiag("player_media_error", {
-                  code: e.currentTarget.error?.code ?? null,
+                  code,
                   hasVideo: item.hasVideo,
                   sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
+                });
+                trackTelemetry("player_media_error", {
+                  mediaType: "video",
+                  sizeBytes: item.blob.size,
+                  durationSec: item.durationSec,
+                  errorMsg: `video_err_code=${code ?? "?"}`,
                 });
               }}
               className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
@@ -157,10 +165,17 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
                 controls
                 preload="metadata"
                 onError={(e) => {
+                  const code = e.currentTarget.error?.code ?? null;
                   logDiag("player_media_error", {
-                    code: e.currentTarget.error?.code ?? null,
+                    code,
                     hasVideo: item.hasVideo,
                     sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
+                  });
+                  trackTelemetry("player_media_error", {
+                    mediaType: "audio",
+                    sizeBytes: item.blob.size,
+                    durationSec: item.durationSec,
+                    errorMsg: `audio_err_code=${code ?? "?"}`,
                   });
                 }}
                 className="w-full"
@@ -171,7 +186,16 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
           <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
             <button
               type="button"
-              onClick={() => void shareOrDownloadItem(item)}
+              onClick={() => {
+                trackTelemetry("export_saved", {
+                  mediaType: item.hasVideo ? "video" : "audio",
+                  outputSizeBytes: item.blob.size,
+                  durationSec: item.durationSec,
+                  model: item.engine,
+                  preset: item.preset,
+                });
+                void shareOrDownloadItem(item);
+              }}
               className="flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)] active:scale-[0.99]"
             >
               {canNativeShare ? (

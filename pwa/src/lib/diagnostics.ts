@@ -60,6 +60,7 @@ export interface DiagAsyncEnvExtras {
 }
 
 export interface DiagEnvironmentSnapshot {
+  appVersion: string;
   buildId: string;
   ua: string;
   standalone: boolean;
@@ -476,6 +477,8 @@ export async function primeDiagnosticsEnv(): Promise<DiagAsyncEnvExtras> {
 export function collectEnvironmentSnapshot(
   asyncOverride?: Partial<DiagAsyncEnvExtras>
 ): DiagEnvironmentSnapshot {
+  const appVersion =
+    typeof __APP_VERSION__ !== "undefined" ? String(__APP_VERSION__) : "2.0.0";
   const buildId =
     typeof __APP_BUILD_ID__ !== "undefined" ? String(__APP_BUILD_ID__) : "dev";
   const g = globalThis as unknown as {
@@ -510,6 +513,7 @@ export function collectEnvironmentSnapshot(
   }
 
   return {
+    appVersion,
     buildId,
     ua: nav?.userAgent ? sanitizeString(nav.userAgent) : "unknown",
     standalone,
@@ -636,7 +640,9 @@ export function formatAgentDiagnosticReport(extra?: {
   const nowIso = new Date().toISOString();
 
   const lines: string[] = [];
-  lines.push(`# YT Clean Diagnostics (Agent Report v2) | generated=${nowIso} | build=${env.buildId}`);
+  lines.push(
+    `# YT Clean Diagnostics (Agent Report v2) | v=${env.appVersion} | generated=${nowIso} | build=${env.buildId}`
+  );
   lines.push(
     `env: pwa=${env.standalone} cores=${env.cores ?? "?"} ramGb=${env.deviceMemory ?? "?"} coi=${env.crossOriginIsolated} webgpu=${env.hasWebGpu} opfs=${env.hasOpfs} webcodecs=${env.hasAudioDecoder}/${env.hasAudioEncoder} safeLowRam=${env.safeLowRam} online=${env.online}`
   );

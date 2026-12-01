@@ -5,6 +5,11 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
+const pkgJson = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8")) as {
+  version?: string;
+};
+const appVersion = pkgJson.version || "2.0.0";
+
 /**
  * Strip duplicate ORT .wasm files from dist/assets/ (already served via public/ort/
  * and chunked below Cloudflare Workers' 25 MiB file limit) and stub unused WebGL + RoFormer engines.
@@ -127,6 +132,7 @@ export default defineConfig({
     },
   },
   define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
     __APP_BUILD_ID__: JSON.stringify(
       process.env.CF_PAGES_COMMIT_SHA?.slice(0, 7) ||
         process.env.GITHUB_SHA?.slice(0, 7) ||

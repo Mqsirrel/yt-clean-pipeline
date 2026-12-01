@@ -5,5 +5,12 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS"
-  }
+  },
+  "d1_databases": [
+    {
+      "binding": "ANALYTICS_DB",
+      "database_name": "yt-clean-analytics",
+      "database_id": "1c5bee9f-b429-41eb-a181-b68db674053d"
+    }
+  ]
 }

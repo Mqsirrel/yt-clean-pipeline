@@ -66,6 +66,11 @@ export interface MediaInspection {
   durationSec: number;
   videoCodec: string | null;
   audioCodec: string | null;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  audioChannels?: number | null;
+  audioSampleRate?: number | null;
+  container?: string | null;
 }
 
 export interface RemuxResult {
@@ -415,6 +420,31 @@ async function prepareDualOriginalAudioTrack(
   };
 }
 
+function detectMediaContainer(file: File): string | null {
+  const dotIdx = file.name.lastIndexOf(".");
+  if (dotIdx >= 0 && dotIdx < file.name.length - 1) {
+    const ext = file.name
+      .slice(dotIdx + 1)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    if (ext.length >= 2 && ext.length <= 8) {
+      return ext;
+    }
+  }
+  const mime = (file.type || "").toLowerCase();
+  if (mime.includes("quicktime")) return "mov";
+  if (mime.includes("matroska")) return "mkv";
+  if (mime.includes("mpeg")) return "mp3";
+  if (mime.includes("mp4")) return mime.startsWith("audio/") ? "m4a" : "mp4";
+  if (mime.includes("webm")) return "webm";
+  if (mime.includes("wav")) return "wav";
+  if (mime.includes("ogg")) return "ogg";
+  if (mime.includes("flac")) return "flac";
+  if (mime.includes("aac")) return "aac";
+  return null;
+}
+
 export async function inspectMediaFile(file: File): Promise<MediaInspection> {
   const input = new Input({
     formats: ALL_FORMATS,
@@ -426,14 +456,33 @@ export async function inspectMediaFile(file: File): Promise<MediaInspection> {
       input.getPrimaryAudioTrack(),
       input.computeDuration().catch(() => 0),
     ]);
-    const videoCodec = videoTrack ? await videoTrack.getCodec() : null;
-    const audioCodec = audioTrack ? await audioTrack.getCodec() : null;
+    const [
+      videoCodec,
+      audioCodec,
+      videoWidth,
+      videoHeight,
+      audioChannels,
+      audioSampleRate,
+    ] = await Promise.all([
+      videoTrack ? videoTrack.getCodec() : Promise.resolve(null),
+      audioTrack ? audioTrack.getCodec() : Promise.resolve(null),
+      videoTrack ? videoTrack.getCodedWidth().catch(() => null) : Promise.resolve(null),
+      videoTrack ? videoTrack.getCodedHeight().catch(() => null) : Promise.resolve(null),
+      audioTrack ? audioTrack.getNumberOfChannels().catch(() => null) : Promise.resolve(null),
+      audioTrack ? audioTrack.getSampleRate().catch(() => null) : Promise.resolve(null),
+    ]);
     return {
       hasVideo: Boolean(videoTrack && videoCodec),
       hasAudio: Boolean(audioTrack && audioCodec),
       durationSec,
       videoCodec,
       audioCodec,
+      videoWidth: typeof videoWidth === "number" && videoWidth > 0 ? videoWidth : null,
+      videoHeight: typeof videoHeight === "number" && videoHeight > 0 ? videoHeight : null,
+      audioChannels: typeof audioChannels === "number" && audioChannels > 0 ? audioChannels : null,
+      audioSampleRate:
+        typeof audioSampleRate === "number" && audioSampleRate > 0 ? audioSampleRate : null,
+      container: detectMediaContainer(file),
     };
   } finally {
     input.dispose();
