@@ -278,3 +278,68 @@ def test_colab_tunnel_fifo_queue_auth_and_headers(tmp_path: Path, monkeypatch: p
             assert dl.headers["x-gpu-name"] == "NVIDIA L4"
 
     asyncio.run(run_flow())
+
+
+def test_fail_closed_auth_and_push_origin_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("YTCLEAN_ALLOW_INSECURE_DEV", raising=False)
+
+    ctrl_app = create_controller_app(
+        state_store=SessionStateStore(local_path=tmp_path / "fail_closed.json"),
+        app_access_key="",
+        internal_secret="",
+    )
+    ctrl_client = TestClient(ctrl_app)
+    assert ctrl_client.post("/wake").status_code == 503
+    assert ctrl_client.post("/internal/idle-stop").status_code == 503
+
+    tunnel_app = create_tunnel_app(
+        session_token="",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+    tunnel_client = TestClient(tunnel_app)
+    resp = tunnel_client.post("/jobs", files={"file": ("a.m4a", b"1234", "audio/mp4")})
+    assert resp.status_code == 503
+
+    import colab_tunnel_server as cts
+
+    posted_urls: list[str] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            posted_urls.append(url)
+            return httpx.Response(200)
+
+    monkeypatch.setattr(cts.httpx, "AsyncClient", FakeAsyncClient)
+
+    asyncio.run(
+        cts._send_web_push_notification(
+            "https://evil.example",
+            "tok-1",
+            "Title",
+            1.5,
+            allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        )
+    )
+    assert posted_urls == []
+
+    asyncio.run(
+        cts._send_web_push_notification(
+            "https://yt-clean.mqrin.workers.dev/",
+            "tok-1",
+            "Title",
+            1.5,
+            allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        )
+    )
+    assert posted_urls == ["https://yt-clean.mqrin.workers.dev/api/push/notify"]

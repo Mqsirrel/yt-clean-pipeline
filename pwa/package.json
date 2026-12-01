@@ -6,6 +6,10 @@
   "scripts": {
     "postinstall": "node scripts/copy-ort-wasm.mjs",
     "dev": "vite",
+    "typecheck": "tsc -b",
+    "check:size": "node scripts/check-size-ratchet.mjs",
+    "check": "tsc -b && vitest run && node scripts/check-size-ratchet.mjs",
+    "check:quiet": "tsc -b && vitest run --reporter=dot && node scripts/check-size-ratchet.mjs",
     "build": "node scripts/copy-ort-wasm.mjs && tsc -b && vite build",
     "verify:dist": "node scripts/verify-dist.mjs",
     "preview": "vite preview",

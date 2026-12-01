@@ -1,3 +1,5 @@
+import { SENSITIVE_KEY_RE, redactSecrets } from "./redact.ts";
+
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
@@ -32,8 +34,6 @@ export const ALLOWED_TELEMETRY_EVENTS = [
 export type TelemetryEventType = (typeof ALLOWED_TELEMETRY_EVENTS)[number];
 
 const ALLOWED_EVENT_SET = new Set<string>(ALLOWED_TELEMETRY_EVENTS);
-const SENSITIVE_KEY_RE =
-  /^(?:file(?:name)?|.*filename.*|title|.*token.*|.*auth.*|.*secret.*|.*url.*|.*access.?key.*)$/i;
 const MAX_TELEMETRY_BODY_BYTES = 16384;
 const MAX_BATCH_EVENTS = 10;
 
@@ -88,13 +88,7 @@ export interface SanitizedTelemetryEvent {
 }
 
 function redactText(raw: string, maxLen: number): string {
-  return raw
-    .replace(/\bhf_[A-Za-z0-9_-]+/g, "hf_[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/(x-session-token\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
-    .replace(/([?&](?:token|access_key|auth|key)=)[^&\s]+/gi, "$1[REDACTED]")
-    .trim()
-    .slice(0, maxLen);
+  return redactSecrets(raw, maxLen, true);
 }
 
 function cleanStr(val: unknown, maxLen = 64): string | null {
@@ -129,20 +123,24 @@ function sanitizeExtra(raw: unknown): string | null {
     if (SENSITIVE_KEY_RE.test(k)) continue;
     const key = cleanStr(k, 40);
     if (!key) continue;
+    let nextVal: string | number | boolean | null | undefined;
     if (typeof v === "string") {
-      out[key] = redactText(v, 120);
-      count++;
+      nextVal = redactText(v, 120);
     } else if (typeof v === "number" && Number.isFinite(v)) {
-      out[key] = v;
-      count++;
+      nextVal = v;
     } else if (typeof v === "boolean" || v === null) {
-      out[key] = v;
-      count++;
+      nextVal = v;
     }
+    if (nextVal === undefined) continue;
+    out[key] = nextVal;
+    if (JSON.stringify(out).length > 1024) {
+      delete out[key];
+      break;
+    }
+    count++;
   }
   if (count === 0) return null;
-  const serialized = JSON.stringify(out);
-  return serialized.length <= 1024 ? serialized : serialized.slice(0, 1024);
+  return JSON.stringify(out);
 }
 
 export function sanitizeTelemetryEvent(
@@ -251,17 +249,14 @@ function constantTimeEquals(a: string, b: string): boolean {
 
 function verifyAnalyticsAdmin(
   request: Request,
-  url: URL,
+  _url: URL,
   env: AnalyticsEnv
 ): Response | null {
   const configured = env.ANALYTICS_ADMIN_KEY?.trim();
   if (!configured) {
     return jsonResp({ error: "ANALYTICS_ADMIN_KEY is not configured." }, 503);
   }
-  const provided =
-    request.headers.get("x-analytics-key")?.trim() ||
-    url.searchParams.get("key")?.trim() ||
-    "";
+  const provided = request.headers.get("x-analytics-key")?.trim() || "";
   if (!provided || !constantTimeEquals(provided, configured)) {
     return jsonResp({ error: "Unauthorized analytics key." }, 401);
   }
@@ -1075,7 +1070,7 @@ export function renderAnalyticsDashboardHtml(): string {
 
   function esc(s){
     return String(s == null ? "" : s)
-      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
   }
   function fmtBytes(b){
     b = Number(b || 0);
@@ -1166,10 +1161,10 @@ export function renderAnalyticsDashboardHtml(): string {
       "<tr><th>Time</th><th>User</th><th>Event</th><th>Ver</th><th>Device</th><th>Model</th><th>Details</th></tr>" +
       (errs.length ? errs.map(function(e){
         return "<tr><td>" + esc((e.ts||"").slice(0,19).replace("T"," ")) + "</td><td><code>" + esc(e.anonId) + "</code></td>" +
-          "<td><span class='tag err'>" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
+          "<td><span class=\\"tag err\\">" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
           "<td>" + esc((e.os||"") + "/" + (e.browser||"")) + "</td><td>" + esc((e.model||"") + " " + (e.backend||"")) + "</td>" +
-          "<td title='" + esc(e.errorMsg || e.fallbacks) + "'>" + esc(e.errorMsg || e.fallbacks || "—") + "</td></tr>";
-      }).join("") : "<tr><td colspan='7' class='sub'>No errors or fallbacks in this range</td></tr>");
+          "<td title=\\"" + esc(e.errorMsg || e.fallbacks) + "\\">" + esc(e.errorMsg || e.fallbacks || "—") + "</td></tr>";
+      }).join("") : "<tr><td colspan=\\"7\\" class=\\"sub\\">No errors or fallbacks in this range</td></tr>");
 
     var users = d.recentUsers || [];
     document.getElementById("usersTable").innerHTML =
@@ -1181,7 +1176,7 @@ export function renderAnalyticsDashboardHtml(): string {
           "<td>" + esc(u.country || "—") + "</td><td>" + esc(u.uploadsCount) + "</td>" +
           "<td>" + esc(fmtBytes(u.totalBytes) + " · " + fmtDur(u.totalDurationSec)) + "</td>" +
           "<td>" + esc(u.jobsDoneCount + " / " + u.jobsFailedCount) + "</td></tr>";
-      }).join("") : "<tr><td colspan='10' class='sub'>No users recorded yet</td></tr>");
+      }).join("") : "<tr><td colspan=\\"10\\" class=\\"sub\\">No users recorded yet</td></tr>");
 
     var evs = d.recentEvents || [];
     document.getElementById("eventsTable").innerHTML =
@@ -1192,10 +1187,10 @@ export function renderAnalyticsDashboardHtml(): string {
         var perf = [e.elapsedMs != null ? (e.elapsedMs/1000).toFixed(1)+"s" : "", e.rtf != null ? e.rtf+"x" : "", e.errorMsg].filter(Boolean).join(" · ");
         var cls = e.eventType === "job_completed" ? "ok" : (e.eventType.indexOf("fail")>=0 || e.eventType.indexOf("error")>=0 ? "err" : "");
         return "<tr><td>" + esc((e.ts||"").slice(0,19).replace("T"," ")) + "</td><td><code>" + esc(e.anonId) + "</code></td>" +
-          "<td><span class='tag " + cls + "'>" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
+          "<td><span class=\\"tag " + cls + "\\">" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
           "<td>" + esc((e.os||"?") + " · " + (e.browser||"?")) + "</td><td>" + esc(media || "—") + "</td>" +
-          "<td>" + esc(eng || "—") + "</td><td title='" + esc(perf) + "'>" + esc(perf || "—") + "</td></tr>";
-      }).join("") : "<tr><td colspan='8' class='sub'>No events yet</td></tr>");
+          "<td>" + esc(eng || "—") + "</td><td title=\\"" + esc(perf) + "\\">" + esc(perf || "—") + "</td></tr>";
+      }).join("") : "<tr><td colspan=\\"8\\" class=\\"sub\\">No events yet</td></tr>");
   }
 
   async function loadSummary(){
@@ -1306,6 +1301,11 @@ export async function handleAnalyticsRoutes(
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy":
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
       },
     });
   }

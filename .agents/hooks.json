@@ -1,0 +1,25 @@
+{
+  "session-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/session-context.sh",
+        "timeout": 3
+      }
+    ]
+  },
+  "deploy-safety-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/guard-deploy.sh",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

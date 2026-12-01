@@ -76,6 +76,17 @@ class JobRecord:
     created_at: float = field(default_factory=time.monotonic)
     finished_at: float = 0.0
     updated_event: asyncio.Event = field(default_factory=asyncio.Event)
+    subscribers: list[asyncio.Event] = field(default_factory=list)
+
+
+def _allow_insecure_dev() -> bool:
+    return os.environ.get("YTCLEAN_ALLOW_INSECURE_DEV", "").strip() == "1"
+
+
+def _notify_job_updated(rec: JobRecord) -> None:
+    rec.updated_event.set()
+    for sub in list(rec.subscribers):
+        sub.set()
 
 
 ProgressHook = Callable[[float, str], None]
@@ -413,13 +424,22 @@ def default_run_separation(
 
 
 async def _send_web_push_notification(
-    push_origin: str | None, push_token: str | None, title: str, elapsed_sec: float
+    push_origin: str | None,
+    push_token: str | None,
+    title: str,
+    elapsed_sec: float,
+    allowed_origins: list[str] | None = None,
 ) -> None:
     if not push_origin or not push_token:
         return
     origin = push_origin.strip().rstrip("/")
     if not origin.startswith("https://"):
         return
+    if allowed_origins is not None and "*" not in allowed_origins:
+        allowed_set = {o.strip().rstrip("/") for o in allowed_origins if o.strip()}
+        if origin not in allowed_set:
+            logger.warning("Rejected disallowed push_origin: %s", origin)
+            return
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             await client.post(
@@ -537,7 +557,9 @@ def create_tunnel_app(
 
     def require_session_token(request: Request) -> None:
         if not token:
-            return
+            if _allow_insecure_dev():
+                return
+            raise HTTPException(status_code=503, detail="YTCLEAN_SESSION_TOKEN is not configured.")
         supplied = request.headers.get("x-session-token", "").strip()
         if not supplied:
             auth = request.headers.get("authorization", "").strip()
@@ -609,7 +631,7 @@ def create_tunnel_app(
         def notify_progress(pct: float, detail: str) -> None:
             rec.pct = float(pct)
             rec.detail = detail
-            loop.call_soon_threadsafe(rec.updated_event.set)
+            loop.call_soon_threadsafe(_notify_job_updated, rec)
 
         try:
             async with gpu_semaphore:
@@ -617,7 +639,7 @@ def create_tunnel_app(
                 rec.status = "running"
                 rec.pct = max(rec.pct, 18.0)
                 rec.detail = "Separating music on Colab GPU..."
-                rec.updated_event.set()
+                _notify_job_updated(rec)
                 t0 = time.monotonic()
                 assert rec.input_path is not None and rec.output_path is not None
 
@@ -639,11 +661,15 @@ def create_tunnel_app(
                 rec.status = "done"
                 rec.finished_at = time.monotonic()
                 touch_activity()
-                rec.updated_event.set()
+                _notify_job_updated(rec)
 
                 if rec.push_token and rec.push_origin:
                     await _send_web_push_notification(
-                        rec.push_origin, rec.push_token, rec.title, rec.elapsed_sec
+                        rec.push_origin,
+                        rec.push_token,
+                        rec.title,
+                        rec.elapsed_sec,
+                        allowed_origins=origins,
                     )
         except Exception as exc:
             rec.status = "error"
@@ -651,7 +677,7 @@ def create_tunnel_app(
             rec.detail = rec.error
             rec.finished_at = time.monotonic()
             touch_activity()
-            rec.updated_event.set()
+            _notify_job_updated(rec)
         finally:
             if rec.input_path and rec.input_path.is_file():
                 try:
@@ -787,18 +813,24 @@ def create_tunnel_app(
             raise HTTPException(status_code=404, detail="Job not found or expired.")
 
         async def event_stream():
-            while True:
-                touch_activity()
-                payload = json.dumps(_serialize_job(rec))
-                evt_name = rec.status if rec.status in ("done", "error") else "progress"
-                yield f"event: {evt_name}\ndata: {payload}\n\n"
-                if rec.status in ("done", "error"):
-                    break
-                rec.updated_event.clear()
-                try:
-                    await asyncio.wait_for(rec.updated_event.wait(), timeout=8.0)
-                except asyncio.TimeoutError:
-                    yield ": heartbeat\n\n"
+            sub_ev = asyncio.Event()
+            rec.subscribers.append(sub_ev)
+            try:
+                while True:
+                    sub_ev.clear()
+                    touch_activity()
+                    payload = json.dumps(_serialize_job(rec))
+                    evt_name = rec.status if rec.status in ("done", "error") else "progress"
+                    yield f"event: {evt_name}\ndata: {payload}\n\n"
+                    if rec.status in ("done", "error"):
+                        break
+                    try:
+                        await asyncio.wait_for(sub_ev.wait(), timeout=8.0)
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                if sub_ev in rec.subscribers:
+                    rec.subscribers.remove(sub_ev)
 
         return StreamingResponse(
             event_stream(),

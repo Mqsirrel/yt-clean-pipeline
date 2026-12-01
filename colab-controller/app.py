@@ -88,6 +88,10 @@ def _default_run_colab(
     )
 
 
+def _allow_insecure_dev() -> bool:
+    return os.environ.get("YTCLEAN_ALLOW_INSECURE_DEV", "").strip() == "1"
+
+
 def _parse_allowed_origins() -> list[str]:
     raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
     if not raw:
@@ -218,7 +222,9 @@ def create_controller_app(
 
     def require_user_auth(request: Request) -> None:
         if not access_key:
-            return
+            if _allow_insecure_dev():
+                return
+            raise HTTPException(status_code=503, detail="APP_ACCESS_KEY is not configured.")
         supplied = request.headers.get("x-access-key", "").strip()
         if not supplied:
             auth = request.headers.get("authorization", "").strip()
@@ -229,7 +235,9 @@ def create_controller_app(
 
     def require_internal_secret(request: Request) -> None:
         if not int_secret:
-            return
+            if _allow_insecure_dev():
+                return
+            raise HTTPException(status_code=503, detail="INTERNAL_SECRET is not configured.")
         supplied = request.headers.get("x-internal-secret", "").strip()
         if not supplied or not hmac.compare_digest(supplied, int_secret):
             raise HTTPException(status_code=403, detail="Forbidden internal caller.")

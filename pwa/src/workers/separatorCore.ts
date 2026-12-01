@@ -4,6 +4,7 @@ import separate, {
   type Session as SeparateSession,
 } from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
+import { isMobileOrIos } from "../lib/platform.ts";
 import kimFastMeta from "./kimFastMeta.json";
 import mdxFastMeta from "./mdxFastMeta.json";
 import mrxDqMeta from "./mrxDqMeta.json";
@@ -128,13 +129,7 @@ export function resolveSafeWasmThreads(
 }
 
 export function defaultIsLowRamDevice(): boolean {
-  const nav = globalThis.navigator as
-    | (Navigator & { maxTouchPoints?: number })
-    | undefined;
-  if (!nav?.userAgent) return false;
-  if (/iPad|iPhone|iPod|Android/i.test(nav.userAgent)) return true;
-  if (/Macintosh/i.test(nav.userAgent) && (nav.maxTouchPoints ?? 0) > 1) return true;
-  return false;
+  return isMobileOrIos();
 }
 
 export function getHostedModelUrl(model: OfflineModelId): string {

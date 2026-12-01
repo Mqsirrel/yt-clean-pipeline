@@ -327,8 +327,34 @@ describe("Worker analytics endpoints & dashboard", () => {
     const dashRes = await handleAnalyticsRoutes(dashReq, new URL(dashReq.url), env);
     expect(dashRes.status).toBe(200);
     expect(dashRes.headers.get("content-type")).toContain("text/html");
+    expect(dashRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(dashRes.headers.get("x-frame-options")).toBe("DENY");
     const html = await dashRes.text();
     expect(html).toContain("YT Clean");
     expect(html).toContain("Live Analytics");
+    expect(html).toContain("&#39;");
+    expect(html).not.toContain("title='");
+
+    const queryKeyReq = new Request(
+      "https://yt-clean.mqrin.workers.dev/api/analytics/summary?range=24h&key=secret-key-xyz"
+    );
+    const queryKeyRes = await handleAnalyticsRoutes(queryKeyReq, new URL(queryKeyReq.url), env);
+    expect(queryKeyRes.status).toBe(401);
+  });
+
+  it("keeps extraJson valid JSON <= 1024 bytes when extra exceeds 1 KiB", () => {
+    const bigExtra: Record<string, string> = {};
+    for (let i = 0; i < 24; i++) {
+      bigExtra[`field_${i}`] = "a".repeat(120);
+    }
+    const cleaned = sanitizeTelemetryEvent({
+      anonId: "u_12345678",
+      eventType: "job_started",
+      extra: bigExtra,
+    });
+    expect(cleaned).not.toBeNull();
+    expect(cleaned?.extraJson).toBeTruthy();
+    expect((cleaned?.extraJson ?? "").length).toBeLessThanOrEqual(1024);
+    expect(() => JSON.parse(cleaned?.extraJson ?? "")).not.toThrow();
   });
 });

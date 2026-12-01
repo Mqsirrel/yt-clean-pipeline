@@ -1,11 +1,9 @@
-name: Deploy iPhone PWA to GitHub Pages
+# Legacy GitHub Pages workflow (manual-only).
+# Production deploys to Cloudflare Workers (`cd pwa && npm run build && npm run verify:dist && npx wrangler deploy`),
+# because GitHub Pages cannot run pwa/worker.ts, COOP/COEP headers, SPLIT_MODELS, or D1 analytics.
+name: Deploy iPhone PWA to GitHub Pages (Manual Legacy)
 
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "pwa/**"
-      - ".github/workflows/deploy-pwa.yml"
   workflow_dispatch:
 
 permissions:

@@ -140,14 +140,29 @@ async function serveSplitModel(
   return new Response(stream, { status: 200, headers });
 }
 
+const MAX_PUSH_BODY_BYTES = 8192;
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+async function readBoundedJson<T>(request: Request, maxBytes: number): Promise<T | Response> {
+  const lenHeader = Number(request.headers.get("content-length") || 0);
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    return jsonResponse({ error: "Payload too large." }, 413);
+  }
+  const raw = await request.text();
+  if (raw.length > maxBytes) {
+    return jsonResponse({ error: "Payload too large." }, 413);
+  }
+  return JSON.parse(raw) as T;
 }
 
 async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<Response> {
@@ -168,10 +183,12 @@ async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<R
 
   if (url.pathname === "/api/push/seal" && request.method === "POST") {
     try {
-      const body = (await request.json()) as {
+      const parsed = await readBoundedJson<{
         subscription?: PushSubscriptionShape;
         lang?: "en" | "ar";
-      };
+      }>(request, MAX_PUSH_BODY_BYTES);
+      if (parsed instanceof Response) return parsed;
+      const body = parsed;
       if (!body?.subscription) {
         return jsonResponse({ error: "Missing subscription." }, 400);
       }
@@ -191,11 +208,13 @@ async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<R
 
   if (url.pathname === "/api/push/notify" && request.method === "POST") {
     try {
-      const body = (await request.json()) as {
+      const parsed = await readBoundedJson<{
         pushToken?: string;
         title?: string;
         body?: string;
-      };
+      }>(request, MAX_PUSH_BODY_BYTES);
+      if (parsed instanceof Response) return parsed;
+      const body = parsed;
       if (!body?.pushToken) {
         return jsonResponse({ error: "Missing pushToken." }, 400);
       }
@@ -315,7 +334,6 @@ export default {
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
-    headers.set("Accept-Ranges", "bytes");
     const contentLength = upstream.headers.get("content-length");
     if (contentLength) headers.set("Content-Length", contentLength);
     const etag = upstream.headers.get("etag");
