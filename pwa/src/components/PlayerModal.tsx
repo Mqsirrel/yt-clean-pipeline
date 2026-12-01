@@ -15,12 +15,36 @@ interface Props {
   onCleanAnother?: () => void;
 }
 
+type CleanSourceKind = "sw" | "blob" | "memblob";
+
+function initialCleanSourceKind(): CleanSourceKind {
+  if (typeof navigator !== "undefined" && Boolean(navigator.serviceWorker?.controller)) {
+    return "sw";
+  }
+  return "blob";
+}
+
 export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother }: Props) {
   const [mode, setMode] = useState<"clean" | "original">("clean");
+  const [cleanSrcKind, setCleanSrcKind] = useState<CleanSourceKind>(initialCleanSourceKind);
+  const [memCleanUrl, setMemCleanUrl] = useState<string>("");
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
+  const memRequestingRef = useRef(false);
   const t = MESSAGES[lang];
 
-  const cleanUrl = useMemo(() => (item ? URL.createObjectURL(item.blob) : ""), [item]);
+  const swCleanUrl = useMemo(() => {
+    if (!item) return "";
+    const rel = `./__local_media__/${encodeURIComponent(item.id)}`;
+    return typeof window !== "undefined" ? new URL(rel, window.location.href).href : rel;
+  }, [item]);
+
+  const blobCleanUrl = useMemo(() => {
+    if (!item) return "";
+    const mimeType = item.mimeType || (item.hasVideo ? "video/mp4" : "audio/mp4");
+    const typedBlob = item.blob.type ? item.blob : new Blob([item.blob], { type: mimeType });
+    return URL.createObjectURL(typedBlob);
+  }, [item]);
+
   const origUrl = useMemo(
     () => (originalFile ? URL.createObjectURL(originalFile) : ""),
     [originalFile]
@@ -28,6 +52,9 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
 
   useEffect(() => {
     setMode("clean");
+    setCleanSrcKind(initialCleanSourceKind());
+    memRequestingRef.current = false;
+    setMemCleanUrl("");
   }, [item?.id]);
 
   useEffect(() => {
@@ -41,9 +68,15 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
 
   useEffect(() => {
     return () => {
-      if (cleanUrl) URL.revokeObjectURL(cleanUrl);
+      if (blobCleanUrl) URL.revokeObjectURL(blobCleanUrl);
     };
-  }, [cleanUrl]);
+  }, [blobCleanUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (memCleanUrl) URL.revokeObjectURL(memCleanUrl);
+    };
+  }, [memCleanUrl]);
 
   useEffect(() => {
     return () => {
@@ -54,8 +87,87 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
   if (!item) return null;
 
   const canAB = Boolean(origUrl);
+  const cleanUrl =
+    cleanSrcKind === "sw"
+      ? swCleanUrl
+      : cleanSrcKind === "memblob" && memCleanUrl
+        ? memCleanUrl
+        : blobCleanUrl;
   const activeUrl = mode === "original" && canAB ? origUrl : cleanUrl;
+  const activeSrcKind =
+    mode === "original" && canAB
+      ? "original"
+      : cleanSrcKind === "memblob" && !memCleanUrl
+        ? "blob"
+        : cleanSrcKind;
   const canNativeShare = typeof navigator !== "undefined" && "share" in navigator;
+
+  const handleMediaError = (mediaKind: "video" | "audio", el: HTMLMediaElement) => {
+    const code = el.error?.code ?? null;
+    const errMessage = el.error?.message ?? "";
+    const networkState = el.networkState;
+    const readyState = el.readyState;
+
+    logDiag("player_media_error", {
+      code,
+      mode,
+      srcKind: activeSrcKind,
+      hasVideo: item.hasVideo,
+      sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
+      blobType: item.blob.type || "",
+      networkState,
+      readyState,
+      errMessage: errMessage ? errMessage.slice(0, 80) : undefined,
+    });
+    trackTelemetry("player_media_error", {
+      mediaType: mediaKind,
+      sizeBytes: item.blob.size,
+      durationSec: item.durationSec,
+      errorMsg: `${mediaKind}_err_code=${code ?? "?"} mode=${mode} src=${activeSrcKind}${
+        errMessage ? ` ${errMessage.slice(0, 80)}` : ""
+      }`,
+      mode,
+      srcKind: activeSrcKind,
+      blobType: item.blob.type || "",
+      networkState,
+      readyState,
+    });
+
+    if (mode === "clean") {
+      if (cleanSrcKind === "sw") {
+        logDiag("player_src_fallback", {
+          from: "sw",
+          to: "blob",
+          reason: `code_${code ?? "?"}`,
+        });
+        setCleanSrcKind("blob");
+      } else if (
+        cleanSrcKind === "blob" &&
+        !memRequestingRef.current &&
+        item.blob.size > 0 &&
+        item.blob.size <= 80 * 1024 * 1024
+      ) {
+        memRequestingRef.current = true;
+        const mimeType =
+          item.mimeType || item.blob.type || (item.hasVideo ? "video/mp4" : "audio/mp4");
+        void item.blob
+          .arrayBuffer()
+          .then((buf) => {
+            const nextUrl = URL.createObjectURL(new Blob([buf], { type: mimeType }));
+            logDiag("player_src_fallback", {
+              from: "blob",
+              to: "memblob",
+              reason: `code_${code ?? "?"}`,
+            });
+            setMemCleanUrl(nextUrl);
+            setCleanSrcKind("memblob");
+          })
+          .catch(() => {
+            memRequestingRef.current = false;
+          });
+      }
+    }
+  };
 
   const switchMode = (next: "clean" | "original") => {
     if (next === mode) return;
@@ -65,9 +177,22 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
     setMode(next);
     requestAnimationFrame(() => {
       const nextEl = mediaRef.current;
-      if (nextEl) {
-        nextEl.currentTime = curTime;
+      if (!nextEl) return;
+      const applyPosition = () => {
+        if (curTime > 0 && Number.isFinite(curTime)) {
+          try {
+            nextEl.currentTime = curTime;
+          } catch {
+            // Ignore seek before metadata
+          }
+        }
         if (wasPlaying) void nextEl.play().catch(() => {});
+      };
+      nextEl.load();
+      if (nextEl.readyState >= 1) {
+        applyPosition();
+      } else {
+        nextEl.addEventListener("loadedmetadata", applyPosition, { once: true });
       }
     });
   };
@@ -139,20 +264,7 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
               controls
               playsInline
               preload="metadata"
-              onError={(e) => {
-                const code = e.currentTarget.error?.code ?? null;
-                logDiag("player_media_error", {
-                  code,
-                  hasVideo: item.hasVideo,
-                  sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
-                });
-                trackTelemetry("player_media_error", {
-                  mediaType: "video",
-                  sizeBytes: item.blob.size,
-                  durationSec: item.durationSec,
-                  errorMsg: `video_err_code=${code ?? "?"}`,
-                });
-              }}
+              onError={(e) => handleMediaError("video", e.currentTarget)}
               className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
             />
           ) : (
@@ -164,20 +276,7 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
                 src={activeUrl}
                 controls
                 preload="metadata"
-                onError={(e) => {
-                  const code = e.currentTarget.error?.code ?? null;
-                  logDiag("player_media_error", {
-                    code,
-                    hasVideo: item.hasVideo,
-                    sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
-                  });
-                  trackTelemetry("player_media_error", {
-                    mediaType: "audio",
-                    sizeBytes: item.blob.size,
-                    durationSec: item.durationSec,
-                    errorMsg: `audio_err_code=${code ?? "?"}`,
-                  });
-                }}
+                onError={(e) => handleMediaError("audio", e.currentTarget)}
                 className="w-full"
               />
             </div>

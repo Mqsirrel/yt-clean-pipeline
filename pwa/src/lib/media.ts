@@ -58,6 +58,31 @@ export const STREAM_OVERLAP_SEC = 0.4;
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "flac"]);
 export const MAX_CLOUD_AUDIO_UPLOAD_BYTES = 40 * 1024 * 1024;
 
+export interface Mp4FastStartConfig {
+  fastStart: "reserve" | false;
+  maxVideoPackets: number | undefined;
+  maxAudioPackets: number | undefined;
+}
+
+/**
+ * Compute Safe MP4 Fast Start ("reserve") metadata limits so moov atom lands at the
+ * start of the output MP4 without buffering all chunks in RAM.
+ */
+export function computeMp4FastStartConfig(durationSec: number): Mp4FastStartConfig {
+  if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 14400) {
+    return {
+      fastStart: "reserve",
+      maxVideoPackets: Math.max(6000, Math.ceil(durationSec * 150) + 6000),
+      maxAudioPackets: Math.max(6000, Math.ceil(durationSec * 100) + 6000),
+    };
+  }
+  return {
+    fastStart: false,
+    maxVideoPackets: undefined,
+    maxAudioPackets: undefined,
+  };
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface MediaInspection {
@@ -980,8 +1005,9 @@ export async function streamSeparateAndRemux(
         ? 1
         : Math.max(1, Math.min(2, sourceChannels));
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec);
     output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -993,6 +1019,7 @@ export async function streamSeparateAndRemux(
       name: "Clean",
       languageCode: origLang,
       disposition: { default: true },
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     const videoTrack = info.hasVideo ? await input.getPrimaryVideoTrack() : null;
@@ -1010,6 +1037,7 @@ export async function streamSeparateAndRemux(
           rotation,
           languageCode: vLang,
           decoderConfig: vConfig ?? undefined,
+          maximumPacketCount: fsCfg.maxVideoPackets,
         });
         vPumper = new InterleavedPacketPumper(
           new EncodedPacketSink(videoTrack),
@@ -1029,6 +1057,7 @@ export async function streamSeparateAndRemux(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
       origAPumper = new InterleavedPacketPumper(
         new EncodedPacketSink(dualMeta.track),
@@ -1614,8 +1643,9 @@ export async function remuxWithCleanM4a(
 
     const dualMeta = await prepareDualOriginalAudioTrack(origAudioTrack, options?.dualTrack);
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec);
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -1626,12 +1656,14 @@ export async function remuxWithCleanM4a(
       rotation,
       languageCode: vLang,
       decoderConfig: vConfig ?? undefined,
+      maximumPacketCount: fsCfg.maxVideoPackets,
     });
     output.addAudioTrack(cleanAudioSource, {
       name: dualMeta ? "Clean" : undefined,
       languageCode: dualMeta?.lang || aLang,
       disposition: { default: true },
       decoderConfig: aConfig ?? undefined,
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     let origAudioSource: EncodedAudioPacketSource | null = null;
@@ -1642,6 +1674,7 @@ export async function remuxWithCleanM4a(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
     }
 
@@ -1761,8 +1794,9 @@ export async function remuxWithCleanPcm(
     const origAudioTrack = origInput ? await origInput.getPrimaryAudioTrack() : null;
     const origLang = origAudioTrack ? await origAudioTrack.getLanguageCode() : "und";
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec || totalFrames / sampleRate);
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -1790,6 +1824,7 @@ export async function remuxWithCleanPcm(
             rotation,
             languageCode: vLang,
             decoderConfig: vConfig ?? undefined,
+            maximumPacketCount: fsCfg.maxVideoPackets,
           });
         }
       }
@@ -1803,6 +1838,7 @@ export async function remuxWithCleanPcm(
       name: dualMeta ? "Clean" : undefined,
       languageCode: origLang,
       disposition: { default: true },
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     let origAudioSource: EncodedAudioPacketSource | null = null;
@@ -1813,6 +1849,7 @@ export async function remuxWithCleanPcm(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
     }
 

@@ -60,11 +60,139 @@ async function serveSplitWasm(req) {
   return new Response(combined, { status: 200, statusText: "OK", headers });
 }
 
+async function readLocalMediaItem(id) {
+  return new Promise((resolve, reject) => {
+    const openReq = indexedDB.open("ytclean-offline-v1", 1);
+    openReq.onupgradeneeded = () => {
+      const db = openReq.result;
+      if (!db.objectStoreNames.contains("items")) {
+        const store = db.createObjectStore("items", { keyPath: "id" });
+        store.createIndex("createdAt", "createdAt", { unique: false });
+      }
+    };
+    openReq.onerror = () => reject(openReq.error || new Error("IndexedDB open failed"));
+    openReq.onsuccess = () => {
+      const db = openReq.result;
+      try {
+        const tx = db.transaction("items", "readonly");
+        const getReq = tx.objectStore("items").get(id);
+        getReq.onsuccess = () => {
+          db.close();
+          resolve(getReq.result || null);
+        };
+        getReq.onerror = () => {
+          db.close();
+          reject(getReq.error || new Error("IndexedDB get failed"));
+        };
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    };
+  });
+}
+
+async function serveLocalMedia(req, id) {
+  let item = null;
+  try {
+    item = id ? await readLocalMediaItem(id) : null;
+  } catch {
+    item = null;
+  }
+
+  if (!item || !item.blob) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: {
+        "Cache-Control": "no-store",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      },
+    });
+  }
+
+  const blob = item.blob;
+  const total = blob.size;
+  const contentType = item.mimeType || blob.type || (item.hasVideo ? "video/mp4" : "audio/mp4");
+  const rangeHeader = req.headers.get("range");
+
+  const baseHeaders = {
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cache-Control": "no-store",
+  };
+
+  if (!rangeHeader) {
+    return new Response(req.method === "HEAD" ? null : blob, {
+      status: 200,
+      statusText: "OK",
+      headers: {
+        ...baseHeaders,
+        "Content-Length": String(total),
+      },
+    });
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  let start = 0;
+  let end = total - 1;
+  let invalid = !match || (match[1] === "" && match[2] === "") || total === 0;
+
+  if (!invalid && match) {
+    if (match[1] === "") {
+      const suffixLen = Number(match[2]);
+      if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+        invalid = true;
+      } else {
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      }
+    } else {
+      start = Number(match[1]);
+      end = match[2] === "" ? total - 1 : Math.min(total - 1, Number(match[2]));
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        invalid = true;
+      }
+    }
+  }
+
+  if (invalid) {
+    return new Response(null, {
+      status: 416,
+      statusText: "Range Not Satisfiable",
+      headers: {
+        "Content-Range": `bytes */${total}`,
+        "Accept-Ranges": "bytes",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const slice = blob.slice(start, end + 1, contentType);
+  return new Response(req.method === "HEAD" ? null : slice, {
+    status: 206,
+    statusText: "Partial Content",
+    headers: {
+      ...baseHeaders,
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      "Content-Length": String(end - start + 1),
+    },
+  });
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  if (req.method !== "GET") return;
-
   const url = new URL(req.url);
+  if (url.origin === self.location.origin && url.pathname.startsWith("/__local_media__/")) {
+    if (req.method === "GET" || req.method === "HEAD") {
+      const id = decodeURIComponent(url.pathname.slice("/__local_media__/".length));
+      event.respondWith(serveLocalMedia(req, id));
+    }
+    return;
+  }
+
+  if (req.method !== "GET") return;
   if (url.origin !== self.location.origin) return;
   if (
     url.pathname.startsWith("/api/") ||

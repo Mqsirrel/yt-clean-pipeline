@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { ALL_FORMATS, BlobSource, Input } from "mediabunny";
 import separate from "@audio/neural-separate";
 import { describe, expect, it, vi } from "vitest";
-import { extractCompressedAudio, inspectMediaFile, remuxWithCleanM4a } from "../media.ts";
+import {
+  computeMp4FastStartConfig,
+  extractCompressedAudio,
+  inspectMediaFile,
+  remuxWithCleanM4a,
+} from "../media.ts";
 import { mixAndNormalizeStems } from "../audioMath.ts";
 import { separateMrxChunkFused } from "../../workers/mrxFastEngine.ts";
 import { wrapRawOrtSession } from "../../workers/ortSession.ts";
@@ -1140,5 +1145,53 @@ describe("fast local FFT, Spleeter, MDX engines & mobile WebGPU activation", () 
     expect(loadSession.mock.calls[1]?.[1]?.backend).toBe("wasm");
     expect(loadSession.mock.calls[1]?.[1]?.threads).toBe(2);
     expect(sent.at(-1)?.type).toBe("chunk_done");
+  });
+});
+
+describe("iOS playback compatibility (fastStart & SW byte-range server)", () => {
+  it("enables fastStart reserve with safe packet ceilings for finite durations under 4h", () => {
+    const shortCfg = computeMp4FastStartConfig(105.9);
+    expect(shortCfg).toEqual({
+      fastStart: "reserve",
+      maxVideoPackets: Math.ceil(105.9 * 150) + 6000,
+      maxAudioPackets: Math.ceil(105.9 * 100) + 6000,
+    });
+
+    const hourCfg = computeMp4FastStartConfig(3600);
+    expect(hourCfg).toEqual({
+      fastStart: "reserve",
+      maxVideoPackets: 3600 * 150 + 6000,
+      maxAudioPackets: 3600 * 100 + 6000,
+    });
+
+    expect(computeMp4FastStartConfig(0)).toEqual({
+      fastStart: false,
+      maxVideoPackets: undefined,
+      maxAudioPackets: undefined,
+    });
+    expect(computeMp4FastStartConfig(Number.NaN)).toEqual({
+      fastStart: false,
+      maxVideoPackets: undefined,
+      maxAudioPackets: undefined,
+    });
+    expect(computeMp4FastStartConfig(14401)).toEqual({
+      fastStart: false,
+      maxVideoPackets: undefined,
+      maxAudioPackets: undefined,
+    });
+  });
+
+  it("includes /__local_media__/ HTTP 206 byte-range server with CORP header in public/sw.js", () => {
+    const swPath = join(__dirname, "../../../public/sw.js");
+    const swSrc = readFileSync(swPath, "utf8");
+    expect(swSrc).toContain("/__local_media__/");
+    expect(swSrc).toContain("status: 206");
+    expect(swSrc).toContain('"Accept-Ranges": "bytes"');
+    expect(swSrc).toContain("Content-Range");
+    expect(swSrc).toContain('"Cross-Origin-Resource-Policy": "same-origin"');
+    const localIdx = swSrc.indexOf("/__local_media__/");
+    const getOnlyIdx = swSrc.indexOf('if (req.method !== "GET") return;');
+    expect(localIdx).toBeGreaterThan(-1);
+    expect(getOnlyIdx).toBeGreaterThan(localIdx);
   });
 });
