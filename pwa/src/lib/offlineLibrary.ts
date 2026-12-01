@@ -122,3 +122,24 @@ export async function getStorageSummary(): Promise<{ count: number; totalBytes: 
   const totalBytes = items.reduce((acc, it) => acc + (it.sizeBytes || it.blob?.size || 0), 0);
   return { count: items.length, totalBytes };
 }
+
+export const MAX_MATERIALIZE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * OPFS-backed File blobs can become unreadable on WebKit (video error 4, share failure)
+ * once the temp file is removed. Copy into RAM so IndexedDB stores real bytes.
+ */
+export async function materializeBlobForStorage(
+  blob: Blob,
+  mimeType: string
+): Promise<{ blob: Blob; materialized: boolean }> {
+  if (blob.size <= 0 || blob.size > MAX_MATERIALIZE_BYTES) {
+    return { blob, materialized: false };
+  }
+  try {
+    const buf = await blob.arrayBuffer();
+    return { blob: new Blob([buf], { type: mimeType }), materialized: true };
+  } catch {
+    return { blob, materialized: false };
+  }
+}

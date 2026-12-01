@@ -121,6 +121,7 @@ import {
   listLibraryItems,
   renameLibraryItem,
   saveLibraryItem,
+  materializeBlobForStorage,
   type OfflineLibraryItem,
 } from "./lib/offlineLibrary.ts";
 import {
@@ -1215,24 +1216,51 @@ export default function App() {
         silentSkipped: runSummary?.silentSkipped ?? null,
         fallbacks: runSummary?.fallbacks ?? null,
       });
+      // OPFS-backed File blobs can become unreadable (WebKit) once the temp file is removed or
+      // when handed to <video>/share. Materialize into RAM (<= 256 MB) before persisting.
+      const matMain = await materializeBlobForStorage(
+        outcome.remuxed.blob,
+        outcome.remuxed.mimeType
+      );
+      const finalBlob = matMain.blob;
+      const materialized = matMain.materialized;
+      try {
+        const head = new Uint8Array(await finalBlob.slice(0, 12).arrayBuffer());
+        const tail = new Uint8Array(await finalBlob.slice(Math.max(0, finalBlob.size - 8)).arrayBuffer());
+        const brand = String.fromCharCode(head[4] ?? 0, head[5] ?? 0, head[6] ?? 0, head[7] ?? 0);
+        logDiag("blob_probe", {
+          runId,
+          materialized,
+          size: finalBlob.size,
+          brand,
+          headLen: head.length,
+          tailLen: tail.length,
+        });
+      } catch (probeErr) {
+        logDiag("blob_probe_failed", {
+          runId,
+          msg: probeErr instanceof Error ? probeErr.message : String(probeErr),
+        });
+      }
+
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title,
         filename: outcome.remuxed.filename,
         mimeType: outcome.remuxed.mimeType,
         hasVideo: outcome.remuxed.hasVideo,
-        sizeBytes: outcome.remuxed.blob.size,
+        sizeBytes: finalBlob.size,
         durationSec: outcome.remuxed.durationSec,
         engine: outcome.engineLabel,
         preset: preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: outcome.remuxed.blob,
+        blob: finalBlob,
       };
 
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (materialized && persisted && persisted.blob.size > 0) {
         await outcome.remuxed.cleanupTemp?.();
       }
       try {
@@ -1361,23 +1389,24 @@ export default function App() {
       });
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title: ckpt.title,
         filename: remuxed.filename,
         mimeType: remuxed.mimeType,
         hasVideo: remuxed.hasVideo,
-        sizeBytes: remuxed.blob.size,
+        sizeBytes: mat.blob.size,
         durationSec: remuxed.durationSec,
         engine: "On-device",
         preset: ckpt.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: remuxed.blob,
+        blob: mat.blob,
       };
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (mat.materialized && persisted && persisted.blob.size > 0) {
         await remuxed.cleanupTemp?.();
       }
       try {
@@ -1536,24 +1565,25 @@ export default function App() {
           };
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title: job.title,
         filename: remuxed.filename,
         mimeType: remuxed.mimeType,
         hasVideo: remuxed.hasVideo,
-        sizeBytes: remuxed.blob.size,
+        sizeBytes: mat.blob.size,
         durationSec: remuxed.durationSec,
         engine: resumeEngineLabel,
         preset: job.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: remuxed.blob,
+        blob: mat.blob,
       };
 
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (mat.materialized && persisted && persisted.blob.size > 0) {
         await remuxed.cleanupTemp?.();
       }
       await clearPendingCloudJob(job.opfsFileName);
