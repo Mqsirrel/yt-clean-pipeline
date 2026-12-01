@@ -48,12 +48,20 @@ import {
 } from "./lib/colabClient.ts";
 import {
   createDiagRunId,
-  formatDiagnosticReport,
+  formatAgentDiagnosticReportAsync,
+  getDiagRuns,
   logDiag,
   primeDiagnosticsEnv,
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "./lib/diagnostics.ts";
+import {
+  getAppBuildId,
+  getAppVersion,
+  isTelemetryEnabled,
+  setTelemetryEnabled,
+  trackTelemetry,
+} from "./lib/telemetry.ts";
 import {
   computeQuotaCapacity,
   estimateCloudQuotaSec,
@@ -113,6 +121,7 @@ import {
   listLibraryItems,
   renameLibraryItem,
   saveLibraryItem,
+  materializeBlobForStorage,
   type OfflineLibraryItem,
 } from "./lib/offlineLibrary.ts";
 import {
@@ -225,6 +234,15 @@ export default function App() {
   const [hfToken, setHfToken] = useState(() => localStorage.getItem(LS_HF_TOKEN) || "");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [telemetryEnabled, setTelemetryEnabledState] = useState<boolean>(() =>
+    isTelemetryEnabled()
+  );
+  const appVersion = useMemo(() => getAppVersion(), []);
+  const appBuildId = useMemo(() => getAppBuildId(), []);
+  const handleChangeTelemetry = useCallback((next: boolean) => {
+    setTelemetryEnabled(next);
+    setTelemetryEnabledState(next);
+  }, []);
   const changePreset = (next: AudioPreset) => {
     setPreset(next);
     try {
@@ -412,6 +430,10 @@ export default function App() {
         usageMb: envExtras.storageUsageMb,
         quotaMb: envExtras.storageQuotaMb,
       });
+      trackTelemetry("app_open", {
+        lang,
+        swCache: envExtras.swCache,
+      });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -456,19 +478,21 @@ export default function App() {
   }, [diagNotice]);
 
   const handleShareDiag = () => {
-    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
-    void shareOrCopyDiagnosticReport(report).then((res) => {
-      if (res === "shared") setDiagNotice(t.diagShared);
-      else if (res === "copied") setDiagNotice(t.diagCopied);
-    });
+    void formatAgentDiagnosticReportAsync({ cacheStatus, lastError: errorMsg })
+      .then((report) => shareOrCopyDiagnosticReport(report))
+      .then((res) => {
+        if (res === "shared") setDiagNotice(t.diagShared);
+        else if (res === "copied") setDiagNotice(t.diagCopied);
+      });
   };
 
   const handleSaveDiagTxt = () => {
-    const report = formatDiagnosticReport({ cacheStatus, lastError: errorMsg });
-    void saveDiagnosticReportTxt(report).then((res) => {
-      if (res === "shared") setDiagNotice(t.diagShared);
-      else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
-    });
+    void formatAgentDiagnosticReportAsync({ cacheStatus, lastError: errorMsg })
+      .then((report) => saveDiagnosticReportTxt(report))
+      .then((res) => {
+        if (res === "shared") setDiagNotice(t.diagShared);
+        else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
+      });
   };
 
   const handleResetSafeLowRam = useCallback(() => {
@@ -594,13 +618,28 @@ export default function App() {
     setPreviewAudio(null);
     setLiveWatchOpen(false);
     setInspectingFile(true);
+    const inspectT0 = performance.now();
     try {
       const info = await inspectMediaFile(file);
+      const inspectMs = Math.round(performance.now() - inspectT0);
       logDiag("file_inspected", {
         hasVideo: info.hasVideo,
         hasAudio: info.hasAudio,
         durationSec: Number(info.durationSec.toFixed(1)),
         sizeMb: Number((file.size / 1048576).toFixed(1)),
+      });
+      trackTelemetry("media_selected", {
+        mediaType: info.hasVideo ? "video" : "audio",
+        container: info.container ?? null,
+        sizeBytes: file.size,
+        durationSec: Number(info.durationSec.toFixed(1)),
+        videoCodec: info.videoCodec ?? null,
+        audioCodec: info.audioCodec ?? null,
+        videoWidth: info.videoWidth ?? null,
+        videoHeight: info.videoHeight ?? null,
+        audioChannels: info.audioChannels ?? null,
+        audioSampleRate: info.audioSampleRate ?? null,
+        inspectMs,
       });
       if (!info.hasAudio) {
         throw new Error("This file has no audio track.");
@@ -611,8 +650,13 @@ export default function App() {
         title: sanitizeStem(file.name),
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       logDiag("file_inspect_error", {
-        msg: err instanceof Error ? err.message : String(err),
+        msg,
+      });
+      trackTelemetry("file_inspect_error", {
+        sizeBytes: file.size,
+        errorMsg: msg,
       });
       setErrorMsg(humanizeErrorMessage(err, lang));
     } finally {
@@ -804,12 +848,31 @@ export default function App() {
     logDiag("job_start", {
       runId,
       target: plan.target,
+      cloudProvider: plan.cloudProvider,
       requestedQuality: qualityPref,
       model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
       preset,
       safeLowRam,
       isMobile,
       dualTrack,
+    });
+    trackTelemetry("job_started", {
+      runId,
+      target: plan.target,
+      cloudProvider: plan.cloudProvider ?? null,
+      model: plan.target === "cloud" ? plan.hfPreset : plan.offlineModel,
+      preset,
+      quality: qualityPref,
+      mediaType: info.hasVideo ? "video" : "audio",
+      container: info.container ?? null,
+      sizeBytes: file.size,
+      durationSec: Number(info.durationSec.toFixed(1)),
+      videoCodec: info.videoCodec ?? null,
+      audioCodec: info.audioCodec ?? null,
+      videoWidth: info.videoWidth ?? null,
+      videoHeight: info.videoHeight ?? null,
+      audioChannels: info.audioChannels ?? null,
+      audioSampleRate: info.audioSampleRate ?? null,
     });
 
     try {
@@ -862,7 +925,7 @@ export default function App() {
       setActiveTarget("cloud");
       let cloudCompleted = false;
       const opfsStagePromise = info.hasVideo
-        ? stageOriginalFileInOpfs(file).catch(() => null)
+        ? stageOriginalFileInOpfs(file, runId).catch(() => null)
         : Promise.resolve(null);
       const pushTokenPromise = ensurePushToken(
         new URL("./", window.location.href).href,
@@ -871,7 +934,8 @@ export default function App() {
 
       const wakePromise =
         plan.cloudProvider === "colab"
-          ? wakeColab(colabUrl, colabAccessKey, { signal: controller.signal }).then((wk) => {
+          ? wakeColab(colabUrl, colabAccessKey, { signal: controller.signal, runId }).then(
+              (wk) => {
               setColabState({
                 status: "ready",
                 tunnelUrl: wk.tunnelUrl,
@@ -922,6 +986,7 @@ export default function App() {
           title,
           pushToken,
           pushOrigin: typeof window !== "undefined" ? window.location.origin : undefined,
+          runId,
           onJobCreated: (meta) => {
             const baseJob: PendingCloudJob = {
               provider: "colab",
@@ -1111,24 +1176,91 @@ export default function App() {
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
       logDiag("job_done", { runId, elapsedSec, engine: outcome.engineLabel });
+      const runSummary = getDiagRuns().find((r) => r.runId === runId);
+      trackTelemetry("job_completed", {
+        runId,
+        target: runSummary?.target ?? plan.target,
+        cloudProvider: runSummary?.cloudProvider ?? plan.cloudProvider ?? null,
+        model:
+          runSummary?.model ??
+          (plan.target === "cloud" ? plan.hfPreset : plan.offlineModel),
+        backend: runSummary?.backend ?? outcome.engineLabel,
+        threads: runSummary?.threads ?? null,
+        preset,
+        quality: qualityPref,
+        mediaType: outcome.remuxed.hasVideo ? "video" : "audio",
+        container: info.container ?? null,
+        sizeBytes: file.size,
+        outputSizeBytes: outcome.remuxed.blob.size,
+        durationSec: outcome.remuxed.durationSec,
+        videoCodec: info.videoCodec ?? null,
+        audioCodec: info.audioCodec ?? null,
+        videoWidth: info.videoWidth ?? null,
+        videoHeight: info.videoHeight ?? null,
+        audioChannels: runSummary?.channels ?? info.audioChannels ?? null,
+        audioSampleRate: info.audioSampleRate ?? null,
+        elapsedMs: Math.round(elapsedSec * 1000),
+        rtf:
+          runSummary?.rtf ??
+          (outcome.remuxed.durationSec > 0
+            ? Number((elapsedSec / outcome.remuxed.durationSec).toFixed(2))
+            : null),
+        loadMs: runSummary?.loadMs ?? null,
+        decodeMs: runSummary?.decodeMs ?? null,
+        inferMs: runSummary?.inferMs ?? null,
+        muxMs: runSummary?.muxMs ?? null,
+        wakeMs: runSummary?.wakeMs ?? null,
+        uploadMs: runSummary?.uploadMs ?? null,
+        downloadMs: runSummary?.downloadMs ?? null,
+        chunks: runSummary?.chunks ?? null,
+        silentSkipped: runSummary?.silentSkipped ?? null,
+        fallbacks: runSummary?.fallbacks ?? null,
+      });
+      // OPFS-backed File blobs can become unreadable (WebKit) once the temp file is removed or
+      // when handed to <video>/share. Materialize into RAM (<= 256 MB) before persisting.
+      const matMain = await materializeBlobForStorage(
+        outcome.remuxed.blob,
+        outcome.remuxed.mimeType
+      );
+      const finalBlob = matMain.blob;
+      const materialized = matMain.materialized;
+      try {
+        const head = new Uint8Array(await finalBlob.slice(0, 12).arrayBuffer());
+        const tail = new Uint8Array(await finalBlob.slice(Math.max(0, finalBlob.size - 8)).arrayBuffer());
+        const brand = String.fromCharCode(head[4] ?? 0, head[5] ?? 0, head[6] ?? 0, head[7] ?? 0);
+        logDiag("blob_probe", {
+          runId,
+          materialized,
+          size: finalBlob.size,
+          brand,
+          headLen: head.length,
+          tailLen: tail.length,
+        });
+      } catch (probeErr) {
+        logDiag("blob_probe_failed", {
+          runId,
+          msg: probeErr instanceof Error ? probeErr.message : String(probeErr),
+        });
+      }
+
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title,
         filename: outcome.remuxed.filename,
         mimeType: outcome.remuxed.mimeType,
         hasVideo: outcome.remuxed.hasVideo,
-        sizeBytes: outcome.remuxed.blob.size,
+        sizeBytes: finalBlob.size,
         durationSec: outcome.remuxed.durationSec,
         engine: outcome.engineLabel,
         preset: preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: outcome.remuxed.blob,
+        blob: finalBlob,
       };
 
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (materialized && persisted && persisted.blob.size > 0) {
         await outcome.remuxed.cleanupTemp?.();
       }
       try {
@@ -1147,15 +1279,41 @@ export default function App() {
       setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
+      const runSummary = getDiagRuns().find((r) => r.runId === runId);
       if (!(err instanceof Error && err.message === "Cancelled")) {
+        const msg = err instanceof Error ? err.message : String(err);
         logDiag("job_error", {
           runId,
-          msg: err instanceof Error ? err.message : String(err),
+          msg,
+        });
+        trackTelemetry("job_failed", {
+          runId,
+          target: runSummary?.target ?? plan.target,
+          cloudProvider: runSummary?.cloudProvider ?? plan.cloudProvider ?? null,
+          model:
+            runSummary?.model ??
+            (plan.target === "cloud" ? plan.hfPreset : plan.offlineModel),
+          backend: runSummary?.backend ?? null,
+          preset,
+          quality: qualityPref,
+          mediaType: info.hasVideo ? "video" : "audio",
+          container: info.container ?? null,
+          sizeBytes: file.size,
+          durationSec: info.durationSec,
+          elapsedMs: Math.round(performance.now() - t0),
+          fallbacks: runSummary?.fallbacks ?? null,
+          errorMsg: msg,
         });
         setErrorMsg(humanizeErrorMessage(err, lang));
         setPendingLocalCkpt(loadLocalCheckpoint());
       } else {
         logDiag("job_cancelled", { runId });
+        trackTelemetry("job_cancelled", {
+          runId,
+          target: runSummary?.target ?? plan.target,
+          model: runSummary?.model ?? null,
+          elapsedMs: Math.round(performance.now() - t0),
+        });
       }
     } finally {
       activeRunIdRef.current = null;
@@ -1231,23 +1389,24 @@ export default function App() {
       });
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title: ckpt.title,
         filename: remuxed.filename,
         mimeType: remuxed.mimeType,
         hasVideo: remuxed.hasVideo,
-        sizeBytes: remuxed.blob.size,
+        sizeBytes: mat.blob.size,
         durationSec: remuxed.durationSec,
         engine: "On-device",
         preset: ckpt.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: remuxed.blob,
+        blob: mat.blob,
       };
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (mat.materialized && persisted && persisted.blob.size > 0) {
         await remuxed.cleanupTemp?.();
       }
       try {
@@ -1263,14 +1422,39 @@ export default function App() {
       setStageDetail("Done!");
       setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       logDiag("ckpt_resume_done", { runId, elapsedSec });
+      const ckptSummary = getDiagRuns().find((r) => r.runId === runId);
+      trackTelemetry("job_completed", {
+        runId,
+        target: "device",
+        model: ckptSummary?.model ?? "mrx",
+        backend: ckptSummary?.backend ?? "On-device",
+        preset: ckpt.preset,
+        mediaType: remuxed.hasVideo ? "video" : "audio",
+        sizeBytes: origFile.size,
+        outputSizeBytes: remuxed.blob.size,
+        durationSec: remuxed.durationSec,
+        elapsedMs: Math.round(elapsedSec * 1000),
+        rtf: ckptSummary?.rtf ?? null,
+        resumed: true,
+      });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
+        const msg = err instanceof Error ? err.message : String(err);
         logDiag("ckpt_resume_error", {
           runId,
-          msg: err instanceof Error ? err.message : String(err),
+          msg,
+        });
+        trackTelemetry("job_failed", {
+          runId,
+          target: "device",
+          model: "mrx",
+          errorMsg: msg,
+          resumed: true,
         });
         setErrorMsg(humanizeErrorMessage(err, lang));
+      } else {
+        trackTelemetry("job_cancelled", { runId, target: "device", resumed: true });
       }
     } finally {
       activeRunIdRef.current = null;
@@ -1320,6 +1504,7 @@ export default function App() {
           jobId: job.jobId,
           tunnelUrl: job.tunnelUrl,
           sessionToken: job.sessionToken,
+          runId,
           onProgress: (pct, detail) => {
             setProgressPct(pct);
             setStageDetail(detail);
@@ -1380,24 +1565,25 @@ export default function App() {
           };
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
+      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
       const newItem: OfflineLibraryItem = {
         id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
         title: job.title,
         filename: remuxed.filename,
         mimeType: remuxed.mimeType,
         hasVideo: remuxed.hasVideo,
-        sizeBytes: remuxed.blob.size,
+        sizeBytes: mat.blob.size,
         durationSec: remuxed.durationSec,
         engine: resumeEngineLabel,
         preset: job.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
         elapsedSec,
         createdAt: new Date().toISOString(),
-        blob: remuxed.blob,
+        blob: mat.blob,
       };
 
       await saveLibraryItem(newItem);
       const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (persisted && persisted.blob.size > 0) {
+      if (mat.materialized && persisted && persisted.blob.size > 0) {
         await remuxed.cleanupTemp?.();
       }
       await clearPendingCloudJob(job.opfsFileName);
@@ -1407,12 +1593,32 @@ export default function App() {
       setStageDetail("Done!");
       setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       logDiag("cloud_resume_done", { runId, elapsedSec, remuxedVideo: remuxed.hasVideo });
+      trackTelemetry("job_completed", {
+        runId,
+        target: "cloud",
+        cloudProvider: job.provider ?? "hf",
+        backend: resumeEngineLabel,
+        preset: job.preset,
+        mediaType: remuxed.hasVideo ? "video" : "audio",
+        outputSizeBytes: remuxed.blob.size,
+        durationSec: remuxed.durationSec,
+        elapsedMs: Math.round(elapsedSec * 1000),
+        resumed: true,
+      });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
+        const msg = err instanceof Error ? err.message : String(err);
         logDiag("cloud_resume_error", {
           runId,
-          msg: err instanceof Error ? err.message : String(err),
+          msg,
+        });
+        trackTelemetry("job_failed", {
+          runId,
+          target: "cloud",
+          cloudProvider: job.provider ?? "hf",
+          errorMsg: msg,
+          resumed: true,
         });
         if (isQuotaError(err)) {
           const tok = parseHfTokens(hfToken)[job.tokenIndex ?? 0] ?? parseHfTokens(hfToken)[0];
@@ -2334,7 +2540,18 @@ export default function App() {
                     <button
                       type="button"
                       disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
-                      onClick={() => setLiveWatchOpen(true)}
+                      onClick={() => {
+                        trackTelemetry("job_started", {
+                          target: "live",
+                          model: preset === "speech_only" ? "spleeter" : "mrx",
+                          preset,
+                          mediaType: stagedClip.info.hasVideo ? "video" : "audio",
+                          container: stagedClip.info.container ?? null,
+                          sizeBytes: stagedClip.file.size,
+                          durationSec: stagedClip.info.durationSec,
+                        });
+                        setLiveWatchOpen(true);
+                      }}
                       className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     >
                       <Radio className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -2505,6 +2722,10 @@ export default function App() {
             quotaLoading={quotaLoading}
             onRefreshQuota={() => void refreshCloudQuota()}
             activeHfPreset={activeHfPreset}
+            telemetryEnabled={telemetryEnabled}
+            onChangeTelemetry={handleChangeTelemetry}
+            appVersion={appVersion}
+            appBuildId={appBuildId}
           />
         )}
       </Suspense>

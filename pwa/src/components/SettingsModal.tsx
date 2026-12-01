@@ -28,7 +28,7 @@ import {
 } from "../lib/colabClient.ts";
 import {
   clearDiagLogs,
-  formatDiagnosticReport,
+  formatAgentDiagnosticReportAsync,
   primeDiagnosticsEnv,
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
@@ -81,6 +81,10 @@ interface Props {
   quotaLoading?: boolean;
   onRefreshQuota?: () => void;
   activeHfPreset?: HFPresetQuota;
+  telemetryEnabled: boolean;
+  onChangeTelemetry: (enabled: boolean) => void;
+  appVersion: string;
+  appBuildId: string;
 }
 
 export function SettingsModal({
@@ -112,6 +116,10 @@ export function SettingsModal({
   quotaLoading = false,
   onRefreshQuota,
   activeHfPreset = "speech_sfx_turbo",
+  telemetryEnabled,
+  onChangeTelemetry,
+  appVersion,
+  appBuildId,
 }: Props) {
   const [colabUrlInput, setColabUrlInput] = useState(colabUrl);
   const [colabKeyInput, setColabKeyInput] = useState(colabKey);
@@ -575,11 +583,12 @@ export function SettingsModal({
             <button
               type="button"
               onClick={() => {
-                const report = formatDiagnosticReport({ cacheStatus, lastError });
-                void shareOrCopyDiagnosticReport(report).then((res) => {
-                  if (res === "shared") setDiagNotice(t.diagShared);
-                  else if (res === "copied") setDiagNotice(t.diagCopied);
-                });
+                void formatAgentDiagnosticReportAsync({ cacheStatus, lastError })
+                  .then((report) => shareOrCopyDiagnosticReport(report))
+                  .then((res) => {
+                    if (res === "shared") setDiagNotice(t.diagShared);
+                    else if (res === "copied") setDiagNotice(t.diagCopied);
+                  });
               }}
               className="flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
             >
@@ -589,11 +598,12 @@ export function SettingsModal({
             <button
               type="button"
               onClick={() => {
-                const report = formatDiagnosticReport({ cacheStatus, lastError });
-                void saveDiagnosticReportTxt(report).then((res) => {
-                  if (res === "shared") setDiagNotice(t.diagShared);
-                  else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
-                });
+                void formatAgentDiagnosticReportAsync({ cacheStatus, lastError })
+                  .then((report) => saveDiagnosticReportTxt(report))
+                  .then((res) => {
+                    if (res === "shared") setDiagNotice(t.diagShared);
+                    else if (res === "downloaded") setDiagNotice(t.diagSavedTxt);
+                  });
               }}
               className="flex min-h-[40px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)]"
             >
@@ -625,6 +635,42 @@ export function SettingsModal({
             </div>
           )}
           <p className="text-[11px] text-[var(--ink-muted)]">{t.diagPrivacyNote}</p>
+
+          <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[var(--ink-primary)]">
+                  {t.telemetryLabel}
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    telemetryEnabled
+                      ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
+                      : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
+                  }`}
+                >
+                  {telemetryEnabled ? t.telemetryOn : t.telemetryOff}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={telemetryEnabled}
+                aria-label={t.telemetryLabel}
+                onClick={() => onChangeTelemetry(!telemetryEnabled)}
+                className={`inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition ${
+                  telemetryEnabled
+                    ? "justify-end bg-[var(--accent)]"
+                    : "justify-start bg-[var(--border-hairline)]"
+                }`}
+              >
+                <span className="h-5 w-5 rounded-full bg-white shadow-xs" />
+              </button>
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+              {t.telemetryDesc}
+            </p>
+          </div>
         </section>
 
         {/* 4. Primary Fast Colab GPU (Azure Wake Controller) */}
@@ -902,6 +948,16 @@ export function SettingsModal({
             </div>
           )}
         </section>
+
+        {/* Version footer */}
+        <footer className="mt-4 flex items-center justify-between border-t border-[var(--border-hairline)] px-1 pt-3 text-[11px] text-[var(--ink-muted)]">
+          <span className="font-medium text-[var(--ink-secondary)]">
+            YT Clean · {t.appVersionLabel} v{appVersion}
+          </span>
+          <span className="font-mono" dir="ltr">
+            {t.buildLabel} {appBuildId}
+          </span>
+        </footer>
       </div>
     </div>
   );

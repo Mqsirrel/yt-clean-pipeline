@@ -58,6 +58,31 @@ export const STREAM_OVERLAP_SEC = 0.4;
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "flac"]);
 export const MAX_CLOUD_AUDIO_UPLOAD_BYTES = 40 * 1024 * 1024;
 
+export interface Mp4FastStartConfig {
+  fastStart: "reserve" | false;
+  maxVideoPackets: number | undefined;
+  maxAudioPackets: number | undefined;
+}
+
+/**
+ * Compute Safe MP4 Fast Start ("reserve") metadata limits so moov atom lands at the
+ * start of the output MP4 without buffering all chunks in RAM.
+ */
+export function computeMp4FastStartConfig(durationSec: number): Mp4FastStartConfig {
+  if (Number.isFinite(durationSec) && durationSec > 0 && durationSec < 14400) {
+    return {
+      fastStart: "reserve",
+      maxVideoPackets: Math.max(6000, Math.ceil(durationSec * 150) + 6000),
+      maxAudioPackets: Math.max(6000, Math.ceil(durationSec * 100) + 6000),
+    };
+  }
+  return {
+    fastStart: false,
+    maxVideoPackets: undefined,
+    maxAudioPackets: undefined,
+  };
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface MediaInspection {
@@ -66,6 +91,11 @@ export interface MediaInspection {
   durationSec: number;
   videoCodec: string | null;
   audioCodec: string | null;
+  videoWidth?: number | null;
+  videoHeight?: number | null;
+  audioChannels?: number | null;
+  audioSampleRate?: number | null;
+  container?: string | null;
 }
 
 export interface RemuxResult {
@@ -415,6 +445,31 @@ async function prepareDualOriginalAudioTrack(
   };
 }
 
+function detectMediaContainer(file: File): string | null {
+  const dotIdx = file.name.lastIndexOf(".");
+  if (dotIdx >= 0 && dotIdx < file.name.length - 1) {
+    const ext = file.name
+      .slice(dotIdx + 1)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    if (ext.length >= 2 && ext.length <= 8) {
+      return ext;
+    }
+  }
+  const mime = (file.type || "").toLowerCase();
+  if (mime.includes("quicktime")) return "mov";
+  if (mime.includes("matroska")) return "mkv";
+  if (mime.includes("mpeg")) return "mp3";
+  if (mime.includes("mp4")) return mime.startsWith("audio/") ? "m4a" : "mp4";
+  if (mime.includes("webm")) return "webm";
+  if (mime.includes("wav")) return "wav";
+  if (mime.includes("ogg")) return "ogg";
+  if (mime.includes("flac")) return "flac";
+  if (mime.includes("aac")) return "aac";
+  return null;
+}
+
 export async function inspectMediaFile(file: File): Promise<MediaInspection> {
   const input = new Input({
     formats: ALL_FORMATS,
@@ -426,14 +481,33 @@ export async function inspectMediaFile(file: File): Promise<MediaInspection> {
       input.getPrimaryAudioTrack(),
       input.computeDuration().catch(() => 0),
     ]);
-    const videoCodec = videoTrack ? await videoTrack.getCodec() : null;
-    const audioCodec = audioTrack ? await audioTrack.getCodec() : null;
+    const [
+      videoCodec,
+      audioCodec,
+      videoWidth,
+      videoHeight,
+      audioChannels,
+      audioSampleRate,
+    ] = await Promise.all([
+      videoTrack ? videoTrack.getCodec() : Promise.resolve(null),
+      audioTrack ? audioTrack.getCodec() : Promise.resolve(null),
+      videoTrack ? videoTrack.getCodedWidth().catch(() => null) : Promise.resolve(null),
+      videoTrack ? videoTrack.getCodedHeight().catch(() => null) : Promise.resolve(null),
+      audioTrack ? audioTrack.getNumberOfChannels().catch(() => null) : Promise.resolve(null),
+      audioTrack ? audioTrack.getSampleRate().catch(() => null) : Promise.resolve(null),
+    ]);
     return {
       hasVideo: Boolean(videoTrack && videoCodec),
       hasAudio: Boolean(audioTrack && audioCodec),
       durationSec,
       videoCodec,
       audioCodec,
+      videoWidth: typeof videoWidth === "number" && videoWidth > 0 ? videoWidth : null,
+      videoHeight: typeof videoHeight === "number" && videoHeight > 0 ? videoHeight : null,
+      audioChannels: typeof audioChannels === "number" && audioChannels > 0 ? audioChannels : null,
+      audioSampleRate:
+        typeof audioSampleRate === "number" && audioSampleRate > 0 ? audioSampleRate : null,
+      container: detectMediaContainer(file),
     };
   } finally {
     input.dispose();
@@ -931,8 +1005,9 @@ export async function streamSeparateAndRemux(
         ? 1
         : Math.max(1, Math.min(2, sourceChannels));
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec);
     output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -944,6 +1019,7 @@ export async function streamSeparateAndRemux(
       name: "Clean",
       languageCode: origLang,
       disposition: { default: true },
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     const videoTrack = info.hasVideo ? await input.getPrimaryVideoTrack() : null;
@@ -961,6 +1037,7 @@ export async function streamSeparateAndRemux(
           rotation,
           languageCode: vLang,
           decoderConfig: vConfig ?? undefined,
+          maximumPacketCount: fsCfg.maxVideoPackets,
         });
         vPumper = new InterleavedPacketPumper(
           new EncodedPacketSink(videoTrack),
@@ -980,6 +1057,7 @@ export async function streamSeparateAndRemux(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
       origAPumper = new InterleavedPacketPumper(
         new EncodedPacketSink(dualMeta.track),
@@ -1092,6 +1170,8 @@ export async function streamSeparateAndRemux(
     let modelLoadMs = 0;
     let muxMs = 0;
     let muxWaitMs = 0;
+    let silentSkippedChunks = 0;
+    let lastModelVariant: string | undefined;
 
     let prevWrite: Promise<void> = Promise.resolve();
     let writeError: unknown = null;
@@ -1220,52 +1300,68 @@ export async function streamSeparateAndRemux(
         }
       }
 
+      const isSilentWindow = peakAbs < 0.0005;
+      if (isSilentWindow) {
+        silentSkippedChunks += 1;
+      }
+
       const tChunk0 = performance.now();
-      const sepRes =
-        peakAbs < 0.0005
-          ? {
-              channelData: sliceData.map((arr) => new Float32Array(arr.length)),
-              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
-              backendUsed: finalBackendUsed,
-            }
-          : await offlineClient.separateChunk({
-              channelData: sliceData,
-              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
-              model,
-              preset,
-              sfxGain,
-              loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
-              postCleanup: true,
-              lowRam: effectiveLowRam,
-              forceSingleThread,
-              onStage: (st) => {
-                if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
-                  modelLoadMs += st.loadMs;
-                }
-                logDiag(st.stage, {
-                  runId,
-                  backend: st.backend,
-                  threads: st.threads,
-                  loadMs: st.loadMs,
-                  modelVariant: st.modelVariant,
-                  from: st.fallbackFrom,
-                  to: st.fallbackTo,
-                  reason: st.reason,
-                });
-                if (st.stage === "model_load_done") {
-                  onProgress?.(16, "Removing music…");
-                }
-              },
-              signal,
-            });
+      const sepRes = isSilentWindow
+        ? {
+            channelData: sliceData.map((arr) => new Float32Array(arr.length)),
+            sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+            backendUsed: finalBackendUsed,
+          }
+        : await offlineClient.separateChunk({
+            channelData: sliceData,
+            sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+            model,
+            preset,
+            sfxGain,
+            loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
+            postCleanup: true,
+            lowRam: effectiveLowRam,
+            forceSingleThread,
+            onStage: (st) => {
+              if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
+                modelLoadMs += st.loadMs;
+                if (st.modelVariant) lastModelVariant = st.modelVariant;
+              }
+              logDiag(st.stage, {
+                runId,
+                backend: st.backend,
+                threads: st.threads,
+                loadMs: st.loadMs,
+                modelVariant: st.modelVariant,
+                from: st.fallbackFrom,
+                to: st.fallbackTo,
+                reason: st.reason,
+              });
+              if (st.stage === "model_load_done") {
+                onProgress?.(16, "Removing music…");
+              }
+            },
+            signal,
+          });
       chunkCount += 1;
       const rawChunkMs = performance.now() - tChunk0;
       totalChunkMs += rawChunkMs;
       const chunkMs = Math.round(rawChunkMs);
       if (thisChunkIdx === 0) {
-        logDiag("first_chunk_done", { runId, ms: chunkMs, backend: sepRes.backendUsed });
+        logDiag("first_chunk_done", {
+          runId,
+          ms: chunkMs,
+          backend: sepRes.backendUsed,
+          model,
+          silentSkipped: silentSkippedChunks,
+        });
       } else if (chunkCount % 5 === 0) {
-        logDiag("chunk_progress", { runId, chunks: chunkCount, lastMs: chunkMs });
+        logDiag("chunk_progress", {
+          runId,
+          chunks: chunkCount,
+          lastMs: chunkMs,
+          silentSkipped: silentSkippedChunks,
+        });
       }
       finalBackendUsed = sepRes.backendUsed;
 
@@ -1416,7 +1512,12 @@ export async function streamSeparateAndRemux(
         audioDur > 0 ? Number((totalMs / 1000 / audioDur).toFixed(2)) : null;
       logDiag("stream_done", {
         runId,
+        model,
+        modelVariant: lastModelVariant,
+        backend: finalBackendUsed,
+        channels: outChannels,
         chunks: chunkCount,
+        silentSkipped: silentSkippedChunks,
         mode: lowRamTarget.mode,
         totalMs,
         modelLoadMs: Math.round(modelLoadMs),
@@ -1542,8 +1643,9 @@ export async function remuxWithCleanM4a(
 
     const dualMeta = await prepareDualOriginalAudioTrack(origAudioTrack, options?.dualTrack);
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec);
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -1554,12 +1656,14 @@ export async function remuxWithCleanM4a(
       rotation,
       languageCode: vLang,
       decoderConfig: vConfig ?? undefined,
+      maximumPacketCount: fsCfg.maxVideoPackets,
     });
     output.addAudioTrack(cleanAudioSource, {
       name: dualMeta ? "Clean" : undefined,
       languageCode: dualMeta?.lang || aLang,
       disposition: { default: true },
       decoderConfig: aConfig ?? undefined,
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     let origAudioSource: EncodedAudioPacketSource | null = null;
@@ -1570,6 +1674,7 @@ export async function remuxWithCleanM4a(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
     }
 
@@ -1689,8 +1794,9 @@ export async function remuxWithCleanPcm(
     const origAudioTrack = origInput ? await origInput.getPrimaryAudioTrack() : null;
     const origLang = origAudioTrack ? await origAudioTrack.getLanguageCode() : "und";
 
+    const fsCfg = computeMp4FastStartConfig(info.durationSec || totalFrames / sampleRate);
     const output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
+      format: new Mp4OutputFormat({ fastStart: fsCfg.fastStart }),
       target: lowRamTarget.target,
     });
 
@@ -1718,6 +1824,7 @@ export async function remuxWithCleanPcm(
             rotation,
             languageCode: vLang,
             decoderConfig: vConfig ?? undefined,
+            maximumPacketCount: fsCfg.maxVideoPackets,
           });
         }
       }
@@ -1731,6 +1838,7 @@ export async function remuxWithCleanPcm(
       name: dualMeta ? "Clean" : undefined,
       languageCode: origLang,
       disposition: { default: true },
+      maximumPacketCount: fsCfg.maxAudioPackets,
     });
 
     let origAudioSource: EncodedAudioPacketSource | null = null;
@@ -1741,6 +1849,7 @@ export async function remuxWithCleanPcm(
         languageCode: dualMeta.lang,
         disposition: { default: false },
         decoderConfig: dualMeta.config ?? undefined,
+        maximumPacketCount: fsCfg.maxAudioPackets,
       });
     }
 

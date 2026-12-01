@@ -199,6 +199,12 @@ export interface Messages {
   libRenameAria: string;
   libSaveAudioBtn: string;
   libExtractingAudio: string;
+  telemetryLabel: string;
+  telemetryDesc: string;
+  telemetryOn: string;
+  telemetryOff: string;
+  appVersionLabel: string;
+  buildLabel: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -390,6 +396,13 @@ export const MESSAGES: Record<Language, Messages> = {
     libRenameAria: "Rename",
     libSaveAudioBtn: "Audio .m4a",
     libExtractingAudio: "Extracting…",
+    telemetryLabel: "Live telemetry",
+    telemetryDesc:
+      "Helps improve the app by sharing anonymous device stats, media metadata, size, speed & errors. Never sends filenames, videos, or tokens.",
+    telemetryOn: "Enabled",
+    telemetryOff: "Off",
+    appVersionLabel: "Version",
+    buildLabel: "Build",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -579,5 +592,12 @@ export const MESSAGES: Record<Language, Messages> = {
     libRenameAria: "إعادة تسمية",
     libSaveAudioBtn: "صوت .m4a",
     libExtractingAudio: "استخراج…",
+    telemetryLabel: "تحليلات تحسين التطبيق",
+    telemetryDesc:
+      "يشارك إحصائيات مجهولة للجهاز وحجم ونوع الملفات والسرعة والأخطاء لتحسين التطبيق. لا يُرسل أسماء الملفات أو المقاطع أو الرموز أبدًا.",
+    telemetryOn: "مفعّل",
+    telemetryOff: "متوقف",
+    appVersionLabel: "الإصدار",
+    buildLabel: "البناء",
   },
 };

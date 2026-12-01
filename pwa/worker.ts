@@ -1,4 +1,9 @@
 import {
+  handleAnalyticsRoutes,
+  type AnalyticsEnv,
+  type D1DatabaseLike,
+} from "./src/lib/analyticsWorker.ts";
+import {
   encryptWebPushPayload,
   sealPushSubscription,
   signVapidJwt,
@@ -6,12 +11,14 @@ import {
   type PushSubscriptionShape,
 } from "./src/lib/webPushCrypto.ts";
 
-interface Env {
+interface Env extends AnalyticsEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_JWK?: string;
   VAPID_SUBJECT?: string;
   PUSH_SIGNING_SECRET?: string;
+  ANALYTICS_DB?: D1DatabaseLike;
+  ANALYTICS_ADMIN_KEY?: string;
 }
 
 interface CfRequestInit extends RequestInit {
@@ -254,8 +261,21 @@ async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<R
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: { waitUntil(promise: Promise<unknown>): void }
+  ): Promise<Response> {
     const url = new URL(request.url);
+
+    if (
+      url.pathname.startsWith("/api/telemetry/") ||
+      url.pathname.startsWith("/api/analytics/") ||
+      url.pathname === "/analytics" ||
+      url.pathname === "/analytics/"
+    ) {
+      return handleAnalyticsRoutes(request, url, env, ctx);
+    }
 
     if (url.pathname.startsWith("/api/push/")) {
       return handlePushRoutes(request, url, env);

@@ -27,9 +27,11 @@ import {
   clearDiagLogs,
   collectAsyncEnvironmentExtras,
   createDiagRunId,
+  formatAgentDiagnosticReportAsync,
   formatDiagnosticReport,
   formatDiagnosticReportAsync,
   getDiagEntries,
+  getDiagRuns,
   logDiag,
   resetCachedDiagEnvForTests,
   saveDiagnosticReportTxt,
@@ -827,6 +829,109 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
     expect(desktopRes).toBe("downloaded");
     expect(createObjSpy).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("compacts repetitive chunk_progress, builds per-run summaries, redacts tokens cleanly, and emits compact agent report", async () => {
+    const ls = createMemoryStorage();
+    (globalThis as { localStorage?: Storage }).localStorage = ls;
+    clearDiagLogs();
+    resetCachedDiagEnvForTests();
+
+    vi.stubGlobal("caches", {
+      keys: vi.fn(async () => ["ytclean-pwa-9d4907d9"]),
+    });
+    vi.stubGlobal("navigator", {
+      userAgent: "iPhone OS 18_7",
+      onLine: true,
+      hardwareConcurrency: 6,
+      serviceWorker: { controller: {} },
+      storage: {
+        getDirectory: vi.fn(),
+        estimate: vi.fn(async () => ({ usage: 100 * 1048576, quota: 1000 * 1048576 })),
+      },
+    });
+
+    const rid = "r_agent_1";
+    logDiag("file_inspected", { durationSec: 120, sizeMb: 14.2 });
+    logDiag("job_start", {
+      runId: rid,
+      target: "device",
+      model: "spleeter",
+      preset: "speech_only",
+    });
+    logDiag("model_load_done", {
+      runId: rid,
+      backend: "webgpu",
+      threads: 2,
+      modelVariant: "spleeter-wiener",
+      loadMs: 145,
+      gpuName: "Apple GPU",
+    });
+    for (let c = 5; c <= 50; c += 5) {
+      logDiag("chunk_progress", { runId: rid, chunks: c, lastMs: 120, silentSkipped: 1 });
+    }
+    // Slow spike should be preserved separately with spike: true
+    logDiag("chunk_progress", { runId: rid, chunks: 55, lastMs: 4200, silentSkipped: 2 });
+    logDiag("fallback", {
+      runId: rid,
+      from: "mdx:webgpu",
+      to: "spleeter:wasm",
+      reason: "x-session-token: secret999 https://host/j?token=abc123",
+    });
+    logDiag("stream_done", {
+      runId: rid,
+      model: "spleeter",
+      modelVariant: "spleeter-wiener",
+      backend: "wasm",
+      decodeMs: 210,
+      loadMs: 145,
+      inferMs: 1850,
+      muxMs: 320,
+      totalMs: 2525,
+      silentSkipped: 2,
+      realTimeFactor: 0.02,
+    });
+    logDiag("job_done", { runId: rid, elapsedSec: 2.53 });
+
+    // 10 steady chunk_progress rows folded to 1 + 1 spike row + 6 lifecycle rows = 8 total entries!
+    const entries = getDiagEntries();
+    expect(entries.length).toBeLessThan(12);
+    expect(entries.some((e) => e.evt === "chunk_progress" && e.data?.spike === true)).toBe(true);
+
+    const runs = getDiagRuns();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      runId: rid,
+      status: "done",
+      model: "spleeter",
+      variant: "spleeter-wiener",
+      backend: "wasm",
+      gpuName: "Apple GPU",
+      durSec: 120,
+      sizeMb: 14.2,
+      loadMs: 145,
+      decodeMs: 210,
+      inferMs: 1850,
+      muxMs: 320,
+      silentSkipped: 2,
+      rtf: 0.02,
+    });
+
+    const agentText = await formatAgentDiagnosticReportAsync({
+      cacheStatus: { spleeter: true, mdx: true },
+    });
+    expect(agentText).toContain("# YT Clean Diagnostics (Agent Report v2)");
+    expect(agentText).toContain("swCache=ytclean-pwa-9d4907d9");
+    expect(agentText).toContain("## Runs (1)");
+    expect(agentText).toContain("## Timeline");
+    expect(agentText).toContain("[r_agent_1]");
+    expect(agentText).not.toContain("secret999");
+    expect(agentText).not.toContain("abc123");
+    expect(agentText).toContain("[REDACTED]");
+
+    clearDiagLogs();
+    expect(getDiagRuns()).toEqual([]);
+    expect(getDiagEntries()).toEqual([]);
   });
 
   it("saves, expires, and clears pendingCloudJob in localStorage", async () => {

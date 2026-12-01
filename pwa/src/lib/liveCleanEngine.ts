@@ -5,6 +5,7 @@ import {
   spliceCrossfadeChunk,
   type StreamingGainState,
 } from "./audioMath.ts";
+import { createDiagRunId, logDiag } from "./diagnostics.ts";
 import { isMobileOrIos } from "./media.ts";
 import { offlineClient } from "./offlineClient.ts";
 import type { OfflineModelId } from "../workers/separator.worker.ts";
@@ -48,7 +49,9 @@ export class LiveCleanEngine {
   private readonly preset: "speech_sfx" | "speech_only";
   private readonly sfxGain: number;
   private readonly loudnorm: boolean;
+  private readonly durationSec: number;
   private readonly onStatusChange?: (status: LiveCleanStatus, errMsg?: string) => void;
+  private readonly diagRunId: string = createDiagRunId();
 
   private audioCtx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
@@ -75,6 +78,7 @@ export class LiveCleanEngine {
     this.preset = opts.preset;
     this.sfxGain = opts.sfxGain;
     this.loudnorm = opts.loudnorm;
+    this.durationSec = opts.durationSec;
     this.onStatusChange = opts.onStatusChange;
 
     this.mediaEl.muted = true;
@@ -113,6 +117,14 @@ export class LiveCleanEngine {
   start(): void {
     this.unlockAudio();
     this.userWantsPlay = true;
+    const liveModel: OfflineModelId = this.preset === "speech_only" ? "spleeter" : "mrx";
+    logDiag("live_watch_start", {
+      runId: this.diagRunId,
+      target: "device",
+      model: liveModel,
+      preset: this.preset,
+      durationSec: Number((this.durationSec || 0).toFixed(1)),
+    });
     this.restartPipeline(Math.max(0, this.mediaEl.currentTime || 0));
   }
 
@@ -471,7 +483,9 @@ export class LiveCleanEngine {
     } catch (err) {
       if (abort.signal.aborted || this.disposed || gen !== this.seekGen) return;
       if (err instanceof Error && err.message === "Cancelled") return;
-      this.setStatus("error", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      logDiag("live_watch_error", { runId: this.diagRunId, msg });
+      this.setStatus("error", msg);
     } finally {
       if (this.input === input) {
         this.input = null;
