@@ -505,7 +505,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
       ],
     ]);
     const fakeCache = {
-      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))),
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))?.clone()),
       put: vi.fn(async () => {}),
       delete: vi.fn(async () => true),
     } as unknown as Cache;
@@ -585,7 +585,7 @@ describe("zero-leak ortSession & fused Float32 MRX engine", () => {
       ],
     ]);
     const fakeCache = {
-      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))),
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))?.clone()),
       put: vi.fn(async () => {}),
       delete: vi.fn(async () => true),
     } as unknown as Cache;
@@ -998,7 +998,7 @@ describe("fast local FFT, Spleeter, MDX engines & mobile WebGPU activation", () 
       [spleeterUrl, new Response(new Uint8Array([3, 4]), { status: 200 })],
     ]);
     const fakeCache = {
-      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))),
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))?.clone()),
       put: vi.fn(async () => {}),
       delete: vi.fn(async () => true),
     } as unknown as Cache;
@@ -1058,11 +1058,87 @@ describe("fast local FFT, Spleeter, MDX engines & mobile WebGPU activation", () 
 
     expect(loadSession).toHaveBeenCalledTimes(2);
     expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("webgpu");
+    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(1);
     expect(loadSession.mock.calls[1]?.[1]?.backend).toBe("wasm");
     const fallbackEvt = sent.find((m) => m.type === "stage" && m.stage === "fallback");
     expect(fallbackEvt?.fallbackFrom).toBe("mdx:webgpu");
     expect(fallbackEvt?.fallbackTo).toBe("spleeter:wasm");
     expect(sent.at(-1)?.type).toBe("chunk_done");
     expect(sent.at(-1)?.backendUsed).toBe("wasm");
+  });
+
+  it("forces threads=1 on WebGPU even when crossOriginIsolated=true, then uses 2 threads on WASM fallback", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const spleeterUrl = getSameOriginModelUrl("spleeter", baseUrl);
+
+    const cacheMap = new Map<string, Response>([
+      [spleeterUrl, new Response(new Uint8Array([3, 4]), { status: 200 })],
+    ]);
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) => cacheMap.get(String(key))?.clone()),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const loadSession = vi.fn(async (_bytes, opts) => {
+      if (opts?.backend === "webgpu") {
+        throw new Error("Simulated WebGPU error");
+      }
+      return {
+        inputs: [{ name: "x", dims: [1, 2, 128, 1024], type: "float32" as const }],
+        outputs: [{ name: "mask" }],
+        backend: "wasm" as const,
+        run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+          const d = feeds.x.dims;
+          return {
+            mask: {
+              data: new Float32Array(d[0] * d[1] * d[2] * d[3]).fill(1),
+              dims: d,
+              type: "float32" as const,
+            },
+          };
+        }),
+        free: vi.fn(),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => true,
+      isCrossOriginIsolated: () => true,
+      getHardwareConcurrency: () => 4,
+      resolveWebGpuWasm: async () => ({
+        mjs: `${baseUrl}ort/asyncify.mjs`,
+        wasm: "blob:asyncify",
+        revoke: vi.fn(),
+      }),
+      computeSha256: async () => spleeterFastMeta.sha256,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "wg_threads_1",
+        channelData: [new Float32Array(1200).fill(0.1)],
+        sampleRate: 44100,
+        model: "spleeter",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        forceSingleThread: false,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(loadSession).toHaveBeenCalledTimes(2);
+    expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("webgpu");
+    expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(1);
+    expect(loadSession.mock.calls[1]?.[1]?.backend).toBe("wasm");
+    expect(loadSession.mock.calls[1]?.[1]?.threads).toBe(2);
+    expect(sent.at(-1)?.type).toBe("chunk_done");
   });
 });

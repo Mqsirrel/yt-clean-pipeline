@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, RotateCcw, Share2, X } from "lucide-react";
+import { logDiag } from "../lib/diagnostics.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
 import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
@@ -136,6 +137,14 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
               src={activeUrl}
               controls
               playsInline
+              preload="metadata"
+              onError={(e) => {
+                logDiag("player_media_error", {
+                  code: e.currentTarget.error?.code ?? null,
+                  hasVideo: item.hasVideo,
+                  sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
+                });
+              }}
               className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
             />
           ) : (
@@ -146,6 +155,14 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
                 }}
                 src={activeUrl}
                 controls
+                preload="metadata"
+                onError={(e) => {
+                  logDiag("player_media_error", {
+                    code: e.currentTarget.error?.code ?? null,
+                    hasVideo: item.hasVideo,
+                    sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
+                  });
+                }}
                 className="w-full"
               />
             </div>

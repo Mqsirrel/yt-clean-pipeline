@@ -42,6 +42,18 @@ export async function saveLibraryItem(item: OfflineLibraryItem): Promise<void> {
   db.close();
 }
 
+export async function getLibraryItem(id: string): Promise<OfflineLibraryItem | null> {
+  const db = await openDb();
+  const item = await new Promise<OfflineLibraryItem | null>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const req = tx.objectStore(STORE_NAME).get(id);
+    req.onsuccess = () => resolve((req.result as OfflineLibraryItem | undefined) ?? null);
+    req.onerror = () => reject(req.error);
+  });
+  db.close();
+  return item;
+}
+
 export async function listLibraryItems(): Promise<OfflineLibraryItem[]> {
   const db = await openDb();
   const items = await new Promise<OfflineLibraryItem[]>((resolve, reject) => {

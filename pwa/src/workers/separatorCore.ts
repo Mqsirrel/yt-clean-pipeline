@@ -588,12 +588,17 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       revokeBlob = wg.revoke;
     }
 
-    const desiredThreads = resolveSafeWasmThreads(
-      isCrossOriginIsolated(),
-      getHardwareConcurrency(),
-      lowRam,
-      forceSingleThread
-    );
+    // WebGPU executes kernels on the GPU; forcing 1 WASM host thread avoids multi-GB
+    // shared WebAssembly.Memory allocation on iOS Safari's asyncify WebGPU build.
+    const desiredThreads =
+      device === "webgpu"
+        ? 1
+        : resolveSafeWasmThreads(
+            isCrossOriginIsolated(),
+            getHardwareConcurrency(),
+            lowRam,
+            forceSingleThread
+          );
     let actualThreads = desiredThreads;
     const tLoad = performance.now();
 

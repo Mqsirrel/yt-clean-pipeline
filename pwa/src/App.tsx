@@ -109,6 +109,7 @@ import { offlineClient } from "./lib/offlineClient.ts";
 import {
   clearLibrary,
   deleteLibraryItem,
+  getLibraryItem,
   listLibraryItems,
   renameLibraryItem,
   saveLibraryItem,
@@ -1126,7 +1127,10 @@ export default function App() {
       };
 
       await saveLibraryItem(newItem);
-      await outcome.remuxed.cleanupTemp?.();
+      const persisted = await getLibraryItem(newItem.id).catch(() => null);
+      if (persisted && persisted.blob.size > 0) {
+        await outcome.remuxed.cleanupTemp?.();
+      }
       try {
         localStorage.removeItem(LS_SAFE_LOW_RAM);
       } catch {
@@ -1140,7 +1144,7 @@ export default function App() {
       setLastProcessed({ itemId: newItem.id, originalFile: file });
       setPreviewAudio(null);
       setStagedClip(null);
-      setPlayingItem(newItem);
+      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
@@ -1242,7 +1246,10 @@ export default function App() {
         blob: remuxed.blob,
       };
       await saveLibraryItem(newItem);
-      await remuxed.cleanupTemp?.();
+      const persisted = await getLibraryItem(newItem.id).catch(() => null);
+      if (persisted && persisted.blob.size > 0) {
+        await remuxed.cleanupTemp?.();
+      }
       try {
         localStorage.removeItem(LS_SAFE_LOW_RAM);
       } catch {
@@ -1254,7 +1261,7 @@ export default function App() {
       await refreshLibrary();
       setProgressPct(100);
       setStageDetail("Done!");
-      setPlayingItem(newItem);
+      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       logDiag("ckpt_resume_done", { runId, elapsedSec });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
@@ -1389,13 +1396,16 @@ export default function App() {
       };
 
       await saveLibraryItem(newItem);
-      await remuxed.cleanupTemp?.();
+      const persisted = await getLibraryItem(newItem.id).catch(() => null);
+      if (persisted && persisted.blob.size > 0) {
+        await remuxed.cleanupTemp?.();
+      }
       await clearPendingCloudJob(job.opfsFileName);
       setPendingCloudJob(null);
       await refreshLibrary();
       setProgressPct(100);
       setStageDetail("Done!");
-      setPlayingItem(newItem);
+      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
       logDiag("cloud_resume_done", { runId, elapsedSec, remuxedVideo: remuxed.hasVideo });
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
