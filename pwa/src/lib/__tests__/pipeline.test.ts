@@ -305,7 +305,8 @@ describe("smartRouter", () => {
     expect(planBest.offlineModel).toBe("mrx");
     expect(planBest.needsFirstTimeDownload).toBe(true);
 
-    // speech_only routes to Spleeter (balanced / no-WebGPU) or MDX (high + WebGPU), never slow TIGER
+    // speech_only routes to Kim Vocal 2 when WebGPU + !safeLowRam (high adds Spleeter cascade),
+    // or Spleeter when no-WebGPU / safeLowRam / offline-without-kim
     const planSpeechOnlyBalanced = resolveProcessingPlan({
       mode: "auto",
       quality: "balanced",
@@ -313,9 +314,10 @@ describe("smartRouter", () => {
       durationSec: 45,
       isOnline: true,
       hasCloudSpace: false,
-      cacheStatus: { spleeter: true, mdx: true, mrx: false, tiger: false, webgpu: true },
+      cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: true },
     });
-    expect(planSpeechOnlyBalanced.offlineModel).toBe("spleeter");
+    expect(planSpeechOnlyBalanced.offlineModel).toBe("kim");
+    expect(planSpeechOnlyBalanced.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlyGpu = resolveProcessingPlan({
       mode: "auto",
@@ -325,9 +327,22 @@ describe("smartRouter", () => {
       isOnline: true,
       hasCloudSpace: false,
       isMobile: true,
-      cacheStatus: { spleeter: true, mdx: true, mrx: false, tiger: false, webgpu: true },
+      cacheStatus: { spleeter: true, mdx: true, kim: false, mrx: false, tiger: false, webgpu: true },
     });
-    expect(planSpeechOnlyGpu.offlineModel).toBe("mdx");
+    expect(planSpeechOnlyGpu.offlineModel).toBe("kim");
+    expect(planSpeechOnlyGpu.cascadeSpleeter).toBe(true);
+
+    const planSpeechOnlyOfflineSpleeterOnly = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_only",
+      durationSec: 45,
+      isOnline: false,
+      hasCloudSpace: false,
+      cacheStatus: { spleeter: true, mdx: false, kim: false, mrx: false, tiger: false, webgpu: true },
+    });
+    expect(planSpeechOnlyOfflineSpleeterOnly.offlineModel).toBe("spleeter");
+    expect(planSpeechOnlyOfflineSpleeterOnly.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlyNoGpu = resolveProcessingPlan({
       mode: "auto",
@@ -336,9 +351,10 @@ describe("smartRouter", () => {
       durationSec: 45,
       isOnline: true,
       hasCloudSpace: false,
-      cacheStatus: { spleeter: true, mdx: true, mrx: false, tiger: false, webgpu: false },
+      cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: false },
     });
     expect(planSpeechOnlyNoGpu.offlineModel).toBe("spleeter");
+    expect(planSpeechOnlyNoGpu.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlySafeRam = resolveProcessingPlan({
       mode: "auto",
@@ -348,9 +364,10 @@ describe("smartRouter", () => {
       isOnline: true,
       hasCloudSpace: false,
       safeLowRam: true,
-      cacheStatus: { spleeter: true, mdx: true, mrx: false, tiger: false, webgpu: true },
+      cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: true },
     });
     expect(planSpeechOnlySafeRam.offlineModel).toBe("spleeter");
+    expect(planSpeechOnlySafeRam.cascadeSpleeter).toBe(false);
   });
 
   it("prefers cached model while offline and flags when nothing is cached", () => {

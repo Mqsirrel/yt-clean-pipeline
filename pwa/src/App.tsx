@@ -264,6 +264,7 @@ export default function App() {
   const [cacheStatus, setCacheStatus] = useState<CacheCheckResult>({
     spleeter: false,
     mdx: false,
+    kim: false,
     mrx: false,
     tiger: false,
     webgpu: false,
@@ -685,6 +686,10 @@ export default function App() {
       );
       const safePreviewModel: OfflineModelId =
         safeLowRam ? (preset === "speech_sfx" ? "mrx" : "spleeter") : previewModel;
+      const previewCascadeSpleeter =
+        safePreviewModel === "kim" &&
+        qualityPref === "high" &&
+        (isOnline || Boolean(cacheStatus.spleeter));
       const sepRes = await offlineClient.separate({
         channelData: decoded.channelData,
         sampleRate: decoded.sampleRate,
@@ -692,6 +697,7 @@ export default function App() {
         preset,
         sfxGain: SFX_GAIN_MAP[sfxLevel],
         loudnorm,
+        cascadeSpleeter: previewCascadeSpleeter,
         lowRam: isMobile || safeLowRam,
         forceSingleThread: safeLowRam,
       });
@@ -907,6 +913,7 @@ export default function App() {
         sfxGain,
         loudnorm,
         dualTrack,
+        cascadeSpleeter: modelToUse === "kim" && plan.cascadeSpleeter,
         safeLowRam,
         enableCheckpoint: true,
         runId,
@@ -1666,7 +1673,11 @@ export default function App() {
   }, []);
 
   const anyOfflineCached = Boolean(
-    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
+    cacheStatus.spleeter ||
+      cacheStatus.mdx ||
+      cacheStatus.kim ||
+      cacheStatus.mrx ||
+      cacheStatus.tiger
   );
   const stageInfo = humanizeStageDetail(stageDetail, progressPct, lang);
 

@@ -44,6 +44,7 @@ export interface RoutingPlan {
   cloudProvider: "colab" | "hf" | null;
   offlineModel: OfflineModelId;
   fallbackOfflineModel: OfflineModelId;
+  cascadeSpleeter: boolean;
   hfPreset: HFPreset;
   estimatedSec: number;
   humanEngineLabel: string;
@@ -69,7 +70,8 @@ export interface RoutingInput {
 
 /**
  * Pick the best local neural separation model for speed, quality, preset, and cache state.
- * - speech_only: defaults to pure-Conv2D `spleeter` (or `mdx` on WebGPU when quality=high) for 10x-50x speedup.
+ * - speech_only (WebGPU + !safeLowRam): selects `kim` (Kim Vocal 2 FP16, +7 dB SDR & ~5x less leaked music vs spleeter).
+ * - speech_only (no WebGPU / safeLowRam / offline without kim): falls back to `spleeter` -> `mdx` -> `mrx` -> `tiger`.
  * - speech_sfx: keeps 3-stem `mrx` for dialogue + sound effects mixing.
  */
 export function pickRecommendedOfflineModel(
@@ -82,17 +84,21 @@ export function pickRecommendedOfflineModel(
   if (preset === "speech_sfx") {
     if (!isOnline && !cacheStatus.mrx) {
       if (cacheStatus.spleeter) return "spleeter";
+      if (cacheStatus.kim && cacheStatus.webgpu && !safeLowRam) return "kim";
       if (cacheStatus.tiger) return "tiger";
       if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
     }
     return "mrx";
   }
 
+  if (cacheStatus.webgpu && !safeLowRam && (isOnline || cacheStatus.kim)) {
+    return "kim";
+  }
+
   if (!isOnline) {
     if (cacheStatus.spleeter) return "spleeter";
-    if (quality === "high" && cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
-    if (cacheStatus.mrx) return "mrx";
     if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
+    if (cacheStatus.mrx) return "mrx";
     if (cacheStatus.tiger) return "tiger";
   }
 
@@ -162,8 +168,13 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   }
 
   const anyLocalCached = Boolean(
-    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
+    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.kim || cacheStatus.mrx || cacheStatus.tiger
   );
+  const cascadeSpleeter =
+    target === "device" &&
+    offlineModel === "kim" &&
+    quality === "high" &&
+    (isOnline || Boolean(cacheStatus.spleeter));
   const needsFirstTimeDownload = target === "device" && !cacheStatus[offlineModel];
   const blockedOffline = !isOnline && target === "device" && !anyLocalCached;
 
@@ -179,6 +190,10 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
       cacheStatus.webgpu && !safeLowRam
         ? Math.max(2, Math.round(durationSec * 0.025 + 1.5))
         : Math.max(3, Math.round(durationSec * 0.055 + 2));
+  } else if (offlineModel === "kim") {
+    estimatedSec = cascadeSpleeter
+      ? Math.max(4, Math.round(durationSec * 0.08 + 2.5))
+      : Math.max(4, Math.round(durationSec * 0.075 + 2));
   } else if (offlineModel === "mdx") {
     estimatedSec = Math.max(3, Math.round(durationSec * 0.05 + 2));
   } else if (offlineModel === "mrx") {
@@ -227,6 +242,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     cloudProvider,
     offlineModel,
     fallbackOfflineModel,
+    cascadeSpleeter,
     hfPreset,
     estimatedSec,
     humanEngineLabel,

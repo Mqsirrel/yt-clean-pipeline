@@ -4,6 +4,7 @@ import separate, {
   type Session as SeparateSession,
 } from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
+import kimFastMeta from "./kimFastMeta.json";
 import mdxFastMeta from "./mdxFastMeta.json";
 import mrxDqMeta from "./mrxDqMeta.json";
 import { separateMdxChunk } from "./mdxFastEngine.ts";
@@ -12,10 +13,11 @@ import { createOrtSession, type OrtSession } from "./ortSession.ts";
 import { separateSpleeterChunk } from "./spleeterFastEngine.ts";
 import spleeterFastMeta from "./spleeterFastMeta.json";
 
-export type OfflineModelId = "spleeter" | "mdx" | "mrx" | "tiger";
+export type OfflineModelId = "spleeter" | "mdx" | "kim" | "mrx" | "tiger";
 export type ModelVariant =
   | "spleeter-wiener"
   | "mdx-9703"
+  | "kim-vocal2"
   | "mrx-dq"
   | "mrx-legacy"
   | "tiger";
@@ -23,6 +25,7 @@ export type ModelVariant =
 export interface CacheCheckResult {
   spleeter?: boolean;
   mdx?: boolean;
+  kim?: boolean;
   mrx: boolean;
   tiger: boolean;
   webgpu: boolean;
@@ -54,6 +57,8 @@ export type WorkerRequest =
       sfxGain: number;
       loudnorm: boolean;
       postCleanup?: boolean;
+      denoiseTta?: boolean;
+      cascadeSpleeter?: boolean;
       lowRam?: boolean;
       forceSingleThread?: boolean;
       baseUrl: string;
@@ -67,6 +72,8 @@ export type WorkerRequest =
       preset: "speech_sfx" | "speech_only";
       sfxGain: number;
       loudnorm: boolean;
+      denoiseTta?: boolean;
+      cascadeSpleeter?: boolean;
       lowRam?: boolean;
       forceSingleThread?: boolean;
       baseUrl: string;
@@ -130,7 +137,7 @@ export function defaultIsLowRamDevice(): boolean {
 }
 
 export function getHostedModelUrl(model: OfflineModelId): string {
-  if (model === "spleeter" || model === "mdx") {
+  if (model === "spleeter" || model === "mdx" || model === "kim") {
     return getSameOriginModelUrl(model, "https://localhost/");
   }
   const preset = models[model];
@@ -150,6 +157,9 @@ export function getSameOriginModelUrl(model: OfflineModelId, baseUrl: string): s
   }
   if (model === "mdx") {
     return `${normalizedBase}models/mdx/${mdxFastMeta.file}`;
+  }
+  if (model === "kim") {
+    return `${normalizedBase}models/kim/${kimFastMeta.file}`;
   }
   const preset = models[model];
   return `${normalizedBase}models/${model}/${preset.file}`;
@@ -239,7 +249,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     forceSingleThread: boolean
   ): Promise<boolean> {
     if (webgpuFailedModels.has(model) || forceSingleThread) return false;
-    if (model === "spleeter" || model === "mdx") {
+    if (model === "spleeter" || model === "mdx" || model === "kim") {
       return hasWebGpu();
     }
     if (model === "tiger") {
@@ -248,25 +258,34 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     return false;
   }
 
-  let activeSession: {
+  interface SessionEntry {
     key: string;
     real: OrtSession;
     revokeBlob: (() => void) | null;
-  } | null = null;
+  }
 
-  function releaseActiveSession(): void {
-    if (!activeSession) return;
+  let activeSession: SessionEntry | null = null;
+  let cascadeSession: SessionEntry | null = null;
+
+  function freeSessionEntry(entry: SessionEntry | null): void {
+    if (!entry) return;
     try {
-      activeSession.real.free();
+      entry.real.free();
     } catch {
       // Ignore double-free errors
     }
     try {
-      activeSession.revokeBlob?.();
+      entry.revokeBlob?.();
     } catch {
       // Ignore URL revoke errors
     }
+  }
+
+  function releaseActiveSession(): void {
+    freeSessionEntry(activeSession);
     activeSession = null;
+    freeSessionEntry(cascadeSession);
+    cascadeSession = null;
   }
 
   async function resolveWebGpuWasm(
@@ -329,13 +348,14 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     const { webgpu, webgpuF16 } = await detectWebGpu();
     const store = await openCache("audio-neural");
     if (!store) {
-      return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu, webgpuF16 };
+      return { spleeter: false, mdx: false, kim: false, mrx: false, tiger: false, webgpu, webgpuF16 };
     }
     const baseUrl = getDefaultBaseUrl();
-    const [spleeterSame, mdxSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
+    const [spleeterSame, mdxSame, kimSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
       await Promise.all([
         store.match(getSameOriginModelUrl("spleeter", baseUrl)),
         store.match(getSameOriginModelUrl("mdx", baseUrl)),
+        store.match(getSameOriginModelUrl("kim", baseUrl)),
         store.match(getSameOriginFastMrxUrl(baseUrl)),
         store.match(getSameOriginModelUrl("mrx", baseUrl)),
         store.match(getHostedModelUrl("mrx")),
@@ -345,6 +365,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     return {
       spleeter: Boolean(spleeterSame),
       mdx: Boolean(mdxSame),
+      kim: Boolean(kimSame),
       mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
@@ -447,10 +468,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
   ): Promise<{ bytes: Uint8Array; variant: ModelVariant; fallbackReason?: string }> {
     const store = await openCache("audio-neural");
 
-    if (model === "spleeter" || model === "mdx") {
-      const fastMeta = model === "spleeter" ? spleeterFastMeta : mdxFastMeta;
+    if (model === "spleeter" || model === "mdx" || model === "kim") {
+      const fastMeta =
+        model === "spleeter" ? spleeterFastMeta : model === "mdx" ? mdxFastMeta : kimFastMeta;
       const variant: ModelVariant =
-        model === "spleeter" ? "spleeter-wiener" : "mdx-9703";
+        model === "spleeter" ? "spleeter-wiener" : model === "mdx" ? "mdx-9703" : "kim-vocal2";
       const modelUrl = getSameOriginModelUrl(model, baseUrl);
       if (store) {
         const cached = await readCachedVerifiedBytes(store, modelUrl, fastMeta.sha256);
@@ -571,14 +593,21 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     baseUrl: string,
     lowRam = false,
     forceSingleThread = false,
-    onStage?: (info: StageEventInfo) => void
+    onStage?: (info: StageEventInfo) => void,
+    slot: "main" | "cascade" = "main"
   ): Promise<OrtSession> {
     const key = `${model}:${device}:${lowRam ? "lr" : "std"}:${forceSingleThread ? "1t" : "mt"}:${baseUrl}`;
-    if (activeSession?.key === key) {
-      return activeSession.real;
+    const existing = slot === "cascade" ? cascadeSession : activeSession;
+    if (existing?.key === key) {
+      return existing.real;
     }
 
-    releaseActiveSession();
+    if (slot === "cascade") {
+      freeSessionEntry(cascadeSession);
+      cascadeSession = null;
+    } else {
+      releaseActiveSession();
+    }
 
     let wasmPaths: string | { mjs: string; wasm: string } = `${baseUrl}ort/`;
     let revokeBlob: (() => void) | null = null;
@@ -632,7 +661,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         // full ONNX graph optimizations; legacy/tiger keep "disabled" to prevent ConstantFolding
         // expanding INT8 weights to Float32 (+485 MB spike).
         graphOptimizationLevel:
-          variant === "spleeter-wiener" || variant === "mdx-9703" || variant === "mrx-dq"
+          variant === "spleeter-wiener" ||
+          variant === "mdx-9703" ||
+          variant === "kim-vocal2" ||
+          variant === "mrx-dq"
             ? "all"
             : "disabled",
       };
@@ -674,7 +706,12 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         loadMs: Math.round(performance.now() - tLoad),
         modelVariant: variant,
       });
-      activeSession = { key, real, revokeBlob };
+      const entry: SessionEntry = { key, real, revokeBlob };
+      if (slot === "cascade") {
+        cascadeSession = entry;
+      } else {
+        activeSession = entry;
+      }
       return real;
     } catch (err) {
       revokeBlob?.();
@@ -691,6 +728,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     sfxGain: number;
     loudnorm: boolean;
     postCleanup: boolean;
+    denoiseTta?: boolean;
+    cascadeSpleeter?: boolean;
     lowRam: boolean;
     forceSingleThread: boolean;
     baseUrl: string;
@@ -721,16 +760,63 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       });
     }
 
-    if (params.model === "mdx") {
+    if (params.model === "mdx" || params.model === "kim") {
       const session = await getOrCreateRealSession(
-        "mdx",
+        params.model,
         params.device,
         params.baseUrl,
         params.lowRam,
         params.forceSingleThread,
         params.onStage
       );
-      const clean = await separateMdxChunk(params.sliceData, { session });
+      let clean = await separateMdxChunk(
+        params.sliceData,
+        params.model === "kim"
+          ? {
+              session,
+              config: {
+                nFft: kimFastMeta.nFft,
+                hop: kimFastMeta.hop,
+                dimF: kimFastMeta.dimF,
+                dimT: kimFastMeta.dimT,
+                compensate: kimFastMeta.compensate,
+                denoiseTta: Boolean(params.denoiseTta),
+              },
+            }
+          : { session, denoiseTta: Boolean(params.denoiseTta) }
+      );
+      if (params.model === "kim" && params.cascadeSpleeter) {
+        try {
+          const spleeterSession = await getOrCreateRealSession(
+            "spleeter",
+            params.device,
+            params.baseUrl,
+            params.lowRam,
+            params.forceSingleThread,
+            params.onStage,
+            "cascade"
+          );
+          clean = await separateSpleeterChunk(clean, {
+            session: spleeterSession,
+            hfAirPreserve: true,
+            maskPower: 1.15,
+          });
+        } catch (cascadeErr) {
+          params.onStage?.({
+            stage: "fallback",
+            backend: params.device,
+            threads: params.device === "webgpu" ? 1 : resolveSafeWasmThreads(
+              isCrossOriginIsolated(),
+              getHardwareConcurrency(),
+              params.lowRam,
+              params.forceSingleThread
+            ),
+            fallbackFrom: "kim+spleeter",
+            fallbackTo: "kim",
+            reason: cascadeErr instanceof Error ? cascadeErr.message : String(cascadeErr),
+          });
+        }
+      }
       return mixAndNormalizeStems(clean, null, {
         preset: "speech_only",
         sfxGain: 0,
@@ -810,10 +896,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     model: OfflineModelId,
     post: (payload: unknown, transfers?: Transferable[]) => void
   ): Promise<void> {
-    const url =
-      model === "spleeter" || model === "mdx"
-        ? getSameOriginModelUrl(model, getDefaultBaseUrl())
-        : getHostedModelUrl(model);
+    const isSameOriginModel = model === "spleeter" || model === "mdx" || model === "kim";
+    const url = isSameOriginModel
+      ? getSameOriginModelUrl(model, getDefaultBaseUrl())
+      : getHostedModelUrl(model);
     const store = await openCache("audio-neural");
     if (store) {
       const hit = await store.match(url);
@@ -825,10 +911,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       }
     }
 
-    const fetchOpts: RequestInit =
-      model === "spleeter" || model === "mdx"
-        ? { mode: "same-origin" }
-        : { mode: "cors", credentials: "omit" };
+    const fetchOpts: RequestInit = isSameOriginModel
+      ? { mode: "same-origin" }
+      : { mode: "cors", credentials: "omit" };
     const res = await fetchFn(url, fetchOpts);
     if (!res.ok) {
       throw new Error(`Failed to download ${model} (${res.status})`);
@@ -905,8 +990,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
         const forceSingleThread = Boolean(msg.forceSingleThread);
         const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
+        const isGpuConvOnly = msg.model === "mdx" || msg.model === "kim";
         let activeModel: OfflineModelId =
-          msg.model === "mdx" && !useWebGpu ? "spleeter" : msg.model;
+          isGpuConvOnly && !useWebGpu ? "spleeter" : msg.model;
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
@@ -923,6 +1009,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             sfxGain: msg.sfxGain,
             loudnorm: msg.loudnorm,
             postCleanup: msg.postCleanup ?? true,
+            denoiseTta: Boolean(msg.denoiseTta),
+            cascadeSpleeter: activeModel === "kim" && Boolean(msg.cascadeSpleeter),
             lowRam: effectiveLowRam,
             forceSingleThread,
             baseUrl: msg.baseUrl,
@@ -931,7 +1019,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         } catch (err) {
           if (backendUsed === "webgpu") {
             webgpuFailedModels.add(activeModel);
-            const nextModel: OfflineModelId = activeModel === "mdx" ? "spleeter" : activeModel;
+            const nextModel: OfflineModelId =
+              activeModel === "mdx" || activeModel === "kim" ? "spleeter" : activeModel;
             backendUsed = "wasm";
             reportStage({
               stage: "fallback",
@@ -956,6 +1045,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               sfxGain: msg.sfxGain,
               loudnorm: msg.loudnorm,
               postCleanup: msg.postCleanup ?? true,
+              denoiseTta: Boolean(msg.denoiseTta),
+              cascadeSpleeter: false,
               lowRam: effectiveLowRam,
               forceSingleThread,
               baseUrl: msg.baseUrl,
@@ -985,8 +1076,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
         const forceSingleThread = Boolean(msg.forceSingleThread);
         const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
+        const isGpuConvOnly = msg.model === "mdx" || msg.model === "kim";
         let activeModel: OfflineModelId =
-          msg.model === "mdx" && !useWebGpu ? "spleeter" : msg.model;
+          isGpuConvOnly && !useWebGpu ? "spleeter" : msg.model;
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
@@ -1021,6 +1113,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               sfxGain: msg.sfxGain,
               loudnorm: applyLoudnorm,
               postCleanup: true,
+              denoiseTta: Boolean(msg.denoiseTta),
+              cascadeSpleeter: activeModel === "kim" && Boolean(msg.cascadeSpleeter),
               lowRam: effectiveLowRam,
               forceSingleThread,
               baseUrl: msg.baseUrl,
@@ -1030,7 +1124,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           } catch (err) {
             if (backendUsed === "webgpu") {
               webgpuFailedModels.add(activeModel);
-              const nextModel: OfflineModelId = activeModel === "mdx" ? "spleeter" : activeModel;
+              const nextModel: OfflineModelId =
+                activeModel === "mdx" || activeModel === "kim" ? "spleeter" : activeModel;
               backendUsed = "wasm";
               reportStage({
                 stage: "fallback",
@@ -1061,6 +1156,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                 sfxGain: msg.sfxGain,
                 loudnorm: applyLoudnorm,
                 postCleanup: true,
+                denoiseTta: Boolean(msg.denoiseTta),
+                cascadeSpleeter: false,
                 lowRam: effectiveLowRam,
                 forceSingleThread,
                 baseUrl: msg.baseUrl,
@@ -1078,9 +1175,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           const winSec =
             activeModel === "spleeter" || activeModel === "tiger"
               ? 11.88
-              : activeModel === "mdx"
-                ? 5.94
-                : WINDOW_SEC;
+              : activeModel === "kim"
+                ? 11.12
+                : activeModel === "mdx"
+                  ? 5.94
+                  : WINDOW_SEC;
           const ovSec = activeModel === "tiger" ? 1.0 : OVERLAP_SEC;
           const windowFrames = Math.round(winSec * msg.sampleRate);
           const overlapFrames = Math.round(ovSec * msg.sampleRate);
@@ -1149,11 +1248,15 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           const modelUsedLabel =
             activeModel === "spleeter"
               ? "Spleeter-Wiener (FP16)"
-              : activeModel === "mdx"
-                ? "UVR MDX-Net 9703 (FP16)"
-                : activeModel === "tiger"
-                  ? "TIGER-DnR (INT8)"
-                  : "MRX-DnR (INT8)";
+              : activeModel === "kim"
+                ? msg.cascadeSpleeter
+                  ? "Kim Vocal 2 + Spleeter (FP16)"
+                  : "Kim Vocal 2 MDX (FP16)"
+                : activeModel === "mdx"
+                  ? "UVR MDX-Net 9703 (FP16)"
+                  : activeModel === "tiger"
+                    ? "TIGER-DnR (INT8)"
+                    : "MRX-DnR (INT8)";
           post(
             {
               type: "done",

@@ -131,6 +131,8 @@ class OfflineSeparatorClient {
     sfxGain: number;
     loudnorm?: boolean;
     postCleanup?: boolean;
+    denoiseTta?: boolean;
+    cascadeSpleeter?: boolean;
     lowRam?: boolean;
     forceSingleThread?: boolean;
     onStage?: (info: OfflineStageEvent) => void;
@@ -201,6 +203,8 @@ class OfflineSeparatorClient {
           sfxGain: params.sfxGain,
           loudnorm: Boolean(params.loudnorm),
           postCleanup: params.postCleanup ?? true,
+          denoiseTta: Boolean(params.denoiseTta),
+          cascadeSpleeter: Boolean(params.cascadeSpleeter),
           lowRam: params.lowRam,
           forceSingleThread: params.forceSingleThread,
           baseUrl: this.getBaseUrl(),
@@ -217,6 +221,8 @@ class OfflineSeparatorClient {
     preset: "speech_sfx" | "speech_only";
     sfxGain: number;
     loudnorm: boolean;
+    denoiseTta?: boolean;
+    cascadeSpleeter?: boolean;
     lowRam?: boolean;
     forceSingleThread?: boolean;
     onStage?: (info: OfflineStageEvent) => void;
@@ -291,6 +297,8 @@ class OfflineSeparatorClient {
           preset: params.preset,
           sfxGain: params.sfxGain,
           loudnorm: params.loudnorm,
+          denoiseTta: Boolean(params.denoiseTta),
+          cascadeSpleeter: Boolean(params.cascadeSpleeter),
           lowRam: params.lowRam,
           forceSingleThread: params.forceSingleThread,
           baseUrl: this.getBaseUrl(),

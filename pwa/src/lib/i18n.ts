@@ -103,6 +103,7 @@ export interface Messages {
   wasmActive: string;
   spleeterLabel: string;
   mdxLabel: string;
+  kimLabel: string;
   mrxLabel: string;
   tigerLabel: string;
   cached: string;
@@ -296,6 +297,7 @@ export const MESSAGES: Record<Language, Messages> = {
     wasmActive: "WASM CPU",
     spleeterLabel: "Turbo (Spleeter · 37 MB)",
     mdxLabel: "Studio GPU (MDX · 14 MB)",
+    kimLabel: "Kim Vocal 2 (32 MB · Best quality)",
     mrxLabel: "Voice + SFX (MRX · 31 MB)",
     tigerLabel: "TIGER (High · 7.3 MB)",
     cached: "Saved",
@@ -492,6 +494,7 @@ export const MESSAGES: Record<Language, Messages> = {
     wasmActive: "WASM CPU",
     spleeterLabel: "سريع جدًا (Spleeter · 37 م.ب)",
     mdxLabel: "استوديو GPU (MDX · 14 م.ب)",
+    kimLabel: "كيم فوكال 2 (32 م.ب · أعلى جودة)",
     mrxLabel: "صوت + مؤثرات (MRX · 31 م.ب)",
     tigerLabel: "TIGER (جودة عالية · 7.3 م.ب)",
     cached: "محفوظ",

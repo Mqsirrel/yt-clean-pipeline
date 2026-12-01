@@ -38,6 +38,7 @@ const MODEL_UPSTREAMS: Record<string, string> = {
 const SPLIT_MODELS: Record<string, number> = {
   "/models/mrx/mrx-dq.int8.onnx": 2,
   "/models/spleeter/spleeter-wiener.fp16.onnx": 3,
+  "/models/kim/kim-vocal2.fp16.onnx": 3,
 };
 
 function applyIsolationAndCorsHeaders(

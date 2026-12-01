@@ -115,6 +115,8 @@ export interface StreamSeparateRemuxParams {
   sfxGain: number;
   loudnorm: boolean;
   dualTrack?: boolean;
+  denoiseTta?: boolean;
+  cascadeSpleeter?: boolean;
   safeLowRam?: boolean;
   enableCheckpoint?: boolean;
   resumeCheckpoint?: LocalCheckpoint;
@@ -855,6 +857,8 @@ export async function streamSeparateAndRemux(
     sfxGain,
     loudnorm,
     dualTrack = false,
+    denoiseTta = false,
+    cascadeSpleeter = false,
     safeLowRam = false,
     enableCheckpoint = false,
     resumeCheckpoint,
@@ -934,6 +938,8 @@ export async function streamSeparateAndRemux(
       preset,
       sfxGain,
       loudnorm,
+      denoiseTta,
+      cascadeSpleeter,
       lowRam: effectiveLowRam,
       onStage: (st) => {
         if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
@@ -995,7 +1001,7 @@ export async function streamSeparateAndRemux(
     const sourceChannels = await audioTrack.getNumberOfChannels();
     const origLang = await audioTrack.getLanguageCode();
     const monoThreshold = model === "mrx" ? FAST_MONO_THRESHOLD_SEC : LONG_MONO_THRESHOLD_SEC;
-    const isStereoConvModel = model === "spleeter" || model === "mdx";
+    const isStereoConvModel = model === "spleeter" || model === "mdx" || model === "kim";
     const downmixMono = isStereoConvModel
       ? sourceChannels > 1 && safeLowRam
       : sourceChannels > 1 && (safeLowRam || info.durationSec > monoThreshold);
@@ -1071,15 +1077,17 @@ export async function streamSeparateAndRemux(
     const winCfg =
       model === "spleeter"
         ? { winSec: safeLowRam ? 5.94 : 11.88, ovSec: 0.5, yieldMs: 0 }
-        : model === "mdx"
-          ? { winSec: 5.94, ovSec: 0.5, yieldMs: 0 }
-          : model === "mrx"
-            ? safeLowRam
-              ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
-              : isMobile
-                ? { winSec: 3.0, ovSec: 0.25, yieldMs: 8 }
-                : { winSec: STREAM_WINDOW_SEC, ovSec: 0.35, yieldMs: 5 }
-            : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
+        : model === "kim"
+          ? { winSec: safeLowRam ? 5.94 : 11.12, ovSec: 0.5, yieldMs: 0 }
+          : model === "mdx"
+            ? { winSec: 5.94, ovSec: 0.5, yieldMs: 0 }
+            : model === "mrx"
+              ? safeLowRam
+                ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
+                : isMobile
+                  ? { winSec: 3.0, ovSec: 0.25, yieldMs: 8 }
+                  : { winSec: STREAM_WINDOW_SEC, ovSec: 0.35, yieldMs: 5 }
+              : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
 
     const forceSingleThread = Boolean(safeLowRam);
     const windowFrames = Math.round(winCfg.winSec * TARGET_SEPARATION_SAMPLE_RATE);
@@ -1320,6 +1328,8 @@ export async function streamSeparateAndRemux(
             sfxGain,
             loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
             postCleanup: true,
+            denoiseTta,
+            cascadeSpleeter,
             lowRam: effectiveLowRam,
             forceSingleThread,
             onStage: (st) => {
@@ -1551,11 +1561,15 @@ export async function streamSeparateAndRemux(
         modelUsed:
           model === "spleeter"
             ? "Spleeter-Wiener (FP16)"
-            : model === "mdx"
-              ? "UVR MDX-Net 9703 (FP16)"
-              : model === "tiger"
-                ? "TIGER-DnR (INT8)"
-                : "MRX-DnR (INT8)",
+            : model === "kim"
+              ? cascadeSpleeter
+                ? "Kim Vocal 2 + Spleeter (FP16)"
+                : "Kim Vocal 2 MDX (FP16)"
+              : model === "mdx"
+                ? "UVR MDX-Net 9703 (FP16)"
+                : model === "tiger"
+                  ? "TIGER-DnR (INT8)"
+                  : "MRX-DnR (INT8)",
       };
     } catch (innerErr) {
       await flushWrites().catch(() => {});

@@ -1,4 +1,5 @@
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+import kimFastMeta from "../workers/kimFastMeta.json";
 import mdxFastMeta from "../workers/mdxFastMeta.json";
 import mrxDqMeta from "../workers/mrxDqMeta.json";
 import spleeterFastMeta from "../workers/spleeterFastMeta.json";
@@ -9,6 +10,7 @@ export const PWA_CACHE_NAME = "ytclean-pwa-v1";
 export const MODEL_FILES: Record<OfflineModelId, string> = {
   spleeter: spleeterFastMeta.file,
   mdx: mdxFastMeta.file,
+  kim: kimFastMeta.file,
   mrx: "mrx.int8.onnx",
   tiger: "tiger.int8.onnx",
 };
@@ -16,6 +18,7 @@ export const MODEL_FILES: Record<OfflineModelId, string> = {
 export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
   spleeter: "",
   mdx: "",
+  kim: "",
   mrx: "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
   tiger:
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
@@ -61,14 +64,15 @@ export async function detectWebGpuMainThread(): Promise<boolean> {
 export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCheckResult> {
   const webgpu = await detectWebGpuMainThread();
   if (typeof caches === "undefined") {
-    return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu };
+    return { spleeter: false, mdx: false, kim: false, mrx: false, tiger: false, webgpu };
   }
   try {
     const store = await caches.open(MODEL_CACHE_NAME);
-    const [spleeterSame, mdxSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
+    const [spleeterSame, mdxSame, kimSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
       await Promise.all([
         store.match(getSameOriginModelUrl("spleeter", baseUrl)),
         store.match(getSameOriginModelUrl("mdx", baseUrl)),
+        store.match(getSameOriginModelUrl("kim", baseUrl)),
         store.match(getFastMrxUrl(baseUrl)),
         store.match(getSameOriginModelUrl("mrx", baseUrl)),
         store.match(OFFLINE_MODEL_URLS.mrx),
@@ -78,12 +82,13 @@ export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCh
     return {
       spleeter: Boolean(spleeterSame),
       mdx: Boolean(mdxSame),
+      kim: Boolean(kimSame),
       mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
     };
   } catch {
-    return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu };
+    return { spleeter: false, mdx: false, kim: false, mrx: false, tiger: false, webgpu };
   }
 }
 
@@ -302,7 +307,7 @@ export async function prefetchOfflineBundle(
   onProgress?.(92);
 
   const webgpu = await detectWebGpuMainThread();
-  if (webgpu && (model === "spleeter" || model === "mdx" || model === "tiger")) {
+  if (webgpu && (model === "spleeter" || model === "mdx" || model === "kim" || model === "tiger")) {
     await Promise.all([
       cacheRuntimeAsset(
         pwaStore,

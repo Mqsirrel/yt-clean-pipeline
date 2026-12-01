@@ -1,0 +1,11 @@
+{
+  "file": "kim-vocal2.fp16.onnx",
+  "sha256": "2337b59e1da4ae7d32f1dee0daca11de808354c053530932c0a0a62cb38c40a6",
+  "sizeBytes": 33390826,
+  "parts": 3,
+  "nFft": 7680,
+  "hop": 1024,
+  "dimF": 3072,
+  "dimT": 256,
+  "compensate": 1.009
+}

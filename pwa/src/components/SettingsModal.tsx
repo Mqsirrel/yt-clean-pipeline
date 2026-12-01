@@ -189,19 +189,27 @@ export function SettingsModal({
       ? lang === "ar"
         ? "37 م.ب"
         : "37 MB"
-      : recommendedModel === "mdx"
+      : recommendedModel === "kim"
         ? lang === "ar"
-          ? "14 م.ب"
-          : "14 MB"
-        : recommendedModel === "tiger"
+          ? "32 م.ب"
+          : "32 MB"
+        : recommendedModel === "mdx"
           ? lang === "ar"
-            ? "7.3 م.ب"
-            : "7.3 MB"
-          : lang === "ar"
-            ? "31 م.ب"
-            : "31 MB";
+            ? "14 م.ب"
+            : "14 MB"
+          : recommendedModel === "tiger"
+            ? lang === "ar"
+              ? "7.3 م.ب"
+              : "7.3 MB"
+            : lang === "ar"
+              ? "31 م.ب"
+              : "31 MB";
   const isAnyOfflineReady = Boolean(
-    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
+    cacheStatus.spleeter ||
+      cacheStatus.mdx ||
+      cacheStatus.kim ||
+      cacheStatus.mrx ||
+      cacheStatus.tiger
   );
   const isRecommendedReady = Boolean(cacheStatus[recommendedModel]);
 
@@ -377,6 +385,11 @@ export function SettingsModal({
                 </div>
                 {(
                   [
+                    {
+                      id: "kim" as const,
+                      name: t.kimLabel,
+                      cached: Boolean(cacheStatus.kim),
+                    },
                     {
                       id: "spleeter" as const,
                       name: t.spleeterLabel,
