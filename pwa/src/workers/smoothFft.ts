@@ -145,19 +145,24 @@ export class SmoothRealFft implements RealFftLike {
           const inBase1 = (rem + p) * stride;
           const outBase0 = p * 2 * stride;
           const outBase1 = outBase0 + stride;
-          for (let s = 0; s < stride; s++) {
+          // s = 0 (unit twiddle: no complex multiply)
+          {
+            const aRe = inRe[inBase0], aIm = inIm[inBase0];
+            const bRe = inRe[inBase1], bIm = inIm[inBase1];
+            outRe[outBase0] = aRe + bRe;
+            outIm[outBase0] = aIm + bIm;
+            outRe[outBase1] = aRe - bRe;
+            outIm[outBase1] = aIm - bIm;
+          }
+          for (let s = 1; s < stride; s++) {
             const aRe = inRe[inBase0 + s];
             const aIm = inIm[inBase0 + s];
             const bReRaw = inRe[inBase1 + s];
             const bImRaw = inIm[inBase1 + s];
-            let bRe = bReRaw;
-            let bIm = bImRaw;
-            if (s > 0) {
-              const wr = cosTw[s];
-              const wi = dirSign * sinTw[s];
-              bRe = bReRaw * wr - bImRaw * wi;
-              bIm = bReRaw * wi + bImRaw * wr;
-            }
+            const wr = cosTw[s];
+            const wi = dirSign * sinTw[s];
+            const bRe = bReRaw * wr - bImRaw * wi;
+            const bIm = bReRaw * wi + bImRaw * wr;
             outRe[outBase0 + s] = aRe + bRe;
             outIm[outBase0 + s] = aIm + bIm;
             outRe[outBase1 + s] = aRe - bRe;
@@ -176,42 +181,44 @@ export class SmoothRealFft implements RealFftLike {
           const ob1 = ob0 + stride;
           const ob2 = ob1 + stride;
           const ob3 = ob2 + stride;
-          for (let s = 0; s < stride; s++) {
+          // s = 0 (unit twiddles)
+          {
+            const x0r = inRe[ib0], x0i = inIm[ib0];
+            const x1r = inRe[ib1], x1i = inIm[ib1];
+            const x2r = inRe[ib2], x2i = inIm[ib2];
+            const x3r = inRe[ib3], x3i = inIm[ib3];
+            const t0r = x0r + x2r, t0i = x0i + x2i;
+            const t1r = x0r - x2r, t1i = x0i - x2i;
+            const t2r = x1r + x3r, t2i = x1i + x3i;
+            const d3r = x1r - x3r, d3i = x1i - x3i;
+            const t3r = -dirSign * d3i, t3i = dirSign * d3r;
+            outRe[ob0] = t0r + t2r; outIm[ob0] = t0i + t2i;
+            outRe[ob1] = t1r + t3r; outIm[ob1] = t1i + t3i;
+            outRe[ob2] = t0r - t2r; outIm[ob2] = t0i - t2i;
+            outRe[ob3] = t1r - t3r; outIm[ob3] = t1i - t3i;
+          }
+          for (let s = 1; s < stride; s++) {
             const x0r = inRe[ib0 + s];
             const x0i = inIm[ib0 + s];
-            let x1r = inRe[ib1 + s];
-            let x1i = inIm[ib1 + s];
-            let x2r = inRe[ib2 + s];
-            let x2i = inIm[ib2 + s];
-            let x3r = inRe[ib3 + s];
-            let x3i = inIm[ib3 + s];
-            if (s > 0) {
-              const twBase = s * 3;
-              const w1r = cosTw[twBase];
-              const w1i = dirSign * sinTw[twBase];
-              const w2r = cosTw[twBase + 1];
-              const w2i = dirSign * sinTw[twBase + 1];
-              const w3r = cosTw[twBase + 2];
-              const w3i = dirSign * sinTw[twBase + 2];
-              const t1r = x1r * w1r - x1i * w1i;
-              const t1i = x1r * w1i + x1i * w1r;
-              const t2r = x2r * w2r - x2i * w2i;
-              const t2i = x2r * w2i + x2i * w2r;
-              const t3r = x3r * w3r - x3i * w3i;
-              const t3i = x3r * w3i + x3i * w3r;
-              x1r = t1r; x1i = t1i;
-              x2r = t2r; x2i = t2i;
-              x3r = t3r; x3i = t3i;
-            }
+            const x1rRaw = inRe[ib1 + s];
+            const x1iRaw = inIm[ib1 + s];
+            const x2rRaw = inRe[ib2 + s];
+            const x2iRaw = inIm[ib2 + s];
+            const x3rRaw = inRe[ib3 + s];
+            const x3iRaw = inIm[ib3 + s];
+            const twBase = s * 3;
+            const w1r = cosTw[twBase], w1i = dirSign * sinTw[twBase];
+            const w2r = cosTw[twBase + 1], w2i = dirSign * sinTw[twBase + 1];
+            const w3r = cosTw[twBase + 2], w3i = dirSign * sinTw[twBase + 2];
+            const x1r = x1rRaw * w1r - x1iRaw * w1i, x1i = x1rRaw * w1i + x1iRaw * w1r;
+            const x2r = x2rRaw * w2r - x2iRaw * w2i, x2i = x2rRaw * w2i + x2iRaw * w2r;
+            const x3r = x3rRaw * w3r - x3iRaw * w3i, x3i = x3rRaw * w3i + x3iRaw * w3r;
             const t0r = x0r + x2r;
             const t0i = x0i + x2i;
             const t1r = x0r - x2r;
             const t1i = x0i - x2i;
             const t2r = x1r + x3r;
             const t2i = x1i + x3i;
-            // (x1 - x3) * (dirSign * (-i))? Wait: W_4^{u*v} = exp(dirSign * i * 2pi * u * v / 4):
-            // For v=1, u=1 -> dirSign * i; u=3 -> -dirSign * i. So (x1 - x3) * (dirSign * i):
-            // (dr + i*di) * (dirSign*i) = -dirSign*di + i*(dirSign*dr)
             const d3r = x1r - x3r;
             const d3i = x1i - x3i;
             const t3r = -dirSign * d3i;
@@ -237,33 +244,37 @@ export class SmoothRealFft implements RealFftLike {
           const ob0 = p * 3 * stride;
           const ob1 = ob0 + stride;
           const ob2 = ob1 + stride;
-          for (let s = 0; s < stride; s++) {
+          // s = 0 (unit twiddles)
+          {
+            const x0r = inRe[ib0], x0i = inIm[ib0];
+            const x1r = inRe[ib1], x1i = inIm[ib1];
+            const x2r = inRe[ib2], x2i = inIm[ib2];
+            const sumR = x1r + x2r, sumI = x1i + x2i;
+            const difR = x1r - x2r, difI = x1i - x2i;
+            const midR = x0r + COS_2PI_3 * sumR, midI = x0i + COS_2PI_3 * sumI;
+            const rotR = -s3 * difI, rotI = s3 * difR;
+            outRe[ob0] = x0r + sumR; outIm[ob0] = x0i + sumI;
+            outRe[ob1] = midR + rotR; outIm[ob1] = midI + rotI;
+            outRe[ob2] = midR - rotR; outIm[ob2] = midI - rotI;
+          }
+          for (let s = 1; s < stride; s++) {
             const x0r = inRe[ib0 + s];
             const x0i = inIm[ib0 + s];
-            let x1r = inRe[ib1 + s];
-            let x1i = inIm[ib1 + s];
-            let x2r = inRe[ib2 + s];
-            let x2i = inIm[ib2 + s];
-            if (s > 0) {
-              const twBase = s * 2;
-              const w1r = cosTw[twBase];
-              const w1i = dirSign * sinTw[twBase];
-              const w2r = cosTw[twBase + 1];
-              const w2i = dirSign * sinTw[twBase + 1];
-              const t1r = x1r * w1r - x1i * w1i;
-              const t1i = x1r * w1i + x1i * w1r;
-              const t2r = x2r * w2r - x2i * w2i;
-              const t2i = x2r * w2i + x2i * w2r;
-              x1r = t1r; x1i = t1i;
-              x2r = t2r; x2i = t2i;
-            }
+            const x1rRaw = inRe[ib1 + s];
+            const x1iRaw = inIm[ib1 + s];
+            const x2rRaw = inRe[ib2 + s];
+            const x2iRaw = inIm[ib2 + s];
+            const twBase = s * 2;
+            const w1r = cosTw[twBase], w1i = dirSign * sinTw[twBase];
+            const w2r = cosTw[twBase + 1], w2i = dirSign * sinTw[twBase + 1];
+            const x1r = x1rRaw * w1r - x1iRaw * w1i, x1i = x1rRaw * w1i + x1iRaw * w1r;
+            const x2r = x2rRaw * w2r - x2iRaw * w2i, x2i = x2rRaw * w2i + x2iRaw * w2r;
             const sumR = x1r + x2r;
             const sumI = x1i + x2i;
             const difR = x1r - x2r;
             const difI = x1i - x2i;
             const midR = x0r + COS_2PI_3 * sumR;
             const midI = x0i + COS_2PI_3 * sumI;
-            // (x1 - x2) * (dirSign * i * SIN_2PI_3) = (-s3 * difI) + i*(s3 * difR)
             const rotR = -s3 * difI;
             const rotI = s3 * difR;
 
@@ -293,32 +304,46 @@ export class SmoothRealFft implements RealFftLike {
           const ob2 = ob1 + stride;
           const ob3 = ob2 + stride;
           const ob4 = ob3 + stride;
-          for (let s = 0; s < stride; s++) {
+          // s = 0 (unit twiddles)
+          {
+            const x0r = inRe[ib0], x0i = inIm[ib0];
+            const x1r = inRe[ib1], x1i = inIm[ib1];
+            const x2r = inRe[ib2], x2i = inIm[ib2];
+            const x3r = inRe[ib3], x3i = inIm[ib3];
+            const x4r = inRe[ib4], x4i = inIm[ib4];
+            const a1r = x1r + x4r, a1i = x1i + x4i;
+            const b1r = x1r - x4r, b1i = x1i - x4i;
+            const a2r = x2r + x3r, a2i = x2i + x3i;
+            const b2r = x2r - x3r, b2i = x2i - x3i;
+            outRe[ob0] = x0r + a1r + a2r;
+            outIm[ob0] = x0i + a1i + a2i;
+            const r1r = x0r + COS_2PI_5 * a1r + COS_4PI_5 * a2r;
+            const r1i = x0i + COS_2PI_5 * a1i + COS_4PI_5 * a2i;
+            const i1r = -(s1 * b1i + s2 * b2i), i1i = s1 * b1r + s2 * b2r;
+            outRe[ob1] = r1r + i1r; outIm[ob1] = r1i + i1i;
+            outRe[ob4] = r1r - i1r; outIm[ob4] = r1i - i1i;
+            const r2r = x0r + COS_4PI_5 * a1r + COS_2PI_5 * a2r;
+            const r2i = x0i + COS_4PI_5 * a1i + COS_2PI_5 * a2i;
+            const i2r = -(s2 * b1i - s1 * b2i), i2i = s2 * b1r - s1 * b2r;
+            outRe[ob2] = r2r + i2r; outIm[ob2] = r2i + i2i;
+            outRe[ob3] = r2r - i2r; outIm[ob3] = r2i - i2i;
+          }
+          for (let s = 1; s < stride; s++) {
             const x0r = inRe[ib0 + s];
             const x0i = inIm[ib0 + s];
-            let x1r = inRe[ib1 + s];
-            let x1i = inIm[ib1 + s];
-            let x2r = inRe[ib2 + s];
-            let x2i = inIm[ib2 + s];
-            let x3r = inRe[ib3 + s];
-            let x3i = inIm[ib3 + s];
-            let x4r = inRe[ib4 + s];
-            let x4i = inIm[ib4 + s];
-            if (s > 0) {
-              const twBase = s * 4;
-              const w1r = cosTw[twBase], w1i = dirSign * sinTw[twBase];
-              const w2r = cosTw[twBase + 1], w2i = dirSign * sinTw[twBase + 1];
-              const w3r = cosTw[twBase + 2], w3i = dirSign * sinTw[twBase + 2];
-              const w4r = cosTw[twBase + 3], w4i = dirSign * sinTw[twBase + 3];
-              const t1r = x1r * w1r - x1i * w1i, t1i = x1r * w1i + x1i * w1r;
-              const t2r = x2r * w2r - x2i * w2i, t2i = x2r * w2i + x2i * w2r;
-              const t3r = x3r * w3r - x3i * w3i, t3i = x3r * w3i + x3i * w3r;
-              const t4r = x4r * w4r - x4i * w4i, t4i = x4r * w4i + x4i * w4r;
-              x1r = t1r; x1i = t1i;
-              x2r = t2r; x2i = t2i;
-              x3r = t3r; x3i = t3i;
-              x4r = t4r; x4i = t4i;
-            }
+            const x1rRaw = inRe[ib1 + s], x1iRaw = inIm[ib1 + s];
+            const x2rRaw = inRe[ib2 + s], x2iRaw = inIm[ib2 + s];
+            const x3rRaw = inRe[ib3 + s], x3iRaw = inIm[ib3 + s];
+            const x4rRaw = inRe[ib4 + s], x4iRaw = inIm[ib4 + s];
+            const twBase = s * 4;
+            const w1r = cosTw[twBase], w1i = dirSign * sinTw[twBase];
+            const w2r = cosTw[twBase + 1], w2i = dirSign * sinTw[twBase + 1];
+            const w3r = cosTw[twBase + 2], w3i = dirSign * sinTw[twBase + 2];
+            const w4r = cosTw[twBase + 3], w4i = dirSign * sinTw[twBase + 3];
+            const x1r = x1rRaw * w1r - x1iRaw * w1i, x1i = x1rRaw * w1i + x1iRaw * w1r;
+            const x2r = x2rRaw * w2r - x2iRaw * w2i, x2i = x2rRaw * w2i + x2iRaw * w2r;
+            const x3r = x3rRaw * w3r - x3iRaw * w3i, x3i = x3rRaw * w3i + x3iRaw * w3r;
+            const x4r = x4rRaw * w4r - x4iRaw * w4i, x4i = x4rRaw * w4i + x4iRaw * w4r;
             const a1r = x1r + x4r, a1i = x1i + x4i;
             const b1r = x1r - x4r, b1i = x1i - x4i;
             const a2r = x2r + x3r, a2i = x2i + x3i;

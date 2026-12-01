@@ -83,6 +83,16 @@ if (!existsSync(mdxPath)) {
   fail("dist/models/mdx/mdx-9703.fp16.onnx missing. Run .venv/bin/python pwa/scripts/build-fast-models.py.");
 }
 
+const kimMeta = JSON.parse(
+  readFileSync(join(root, "src", "workers", "kimFastMeta.json"), "utf8")
+);
+for (let partIdx = 0; partIdx < kimMeta.parts; partIdx++) {
+  const kp = join(distDir, "models", "kim", `${kimMeta.file}.part${partIdx}`);
+  if (!existsSync(kp)) {
+    fail(`dist/models/kim/${kimMeta.file}.part${partIdx} missing. Run uv run --no-sync --with musdb python pwa/scripts/build-kim-model.py.`);
+  }
+}
+
 for (const rel of assets) {
   if (rel === "./") continue;
   const target = join(distDir, rel.replace(/^\.\//, ""));

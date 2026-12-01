@@ -1,10 +1,10 @@
 /**
- * End-to-end JS <-> Python parity check for Kim Vocal 2 FP16:
- * Runs a real 5.5s MUSDB clip through stitched kim-vocal2.fp16.onnx via onnxruntime-web (WASM)
- * using the TypeScript separateMdxChunk + SmoothRealFft(7680) engine, and asserts SNR >= 35 dB
- * against a Python reference float32 output passed via stdin/file.
+ * End-to-end JS <-> Python parity check for MDX-9703 & Kim Vocal 2 FP16:
+ * Runs a real MUSDB clip through mdx-9703.fp16.onnx or stitched kim-vocal2.fp16.onnx via
+ * onnxruntime-web (WASM) using separateMdxChunk + SmoothRealFft(6144/7680), and asserts
+ * SNR >= 35 dB against a Python reference float32 output.
  *
- * Usage: node pwa/scripts/verify-kim-wasm.mjs <in_stereo_f32_bin> <py_ref_f32_bin> <sample_count>
+ * Usage: node --experimental-strip-types pwa/scripts/verify-kim-wasm.mjs <in.f32> <ref.f32> <N> [--model mdx|kim] [--dim-t 128|256]
  */
 
 import fs from "node:fs";
@@ -17,9 +17,23 @@ import { wrapRawOrtSession } from "../src/workers/ortSession.ts";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pwaDir = path.resolve(__dirname, "..");
 
-const [, , inPath, refPath, nStr] = process.argv;
+const args = process.argv.slice(2);
+const pos = [];
+let model = "kim";
+let dimTOverride = null;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--model" && args[i + 1]) {
+    model = args[++i];
+  } else if (args[i] === "--dim-t" && args[i + 1]) {
+    dimTOverride = Number(args[++i]);
+  } else {
+    pos.push(args[i]);
+  }
+}
+
+const [inPath, refPath, nStr] = pos;
 if (!inPath || !refPath || !nStr) {
-  console.error("Usage: node verify-kim-wasm.mjs <in.f32> <ref.f32> <samplesPerChannel>");
+  console.error("Usage: node verify-kim-wasm.mjs <in.f32> <ref.f32> <samplesPerChannel> [--model mdx|kim] [--dim-t 128|256]");
   process.exit(1);
 }
 
@@ -31,12 +45,26 @@ const refFlat = new Float32Array(refBuf.buffer, refBuf.byteOffset, refBuf.byteLe
 const chL = new Float32Array(inFlat.subarray(0, N));
 const chR = new Float32Array(inFlat.subarray(N, 2 * N));
 
-const meta = JSON.parse(fs.readFileSync(path.join(pwaDir, "src/workers/kimFastMeta.json"), "utf8"));
-const parts = [];
-for (let i = 0; i < meta.parts; i++) {
-  parts.push(fs.readFileSync(path.join(pwaDir, "public/models/kim", `${meta.file}.part${i}`)));
+const metaPath =
+  model === "mdx"
+    ? path.join(pwaDir, "src/workers/mdxFastMeta.json")
+    : path.join(pwaDir, "src/workers/kimFastMeta.json");
+const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+const modelDir = path.join(pwaDir, "public/models", model === "mdx" ? "mdx" : "kim");
+
+let modelBytes;
+if (meta.parts <= 1) {
+  modelBytes = new Uint8Array(fs.readFileSync(path.join(modelDir, meta.file)));
+} else {
+  const parts = [];
+  for (let i = 0; i < meta.parts; i++) {
+    parts.push(fs.readFileSync(path.join(modelDir, `${meta.file}.part${i}`)));
+  }
+  modelBytes = new Uint8Array(Buffer.concat(parts));
 }
-const modelBytes = new Uint8Array(Buffer.concat(parts));
+
+const dimT = dimTOverride || meta.dimT;
+const tileOverlapFrames = dimT <= 128 ? 16 : 32;
 
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.wasmPaths = path.resolve(pwaDir, "node_modules/onnxruntime-web/dist/") + "/";
@@ -53,8 +81,11 @@ const out = await separateMdxChunk([chL, chR], {
     nFft: meta.nFft,
     hop: meta.hop,
     dimF: meta.dimF,
-    dimT: meta.dimT,
+    dimT,
+    tileOverlapFrames,
     compensate: meta.compensate,
+    wienerKnee: 0,
+    hfAirPreserve: false,
   },
 });
 sess.free();
@@ -72,7 +103,7 @@ for (let c = 0; c < 2; c++) {
   }
 }
 const snr = 10 * Math.log10((sig + 1e-12) / (err + 1e-12));
-console.log(`[verify-kim-wasm] JS(onnxruntime-web 1.24 WASM) vs Python Ref SNR = ${snr.toFixed(2)} dB`);
+console.log(`[verify-wasm] ${model} (nFft=${meta.nFft}, T=${dimT}) JS(ort-web 1.24 WASM) vs Python Ref SNR = ${snr.toFixed(2)} dB`);
 if (snr < 35) {
   throw new Error(`JS-vs-Python parity SNR ${snr.toFixed(2)} dB < 35 dB`);
 }

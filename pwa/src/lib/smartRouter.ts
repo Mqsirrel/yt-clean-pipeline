@@ -17,9 +17,11 @@ export const SFX_GAIN_MAP: Record<SfxLevel, number> = {
 export const LONG_CLIP_THRESHOLD_SEC = 90;
 export const LS_INFLIGHT_SEP = "ytclean_inflight_sep";
 export const LS_SAFE_LOW_RAM = "ytclean_safe_low_ram";
+export const LS_SAFE_LOW_RAM_VER = "ytclean_safe_low_ram_ver";
 
 export function resolveSafeLowRamBootState(
-  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+  currentVersion?: string
 ): { safeLowRam: boolean; showNotice: boolean } {
   try {
     const s = storage ?? globalThis.localStorage;
@@ -28,12 +30,21 @@ export function resolveSafeLowRamBootState(
     if (crashed) {
       s.removeItem(LS_INFLIGHT_SEP);
       s.setItem(LS_SAFE_LOW_RAM, "1");
+      if (currentVersion) {
+        s.setItem(LS_SAFE_LOW_RAM_VER, currentVersion);
+      }
       return { safeLowRam: true, showNotice: true };
     }
-    return {
-      safeLowRam: s.getItem(LS_SAFE_LOW_RAM) === "1",
-      showNotice: false,
-    };
+    if (s.getItem(LS_SAFE_LOW_RAM) === "1") {
+      const storedVer = s.getItem(LS_SAFE_LOW_RAM_VER);
+      if (currentVersion && storedVer !== currentVersion) {
+        s.removeItem(LS_SAFE_LOW_RAM);
+        s.removeItem(LS_SAFE_LOW_RAM_VER);
+        return { safeLowRam: false, showNotice: false };
+      }
+      return { safeLowRam: true, showNotice: false };
+    }
+    return { safeLowRam: false, showNotice: false };
   } catch {
     return { safeLowRam: false, showNotice: false };
   }
@@ -70,8 +81,9 @@ export interface RoutingInput {
 
 /**
  * Pick the best local neural separation model for speed, quality, preset, and cache state.
- * - speech_only (WebGPU + !safeLowRam): selects `kim` (Kim Vocal 2 FP16, +7 dB SDR & ~5x less leaked music vs spleeter).
- * - speech_only (no WebGPU / safeLowRam / offline without kim): falls back to `spleeter` -> `mdx` -> `mrx` -> `tiger`.
+ * - speech_only (WebGPU + !safeLowRam + balanced): selects `mdx` (MDX-9703 n_fft=6144 + Knee Wiener, 14 MB, fast & crash-free).
+ * - speech_only (WebGPU + !safeLowRam + high): selects `kim` (Kim Vocal 2 FP16, dynamic T=128 on mobile).
+ * - speech_only (no WebGPU / safeLowRam / offline fallback): falls back to `spleeter` -> `mrx` -> `tiger`.
  * - speech_sfx: keeps 3-stem `mrx` for dialogue + sound effects mixing.
  */
 export function pickRecommendedOfflineModel(
@@ -84,27 +96,32 @@ export function pickRecommendedOfflineModel(
   if (preset === "speech_sfx") {
     if (!isOnline && !cacheStatus.mrx) {
       if (cacheStatus.spleeter) return "spleeter";
+      if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
       if (cacheStatus.kim && cacheStatus.webgpu && !safeLowRam) return "kim";
       if (cacheStatus.tiger) return "tiger";
-      if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
     }
     return "mrx";
   }
 
-  if (cacheStatus.webgpu && !safeLowRam && (isOnline || cacheStatus.kim)) {
-    return "kim";
+  if (cacheStatus.webgpu && !safeLowRam) {
+    if (quality === "high") {
+      if (isOnline || cacheStatus.kim) return "kim";
+      if (cacheStatus.mdx) return "mdx";
+    } else {
+      if (isOnline || cacheStatus.mdx) return "mdx";
+      if (cacheStatus.spleeter) return "spleeter";
+      if (cacheStatus.kim) return "kim";
+    }
   }
 
   if (!isOnline) {
-    if (cacheStatus.spleeter) return "spleeter";
     if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
+    if (cacheStatus.spleeter) return "spleeter";
+    if (cacheStatus.kim && cacheStatus.webgpu && !safeLowRam) return "kim";
     if (cacheStatus.mrx) return "mrx";
     if (cacheStatus.tiger) return "tiger";
   }
 
-  if (quality === "high" && cacheStatus.webgpu && !safeLowRam) {
-    return "mdx";
-  }
   return "spleeter";
 }
 
@@ -170,11 +187,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
   const anyLocalCached = Boolean(
     cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.kim || cacheStatus.mrx || cacheStatus.tiger
   );
-  const cascadeSpleeter =
-    target === "device" &&
-    offlineModel === "kim" &&
-    quality === "high" &&
-    (isOnline || Boolean(cacheStatus.spleeter));
+  const cascadeSpleeter = false;
   const needsFirstTimeDownload = target === "device" && !cacheStatus[offlineModel];
   const blockedOffline = !isOnline && target === "device" && !anyLocalCached;
 
@@ -191,11 +204,9 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
         ? Math.max(2, Math.round(durationSec * 0.025 + 1.5))
         : Math.max(3, Math.round(durationSec * 0.055 + 2));
   } else if (offlineModel === "kim") {
-    estimatedSec = cascadeSpleeter
-      ? Math.max(4, Math.round(durationSec * 0.08 + 2.5))
-      : Math.max(4, Math.round(durationSec * 0.075 + 2));
+    estimatedSec = Math.max(4, Math.round(durationSec * 0.18 + 2.5));
   } else if (offlineModel === "mdx") {
-    estimatedSec = Math.max(3, Math.round(durationSec * 0.05 + 2));
+    estimatedSec = Math.max(2, Math.round(durationSec * 0.065 + 1.5));
   } else if (offlineModel === "mrx") {
     estimatedSec = Math.max(4, Math.round(durationSec * 0.28 + 3));
   } else if (cacheStatus.webgpu) {

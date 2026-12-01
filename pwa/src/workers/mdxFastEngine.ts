@@ -2,11 +2,12 @@ import { getFastRealFft } from "./fastFft.ts";
 import { getSmoothRealFft, type RealFftLike } from "./smoothFft.ts";
 import type { OrtSession, OrtTensorFeed, OrtTensorOutput } from "./ortSession.ts";
 
-export const MDX_N_FFT = 4096;
+export const MDX_N_FFT = 6144;
 export const MDX_HOP = 1024;
 export const MDX_DIM_F = 2048;
 export const MDX_DIM_T = 256;
 export const MDX_TILE_OVERLAP_FRAMES = 32;
+export const MDX_COMPENSATE = 1.035;
 
 export interface MdxModelConfig {
   nFft: number;
@@ -16,6 +17,11 @@ export interface MdxModelConfig {
   tileOverlapFrames: number;
   compensate: number;
   denoiseTta: boolean;
+  wienerKnee: number;
+  wienerGamma: number;
+  wienerFloor: number;
+  hfAirPreserve: boolean;
+  hfAirEndBin: number;
 }
 
 export const DEFAULT_MDX_CONFIG: MdxModelConfig = {
@@ -24,8 +30,13 @@ export const DEFAULT_MDX_CONFIG: MdxModelConfig = {
   dimF: MDX_DIM_F,
   dimT: MDX_DIM_T,
   tileOverlapFrames: MDX_TILE_OVERLAP_FRAMES,
-  compensate: 1.0,
+  compensate: MDX_COMPENSATE,
   denoiseTta: false,
+  wienerKnee: 0.4,
+  wienerGamma: 1.2,
+  wienerFloor: 0.03,
+  hfAirPreserve: true,
+  hfAirEndBin: 2438, // ~17.5 kHz @ 44.1 kHz, nFft=6144
 };
 
 function resolveRealFft(n: number): RealFftLike {
@@ -40,6 +51,45 @@ const stftScratch = new Map<
   number,
   { timeFrame: Float32Array; frameRe: Float32Array; frameIm: Float32Array; timeOut: Float32Array }
 >();
+
+const enginePool = {
+  tileTensor: new Float32Array(0),
+  tileWeights: new Float32Array(0),
+  stftReL: new Float32Array(0),
+  stftImL: new Float32Array(0),
+  stftReR: new Float32Array(0),
+  stftImR: new Float32Array(0),
+  hfReL: new Float32Array(0),
+  hfImL: new Float32Array(0),
+  hfReR: new Float32Array(0),
+  hfImR: new Float32Array(0),
+  outReL: new Float32Array(0),
+  outImL: new Float32Array(0),
+  outReR: new Float32Array(0),
+  outImR: new Float32Array(0),
+  weightSum: new Float32Array(0),
+  wienerP: new Float32Array(0),
+  wienerPs: new Float32Array(0),
+  wienerPf: new Float32Array(0),
+  frameUpperMean: new Float32Array(0),
+  ola: new Float32Array(0),
+  env: new Float32Array(0),
+};
+
+function ensureScratch(
+  cur: Float32Array<ArrayBuffer>,
+  needed: number,
+  zeroLen = 0
+): Float32Array<ArrayBuffer> {
+  let buf = cur;
+  if (buf.length < needed) {
+    buf = new Float32Array(needed);
+  }
+  if (zeroLen > 0) {
+    buf.fill(0, 0, zeroLen);
+  }
+  return buf;
+}
 
 function getHannTables(n: number): { win: Float32Array; winSq: Float32Array } {
   let entry = hannCache.get(n);
@@ -81,20 +131,22 @@ function reflectIndex(i: number, n: number): number {
   return idx < n ? idx : period - idx;
 }
 
-function computeStftFrames(
+function computeStftFramesInto(
   x: Float32Array,
   T: number,
-  cfg: MdxModelConfig
-): { re: Float32Array; im: Float32Array } {
+  cfg: MdxModelConfig,
+  reDest: Float32Array,
+  imDest: Float32Array,
+  hfReDest: Float32Array | null,
+  hfImDest: Float32Array | null,
+  hfCount: number
+): void {
   const N = x.length;
   const { nFft: n, hop, dimF } = cfg;
   const pad = n >> 1;
   const { win } = getHannTables(n);
   const { timeFrame, frameRe, frameIm } = getStftScratch(n);
   const realFft = resolveRealFft(n);
-
-  const re = new Float32Array(T * dimF);
-  const im = new Float32Array(T * dimF);
 
   for (let t = 0; t < T; t++) {
     const pos = t * hop - pad;
@@ -109,11 +161,14 @@ function computeStftFrames(
     }
     realFft.forward(timeFrame, frameRe, frameIm);
     const base = t * dimF;
-    re.set(frameRe.subarray(0, dimF), base);
-    im.set(frameIm.subarray(0, dimF), base);
+    reDest.set(frameRe.subarray(0, dimF), base);
+    imDest.set(frameIm.subarray(0, dimF), base);
+    if (hfCount > 0 && hfReDest && hfImDest) {
+      const hfBase = t * hfCount;
+      hfReDest.set(frameRe.subarray(dimF, dimF + hfCount), hfBase);
+      hfImDest.set(frameIm.subarray(dimF, dimF + hfCount), hfBase);
+    }
   }
-
-  return { re, im };
 }
 
 function packTile(
@@ -128,19 +183,31 @@ function packTile(
   dimT: number
 ): void {
   const plane = dimF * dimT;
+  const plane2 = plane * 2;
+  const plane3 = plane * 3;
   const reR = srcReR ?? srcReL;
   const imR = srcImR ?? srcImL;
-  dest.fill(0);
-
   const copyFrames = Math.min(dimT, Math.max(0, T - startFrame));
-  for (let t = 0; t < copyFrames; t++) {
-    const frameBase = (startFrame + t) * dimF;
-    for (let f = 0; f < dimF; f++) {
-      const ft = f * dimT + t;
-      dest[ft] = srcReL[frameBase + f];
-      dest[plane + ft] = srcImL[frameBase + f];
-      dest[plane * 2 + ft] = reR[frameBase + f];
-      dest[plane * 3 + ft] = imR[frameBase + f];
+
+  if (copyFrames === 0) {
+    dest.fill(0, 0, plane * 4);
+    return;
+  }
+
+  for (let f = 0; f < dimF; f++) {
+    const rowOff = f * dimT;
+    for (let t = 0; t < copyFrames; t++) {
+      const srcIdx = (startFrame + t) * dimF + f;
+      dest[rowOff + t] = srcReL[srcIdx];
+      dest[plane + rowOff + t] = srcImL[srcIdx];
+      dest[plane2 + rowOff + t] = reR[srcIdx];
+      dest[plane3 + rowOff + t] = imR[srcIdx];
+    }
+    if (copyFrames < dimT) {
+      dest.fill(0, rowOff + copyFrames, rowOff + dimT);
+      dest.fill(0, plane + rowOff + copyFrames, plane + rowOff + dimT);
+      dest.fill(0, plane2 + rowOff + copyFrames, plane2 + rowOff + dimT);
+      dest.fill(0, plane3 + rowOff + copyFrames, plane3 + rowOff + dimT);
     }
   }
 }
@@ -150,25 +217,51 @@ function synthesizeSpecToTime(
   outIm: Float32Array,
   T: number,
   N: number,
-  cfg: MdxModelConfig
+  cfg: MdxModelConfig,
+  hfRe: Float32Array | null,
+  hfIm: Float32Array | null,
+  hfCount: number,
+  frameUpperMean: Float32Array | null
 ): Float32Array {
-  const { nFft: n, hop, dimF, compensate } = cfg;
+  const { nFft: n, hop, dimF } = cfg;
   const pad = n >> 1;
   const fullBins = (n >> 1) + 1;
   const outLen = (T - 1) * hop + n;
-  const ola = new Float32Array(outLen);
-  const env = new Float32Array(outLen);
+  enginePool.ola = ensureScratch(enginePool.ola, outLen, outLen);
+  enginePool.env = ensureScratch(enginePool.env, outLen, outLen);
+  const ola = enginePool.ola;
+  const env = enginePool.env;
   const { win, winSq } = getHannTables(n);
   const { frameRe, frameIm, timeOut } = getStftScratch(n);
   const realFft = resolveRealFft(n);
+
+  const hfActive = hfCount > 0 && hfRe !== null && hfIm !== null && frameUpperMean !== null;
+  const zeroStart = hfActive ? dimF + hfCount : dimF;
+  for (let f = zeroStart; f < fullBins; f++) {
+    frameRe[f] = 0;
+    frameIm[f] = 0;
+  }
 
   for (let t = 0; t < T; t++) {
     const base = t * dimF;
     frameRe.set(outRe.subarray(base, base + dimF), 0);
     frameIm.set(outIm.subarray(base, base + dimF), 0);
-    for (let f = dimF; f < fullBins; f++) {
-      frameRe[f] = 0;
-      frameIm[f] = 0;
+
+    if (hfActive) {
+      const upperMean = frameUpperMean![t];
+      const hfGate = Math.max(0, Math.min(1, (upperMean - 0.25) / 0.5)) * 0.45;
+      if (hfGate > 1e-4) {
+        const hfBase = t * hfCount;
+        const invSpan = 1 / hfCount;
+        for (let k = 0; k < hfCount; k++) {
+          const mHf = hfGate * (1 - k * invSpan);
+          frameRe[dimF + k] = hfRe![hfBase + k] * mHf;
+          frameIm[dimF + k] = hfIm![hfBase + k] * mHf;
+        }
+      } else {
+        frameRe.fill(0, dimF, dimF + hfCount);
+        frameIm.fill(0, dimF, dimF + hfCount);
+      }
     }
 
     realFft.inverse(frameRe, frameIm, timeOut);
@@ -180,12 +273,10 @@ function synthesizeSpecToTime(
   }
 
   const out = new Float32Array(N);
-  const applyComp = Math.abs(compensate - 1.0) > 1e-6;
   for (let i = 0, j = pad; i < N && j < outLen; i++, j++) {
     const e = env[j];
     if (e > 1e-8) {
-      const sample = ola[j] / e;
-      out[i] = applyComp ? sample * compensate : sample;
+      out[i] = ola[j] / e;
     }
   }
   return out;
@@ -198,8 +289,9 @@ export interface MdxFastOptions {
 }
 
 /**
- * Pure-Conv2D UVR MDX-Net separation (supports both mdx-9703 [4096/2048] and Kim Vocal 2 [7680/3072]):
- * - Complex STFT/iSTFT with configurable [1, 4, dimF, dimT] tensor layout
+ * Pure-Conv2D UVR MDX-Net separation (supports both mdx-9703 [6144/2048] and Kim Vocal 2 [7680/3072]):
+ * - Pooled zero-allocation Float32 STFT/iSTFT with contiguous tile packing/unpacking
+ * - Optional Knee-Shaped Posterior Wiener spectral suppressor + guided HF vocal air preservation
  * - Optional denoise TTA ((f(x) - f(-x)) / 2) without retaining dual output tensors
  */
 export async function separateMdxChunk(
@@ -217,22 +309,95 @@ export async function separateMdxChunk(
   const N = channelData[0].length;
   if (N === 0) return channelData.map(() => new Float32Array(0));
 
-  const { hop, dimF, dimT, tileOverlapFrames, denoiseTta } = cfg;
+  const {
+    nFft,
+    hop,
+    dimF,
+    dimT,
+    tileOverlapFrames,
+    compensate,
+    denoiseTta,
+    wienerKnee,
+    wienerGamma,
+    wienerFloor,
+    hfAirPreserve,
+    hfAirEndBin,
+  } = cfg;
+
   const isMono = numChannels === 1;
   const T = 1 + Math.floor(N / hop);
-  const stft0 = computeStftFrames(channelData[0], T, cfg);
-  const stft1 = isMono ? null : computeStftFrames(channelData[1], T, cfg);
+  const specLen = T * dimF;
+  const fullBins = (nFft >> 1) + 1;
+  const hfEnd = Math.min(hfAirEndBin, fullBins);
+  const hfCount = hfAirPreserve && hfEnd > dimF ? hfEnd - dimF : 0;
+  const hfLen = T * hfCount;
+
+  enginePool.stftReL = ensureScratch(enginePool.stftReL, specLen);
+  enginePool.stftImL = ensureScratch(enginePool.stftImL, specLen);
+  if (!isMono) {
+    enginePool.stftReR = ensureScratch(enginePool.stftReR, specLen);
+    enginePool.stftImR = ensureScratch(enginePool.stftImR, specLen);
+  }
+  if (hfCount > 0) {
+    enginePool.hfReL = ensureScratch(enginePool.hfReL, hfLen);
+    enginePool.hfImL = ensureScratch(enginePool.hfImL, hfLen);
+    if (!isMono) {
+      enginePool.hfReR = ensureScratch(enginePool.hfReR, hfLen);
+      enginePool.hfImR = ensureScratch(enginePool.hfImR, hfLen);
+    }
+  }
+
+  computeStftFramesInto(
+    channelData[0],
+    T,
+    cfg,
+    enginePool.stftReL,
+    enginePool.stftImL,
+    hfCount > 0 ? enginePool.hfReL : null,
+    hfCount > 0 ? enginePool.hfImL : null,
+    hfCount
+  );
+  if (!isMono) {
+    computeStftFramesInto(
+      channelData[1],
+      T,
+      cfg,
+      enginePool.stftReR,
+      enginePool.stftImR,
+      hfCount > 0 ? enginePool.hfReR : null,
+      hfCount > 0 ? enginePool.hfImR : null,
+      hfCount
+    );
+  }
+
+  const stftReL = enginePool.stftReL;
+  const stftImL = enginePool.stftImL;
+  const stftReR = isMono ? null : enginePool.stftReR;
+  const stftImR = isMono ? null : enginePool.stftImR;
 
   const inputName = opts.session.inputs?.[0]?.name ?? "input";
   const outName = opts.session.outputs?.[0]?.name ?? "output";
   const plane = dimF * dimT;
-  const tileTensor = new Float32Array(4 * plane);
+  const plane2 = plane * 2;
+  const plane3 = plane * 3;
+  enginePool.tileTensor = ensureScratch(enginePool.tileTensor, 4 * plane);
+  enginePool.tileWeights = ensureScratch(enginePool.tileWeights, dimT);
+  const tileTensor = enginePool.tileTensor.subarray(0, 4 * plane);
+  const tileWeights = enginePool.tileWeights;
 
-  const outReL = new Float32Array(T * dimF);
-  const outImL = new Float32Array(T * dimF);
-  const outReR = isMono ? null : new Float32Array(T * dimF);
-  const outImR = isMono ? null : new Float32Array(T * dimF);
-  const weightSum = new Float32Array(T);
+  enginePool.outReL = ensureScratch(enginePool.outReL, specLen, specLen);
+  enginePool.outImL = ensureScratch(enginePool.outImL, specLen, specLen);
+  if (!isMono) {
+    enginePool.outReR = ensureScratch(enginePool.outReR, specLen, specLen);
+    enginePool.outImR = ensureScratch(enginePool.outImR, specLen, specLen);
+  }
+  enginePool.weightSum = ensureScratch(enginePool.weightSum, T, T);
+
+  const outReL = enginePool.outReL;
+  const outImL = enginePool.outImL;
+  const outReR = isMono ? null : enginePool.outReR;
+  const outImR = isMono ? null : enginePool.outImR;
+  const weightSum = enginePool.weightSum;
 
   const stepFrames = Math.max(1, dimT - tileOverlapFrames);
   const tileStarts: number[] = [];
@@ -245,10 +410,10 @@ export async function separateMdxChunk(
     const startFrame = tileStarts[ti];
     const validFrames = Math.min(dimT, T - startFrame);
     packTile(
-      stft0.re,
-      stft0.im,
-      stft1?.re ?? null,
-      stft1?.im ?? null,
+      stftReL,
+      stftImL,
+      stftReR,
+      stftImR,
       startFrame,
       T,
       tileTensor,
@@ -277,22 +442,31 @@ export async function separateMdxChunk(
         if (fadeOut > 0 && t >= validFrames - fadeOut) {
           w = Math.min(w, (validFrames - t - 0.5) / fadeOut);
         }
-        const gFrame = startFrame + t;
+        tileWeights[t] = w;
         if (addWeights) {
-          weightSum[gFrame] += w;
+          weightSum[startFrame + t] += w;
         }
-        const sw = w * scale;
-        const dstBase = gFrame * dimF;
-        for (let f = 0; f < dimF; f++) {
-          const ft = f * dimT + t;
-          if (isMono) {
-            outReL[dstBase + f] += 0.5 * (raw[ft] + raw[plane * 2 + ft]) * sw;
-            outImL[dstBase + f] += 0.5 * (raw[plane + ft] + raw[plane * 3 + ft]) * sw;
-          } else {
-            outReL[dstBase + f] += raw[ft] * sw;
-            outImL[dstBase + f] += raw[plane + ft] * sw;
-            outReR![dstBase + f] += raw[plane * 2 + ft] * sw;
-            outImR![dstBase + f] += raw[plane * 3 + ft] * sw;
+      }
+
+      for (let f = 0; f < dimF; f++) {
+        const rowOff = f * dimT;
+        if (isMono) {
+          for (let t = 0; t < validFrames; t++) {
+            const sw = tileWeights[t] * scale;
+            const ft = rowOff + t;
+            const dstIdx = (startFrame + t) * dimF + f;
+            outReL[dstIdx] += 0.5 * (raw[ft] + raw[plane2 + ft]) * sw;
+            outImL[dstIdx] += 0.5 * (raw[plane + ft] + raw[plane3 + ft]) * sw;
+          }
+        } else {
+          for (let t = 0; t < validFrames; t++) {
+            const sw = tileWeights[t] * scale;
+            const ft = rowOff + t;
+            const dstIdx = (startFrame + t) * dimF + f;
+            outReL[dstIdx] += raw[ft] * sw;
+            outImL[dstIdx] += raw[plane + ft] * sw;
+            outReR![dstIdx] += raw[plane2 + ft] * sw;
+            outImR![dstIdx] += raw[plane3 + ft] * sw;
           }
         }
       }
@@ -329,27 +503,160 @@ export async function separateMdxChunk(
     }
   }
 
+  // Normalize tile overlap weights and apply model compensation in the spectral domain
+  // before posterior Wiener estimation so implied music M = X - V uses exact vocal levels.
+  const applyComp = Math.abs(compensate - 1.0) > 1e-6;
   for (let t = 0; t < T; t++) {
     const w = weightSum[t];
-    if (w > 1e-8 && Math.abs(w - 1) > 1e-5) {
-      const invW = 1 / w;
+    if (w <= 1e-8) continue;
+    const scale = (applyComp ? compensate : 1.0) / w;
+    if (Math.abs(scale - 1.0) > 1e-5) {
       const base = t * dimF;
       for (let f = 0; f < dimF; f++) {
-        outReL[base + f] *= invW;
-        outImL[base + f] *= invW;
+        const idx = base + f;
+        outReL[idx] *= scale;
+        outImL[idx] *= scale;
         if (outReR && outImR) {
-          outReR[base + f] *= invW;
-          outImR[base + f] *= invW;
+          outReR[idx] *= scale;
+          outImR[idx] *= scale;
         }
       }
     }
   }
 
+  let frameUpperMean: Float32Array | null = null;
+  if (wienerKnee > 0 || hfCount > 0) {
+    enginePool.wienerP = ensureScratch(enginePool.wienerP, specLen);
+    enginePool.wienerPs = ensureScratch(enginePool.wienerPs, specLen);
+    enginePool.wienerPf = ensureScratch(enginePool.wienerPf, specLen);
+    enginePool.frameUpperMean = ensureScratch(enginePool.frameUpperMean, T);
+    const p = enginePool.wienerP;
+    const ps = enginePool.wienerPs;
+    const pf = enginePool.wienerPf;
+    frameUpperMean = enginePool.frameUpperMean;
+
+    if (isMono) {
+      for (let idx = 0; idx < specLen; idx++) {
+        const vr = outReL[idx];
+        const vi = outImL[idx];
+        const mr = stftReL[idx] - vr;
+        const mi = stftImL[idx] - vi;
+        const vp = vr * vr + vi * vi;
+        const mp = mr * mr + mi * mi;
+        p[idx] = vp / (vp + mp + 1e-10);
+      }
+    } else {
+      for (let idx = 0; idx < specLen; idx++) {
+        const vlr = outReL[idx];
+        const vli = outImL[idx];
+        const vrr = outReR![idx];
+        const vri = outImR![idx];
+        const mlr = stftReL[idx] - vlr;
+        const mli = stftImL[idx] - vli;
+        const mrr = stftReR![idx] - vrr;
+        const mri = stftImR![idx] - vri;
+        const vp = 0.5 * (vlr * vlr + vli * vli + vrr * vrr + vri * vri);
+        const mp = 0.5 * (mlr * mlr + mli * mli + mrr * mrr + mri * mri);
+        p[idx] = vp / (vp + mp + 1e-10);
+      }
+    }
+
+    // 3-frame temporal smoothing [0.2, 0.6, 0.2] to avoid musical noise & protect transients
+    if (T >= 3) {
+      ps.set(p.subarray(0, dimF), 0);
+      for (let t = 1; t < T - 1; t++) {
+        const prev = (t - 1) * dimF;
+        const cur = t * dimF;
+        const next = (t + 1) * dimF;
+        for (let f = 0; f < dimF; f++) {
+          ps[cur + f] = 0.2 * p[prev + f] + 0.6 * p[cur + f] + 0.2 * p[next + f];
+        }
+      }
+      const last = (T - 1) * dimF;
+      ps.set(p.subarray(last, last + dimF), last);
+    } else {
+      ps.set(p.subarray(0, specLen), 0);
+    }
+
+    // 3-bin frequency smoothing [0.15, 0.7, 0.15] + Knee-Shaped Posterior Wiener mask
+    const upperStartBin = Math.floor(dimF * 0.62);
+    const upperCount = Math.max(1, dimF - upperStartBin);
+    const applyMask = wienerKnee > 0;
+    const invKnee = applyMask ? 1 / wienerKnee : 0;
+    const oneMinusFloor = 1 - wienerFloor;
+
+    for (let t = 0; t < T; t++) {
+      const base = t * dimF;
+      pf[base] = ps[base];
+      if (dimF > 2) {
+        for (let f = 1; f < dimF - 1; f++) {
+          const idx = base + f;
+          pf[idx] = 0.15 * ps[idx - 1] + 0.7 * ps[idx] + 0.15 * ps[idx + 1];
+        }
+      }
+      if (dimF > 1) {
+        pf[base + dimF - 1] = ps[base + dimF - 1];
+      }
+
+      let upperSum = 0;
+      for (let f = 0; f < dimF; f++) {
+        const idx = base + f;
+        const val = pf[idx];
+        if (f >= upperStartBin) {
+          upperSum += val;
+        }
+        if (applyMask && val < wienerKnee) {
+          const ratio = val <= 0 ? 0 : val * invKnee;
+          const g = wienerFloor + oneMinusFloor * Math.pow(ratio, wienerGamma);
+          outReL[idx] *= g;
+          outImL[idx] *= g;
+          if (outReR && outImR) {
+            outReR[idx] *= g;
+            outImR[idx] *= g;
+          }
+        }
+      }
+      frameUpperMean[t] = upperSum / upperCount;
+    }
+  }
+
   if (isMono) {
-    return [synthesizeSpecToTime(outReL, outImL, T, N, cfg)];
+    return [
+      synthesizeSpecToTime(
+        outReL,
+        outImL,
+        T,
+        N,
+        cfg,
+        hfCount > 0 ? enginePool.hfReL : null,
+        hfCount > 0 ? enginePool.hfImL : null,
+        hfCount,
+        frameUpperMean
+      ),
+    ];
   }
   return [
-    synthesizeSpecToTime(outReL, outImL, T, N, cfg),
-    synthesizeSpecToTime(outReR!, outImR!, T, N, cfg),
+    synthesizeSpecToTime(
+      outReL,
+      outImL,
+      T,
+      N,
+      cfg,
+      hfCount > 0 ? enginePool.hfReL : null,
+      hfCount > 0 ? enginePool.hfImL : null,
+      hfCount,
+      frameUpperMean
+    ),
+    synthesizeSpecToTime(
+      outReR!,
+      outImR!,
+      T,
+      N,
+      cfg,
+      hfCount > 0 ? enginePool.hfReR : null,
+      hfCount > 0 ? enginePool.hfImR : null,
+      hfCount,
+      frameUpperMean
+    ),
   ];
 }

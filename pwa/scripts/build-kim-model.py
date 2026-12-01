@@ -113,7 +113,7 @@ def main() -> int:
 
         # 1) Convert sequentially, keeping only one ModelProto alive at a time
         orig_model = onnx.load(str(src_path))
-        folded = bfm.fold_single_consumer_bn_fp32(orig_model)
+        folded = bfm.make_dynamic_time_axis(bfm.fold_single_consumer_bn_fp32(orig_model))
         del orig_model
         gc.collect()
         onnx.save(folded, str(folded_path))
@@ -151,14 +151,28 @@ def main() -> int:
         if min(fold_snrs) < 80.0:
             raise RuntimeError(f"Kim BN-folding SNR too low: {min(fold_snrs):.2f} dB < 80.0 dB")
 
-        # 5) Run FP16 session alone -> release
+        # 5) Run FP16 session alone (T=256 and T=128) -> release
         s16 = make_low_ram_session(fp16_path)
         fp16_snrs: list[float] = []
         for (name, x), y_orig in zip(real_tiles, ref_outputs):
             y16 = s16.run(None, {"input": x})[0]
             s_db = bfm.snr_db(y_orig, y16)
             fp16_snrs.append(s_db)
-            print(f"[build-kim] FP16-vs-FP32 SNR ({name}): {s_db:.2f} dB", flush=True)
+            print(f"[build-kim] FP16-vs-FP32 SNR ({name}, T=256): {s_db:.2f} dB", flush=True)
+
+        # Also verify dynamic T=128 against folded FP32 T=128
+        x128 = real_tiles[0][1][:, :, :, :128].copy()
+        s_fold128 = make_low_ram_session(folded_path)
+        y_fold128 = s_fold128.run(None, {"input": x128})[0]
+        del s_fold128
+        y16_128 = s16.run(None, {"input": x128})[0]
+        if not np.all(np.isfinite(y16_128)):
+            raise RuntimeError("Kim FP16 T=128 produced non-finite values")
+        snr_128 = bfm.snr_db(y_fold128, y16_128)
+        print(f"[build-kim] FP16-vs-FP32 SNR (T=128): {snr_128:.2f} dB", flush=True)
+        if snr_128 < MIN_REAL_CLIP_FP16_SNR_DB:
+            raise RuntimeError(f"Kim FP16 T=128 SNR too low: {snr_128:.2f} dB < {MIN_REAL_CLIP_FP16_SNR_DB:.1f} dB")
+
         del s16
         del ref_outputs
         del real_tiles
@@ -222,6 +236,7 @@ def main() -> int:
                     "hop": KIM_HOP,
                     "dimF": KIM_DIM_F,
                     "dimT": KIM_DIM_T,
+                    "mobileDimT": 128,
                     "compensate": KIM_COMPENSATE,
                 },
                 indent=2,

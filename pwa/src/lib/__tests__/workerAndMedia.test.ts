@@ -974,7 +974,10 @@ describe("fast local FFT, Spleeter, MDX engines & mobile WebGPU activation", () 
       sig[i] = 0.2 * Math.sin((2 * Math.PI * 440 * i) / 44100);
     }
 
-    const out = await separateMdxChunk([sig, sig], { session: fakeSession });
+    const out = await separateMdxChunk([sig, sig], {
+      session: fakeSession,
+      config: { compensate: 1.0 },
+    });
     expect(out).toHaveLength(2);
     expect(out[0].length).toBe(N);
     expect(tilePasses).toBe(2);
@@ -1212,8 +1215,8 @@ describe("smoothFft & Kim Vocal 2 MDX engine", () => {
     return { re, im };
   }
 
-  it("matches naive DFT within 1e-4 relative error and round-trips >100 dB for n=30, 4096, 7680", () => {
-    for (const n of [30, 4096, 7680]) {
+  it("matches naive DFT within 1e-4 relative error and round-trips >100 dB for n=30, 4096, 6144, 7680", () => {
+    for (const n of [30, 4096, 6144, 7680]) {
       const fft = getSmoothRealFft(n);
       const x = new Float32Array(n);
       for (let i = 0; i < n; i++) {
@@ -1403,5 +1406,222 @@ describe("smoothFft & Kim Vocal 2 MDX engine", () => {
     expect(10 * Math.log10(sTta / (eTta + 1e-18))).toBeGreaterThan(60);
     expect(disposeInputs.every((fn) => fn.mock.calls.length === 1)).toBe(true);
     expect(disposeOutputs.every((fn) => fn.mock.calls.length === 1)).toBe(true);
+  });
+
+  it("supports mdx nFft=6144 T=128/256, Knee-Shaped Posterior Wiener suppression, and HF air preservation", async () => {
+    const seenDims: number[][] = [];
+    const makeScaleSession = (scale: number) => ({
+      inputs: [{ name: "input", dims: [1, 4, 2048, -1] }],
+      outputs: [{ name: "output" }],
+      backend: "webgpu" as const,
+      runWithConsumer: async <T>(
+        feeds: Record<string, { data: unknown; dims: number[] }>,
+        consumer: (out: Record<string, { data: Float32Array; dims: number[]; type: "float32" }>) => T
+      ): Promise<T> => {
+        seenDims.push(Array.from(feeds.input.dims));
+        const inp = feeds.input.data as Float32Array;
+        const out = new Float32Array(inp.length);
+        for (let i = 0; i < inp.length; i++) out[i] = inp[i] * scale;
+        return consumer({
+          output: { data: out, dims: feeds.input.dims, type: "float32" },
+        });
+      },
+      run: vi.fn(),
+      free: vi.fn(),
+    });
+
+    // 440 Hz vocal tone + 16 kHz air tone (above bin 2048 of nFft=6144)
+    const sr = 44100;
+    const len = sr * 2; // 2s -> T=87 frames
+    const sig = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      sig[i] =
+        0.4 * Math.sin((2 * Math.PI * 440 * i) / sr) +
+        0.15 * Math.sin((2 * Math.PI * 16000 * i) / sr);
+    }
+
+    // Vocal-dominant output (scale=0.95 -> p ~ 0.997 >= knee 0.40) stays near full level + keeps HF air
+    const outVocal = await separateMdxChunk([sig, sig], {
+      session: makeScaleSession(0.95) as never,
+      config: {
+        nFft: 6144,
+        hop: 1024,
+        dimF: 2048,
+        dimT: 128,
+        tileOverlapFrames: 16,
+        compensate: 1.0,
+        wienerKnee: 0.4,
+        wienerGamma: 1.2,
+        wienerFloor: 0.03,
+        hfAirPreserve: true,
+      },
+    });
+    expect(seenDims[0]).toEqual([1, 4, 2048, 128]);
+
+    // Music-dominant residual (scale=0.05 -> p ~ 0.0028 < knee) gets strongly attenuated by Knee Wiener
+    const outMusic = await separateMdxChunk([sig, sig], {
+      session: makeScaleSession(0.05) as never,
+      config: {
+        nFft: 6144,
+        hop: 1024,
+        dimF: 2048,
+        dimT: 256,
+        tileOverlapFrames: 32,
+        compensate: 1.0,
+        wienerKnee: 0.4,
+        wienerGamma: 1.2,
+        wienerFloor: 0.03,
+        hfAirPreserve: true,
+      },
+    });
+    expect(seenDims[1]).toEqual([1, 4, 2048, 256]);
+
+    const rms = (arr: Float32Array) => {
+      let s = 0;
+      for (let i = 4096; i < arr.length - 4096; i++) s += arr[i] * arr[i];
+      return Math.sqrt(s / (arr.length - 8192));
+    };
+    // Without Wiener, outMusic would be ~0.05 / 0.95 = 5.2% of outVocal; with Knee Wiener (floor 0.03) it drops ~30x lower
+    expect(rms(outMusic[0])).toBeLessThan(rms(outVocal[0]) * 0.005);
+  });
+
+  it("falls back kim:webgpu -> mdx:webgpu -> spleeter:wasm and passes WebGPU session flags", async () => {
+    const baseUrl = "https://yt-clean.mqrin.workers.dev/";
+    const fakeCache = {
+      match: vi.fn(async (key: RequestInfo | URL) => {
+        const u = String(key);
+        if (u.includes("kim")) return new Response(new Uint8Array([1]), { status: 200 });
+        if (u.includes("mdx")) return new Response(new Uint8Array([2]), { status: 200 });
+        if (u.includes("spleeter")) return new Response(new Uint8Array([3]), { status: 200 });
+        return undefined;
+      }),
+      put: vi.fn(async () => {}),
+      delete: vi.fn(async () => true),
+    } as unknown as Cache;
+
+    const loadCalls: Array<{ modelTag: number; opts: Record<string, unknown> }> = [];
+    const loadSession = vi.fn(async (bytes: Uint8Array, opts: Record<string, unknown>) => {
+      loadCalls.push({ modelTag: bytes[0], opts });
+      if (opts.backend === "webgpu" && bytes[0] === 1) {
+        throw new Error("Kim WebGPU OOM");
+      }
+      if (opts.backend === "webgpu" && bytes[0] === 2) {
+        throw new Error("MDX WebGPU unavailable");
+      }
+      return {
+        inputs: [{ name: "x", dims: [1, 2, 128, 1024], type: "float32" as const }],
+        outputs: [{ name: "mask" }],
+        backend: opts.backend as "webgpu" | "wasm",
+        run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+          const d = feeds.x.dims;
+          return {
+            mask: {
+              data: new Float32Array(d[0] * d[1] * d[2] * d[3]).fill(1),
+              dims: d,
+              type: "float32" as const,
+            },
+          };
+        }),
+        free: vi.fn(),
+      };
+    });
+
+    const core = createSeparatorCore({
+      loadSession: loadSession as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => true,
+      resolveWebGpuWasm: async () => ({
+        mjs: `${baseUrl}ort/asyncify.mjs`,
+        wasm: "blob:asyncify",
+        revoke: vi.fn(),
+      }),
+      computeSha256: async (b) =>
+        b[0] === 1
+          ? kimFastMeta.sha256
+          : b[0] === 2
+            ? mdxFastMeta.sha256
+            : spleeterFastMeta.sha256,
+    });
+
+    const sent: Array<Record<string, unknown>> = [];
+    await core.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "fb_chain_1",
+        channelData: [new Float32Array(1200).fill(0.1)],
+        sampleRate: 44100,
+        model: "kim",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        forceSingleThread: false,
+        baseUrl,
+      },
+      (p) => sent.push(p as Record<string, unknown>)
+    );
+
+    expect(loadCalls).toHaveLength(3);
+    expect((loadCalls[0].opts.sessionOptions as Record<string, unknown>).enableMemPattern).toBe(true);
+    expect((loadCalls[1].opts.sessionOptions as Record<string, unknown>).enableMemPattern).toBe(true);
+    expect((loadCalls[2].opts.sessionOptions as Record<string, unknown>).enableMemPattern).toBe(false);
+
+    const fallbacks = sent.filter((m) => m.type === "stage" && m.stage === "fallback");
+    expect(fallbacks).toHaveLength(2);
+    expect(fallbacks[0]).toMatchObject({ fallbackFrom: "kim:webgpu", fallbackTo: "mdx:webgpu" });
+    expect(fallbacks[1]).toMatchObject({ fallbackFrom: "mdx:webgpu", fallbackTo: "spleeter:wasm" });
+    expect(sent.at(-1)).toMatchObject({ type: "chunk_done", backendUsed: "wasm" });
+
+    // Also verify WebGPU Spleeter requests preferredLayout: "NHWC"
+    const sentSp: Array<Record<string, unknown>> = [];
+    const spleeterOnlyCore = createSeparatorCore({
+      loadSession: (async (bytes: Uint8Array, opts: Record<string, unknown>) => {
+        loadCalls.push({ modelTag: bytes[0], opts });
+        return {
+          inputs: [{ name: "x", dims: [1, 2, 128, 1024], type: "float32" as const }],
+          outputs: [{ name: "mask" }],
+          backend: "webgpu" as const,
+          run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+            const d = feeds.x.dims;
+            return {
+              mask: {
+                data: new Float32Array(d[0] * d[1] * d[2] * d[3]).fill(1),
+                dims: d,
+                type: "float32" as const,
+              },
+            };
+          }),
+          free: vi.fn(),
+        };
+      }) as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => true,
+      resolveWebGpuWasm: async () => ({
+        mjs: `${baseUrl}ort/asyncify.mjs`,
+        wasm: "blob:asyncify",
+        revoke: vi.fn(),
+      }),
+      computeSha256: async () => spleeterFastMeta.sha256,
+    });
+    await spleeterOnlyCore.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "sp_nhwc_1",
+        channelData: [new Float32Array(1200).fill(0.1)],
+        sampleRate: 44100,
+        model: "spleeter",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        lowRam: true,
+        forceSingleThread: false,
+        baseUrl,
+      },
+      (p) => sentSp.push(p as Record<string, unknown>)
+    );
+    expect(loadCalls.at(-1)?.opts.webgpuOptions).toMatchObject({
+      preferredLayout: "NHWC",
+      validationMode: "disabled",
+    });
   });
 });

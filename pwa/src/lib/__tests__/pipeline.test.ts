@@ -64,6 +64,7 @@ import {
 import {
   LS_INFLIGHT_SEP,
   LS_SAFE_LOW_RAM,
+  LS_SAFE_LOW_RAM_VER,
   SFX_GAIN_MAP,
   formatEngineDisplay,
   formatPresetDisplay,
@@ -305,8 +306,8 @@ describe("smartRouter", () => {
     expect(planBest.offlineModel).toBe("mrx");
     expect(planBest.needsFirstTimeDownload).toBe(true);
 
-    // speech_only routes to Kim Vocal 2 when WebGPU + !safeLowRam (high adds Spleeter cascade),
-    // or Spleeter when no-WebGPU / safeLowRam / offline-without-kim
+    // speech_only routes to MDX-9703 (balanced) or Kim Vocal 2 (high) when WebGPU + !safeLowRam,
+    // or Spleeter when no-WebGPU / safeLowRam / offline-without-mdx
     const planSpeechOnlyBalanced = resolveProcessingPlan({
       mode: "auto",
       quality: "balanced",
@@ -316,7 +317,7 @@ describe("smartRouter", () => {
       hasCloudSpace: false,
       cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: true },
     });
-    expect(planSpeechOnlyBalanced.offlineModel).toBe("kim");
+    expect(planSpeechOnlyBalanced.offlineModel).toBe("mdx");
     expect(planSpeechOnlyBalanced.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlyGpu = resolveProcessingPlan({
@@ -330,7 +331,7 @@ describe("smartRouter", () => {
       cacheStatus: { spleeter: true, mdx: true, kim: false, mrx: false, tiger: false, webgpu: true },
     });
     expect(planSpeechOnlyGpu.offlineModel).toBe("kim");
-    expect(planSpeechOnlyGpu.cascadeSpleeter).toBe(true);
+    expect(planSpeechOnlyGpu.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlyOfflineSpleeterOnly = resolveProcessingPlan({
       mode: "auto",
@@ -1240,18 +1241,27 @@ describe("diagnostics, pendingCloudJob & resumable HF Space", () => {
 
     // Crash occurred while LS_INFLIGHT_SEP="1" -> promotes LS_SAFE_LOW_RAM and shows notice once
     store.set(LS_INFLIGHT_SEP, "1");
-    expect(resolveSafeLowRamBootState(fakeStorage)).toEqual({
+    expect(resolveSafeLowRamBootState(fakeStorage, "2.1.0")).toEqual({
       safeLowRam: true,
       showNotice: true,
     });
     expect(store.get(LS_INFLIGHT_SEP)).toBeUndefined();
     expect(store.get(LS_SAFE_LOW_RAM)).toBe("1");
+    expect(store.get(LS_SAFE_LOW_RAM_VER)).toBe("2.1.0");
 
-    // Subsequent reload -> safeLowRam stays active silently, notice does NOT stick
-    expect(resolveSafeLowRamBootState(fakeStorage)).toEqual({
+    // Subsequent reload on same version -> safeLowRam stays active silently, notice does NOT stick
+    expect(resolveSafeLowRamBootState(fakeStorage, "2.1.0")).toEqual({
       safeLowRam: true,
       showNotice: false,
     });
+
+    // Upgrading to a new app version auto-clears stale safeLowRam recovery mode
+    expect(resolveSafeLowRamBootState(fakeStorage, "2.2.0")).toEqual({
+      safeLowRam: false,
+      showNotice: false,
+    });
+    expect(store.get(LS_SAFE_LOW_RAM)).toBeUndefined();
+    expect(store.get(LS_SAFE_LOW_RAM_VER)).toBeUndefined();
   });
 
   it("persists, validates TTL, and clears local OPFS checkpoint metadata", async () => {

@@ -386,6 +386,11 @@ export function SettingsModal({
                 {(
                   [
                     {
+                      id: "mdx" as const,
+                      name: t.mdxLabel,
+                      cached: Boolean(cacheStatus.mdx),
+                    },
+                    {
                       id: "kim" as const,
                       name: t.kimLabel,
                       cached: Boolean(cacheStatus.kim),
@@ -394,11 +399,6 @@ export function SettingsModal({
                       id: "spleeter" as const,
                       name: t.spleeterLabel,
                       cached: Boolean(cacheStatus.spleeter),
-                    },
-                    {
-                      id: "mdx" as const,
-                      name: t.mdxLabel,
-                      cached: Boolean(cacheStatus.mdx),
                     },
                     {
                       id: "mrx" as const,

@@ -1,0 +1,126 @@
+{
+  "generatedAt": "2026-12-01T21:32:51.482867+00:00",
+  "datasetSizes": {
+    "musdb": 10,
+    "speech_0db": 10,
+    "speech_6db": 10
+  },
+  "results": {
+    "A_spleeter": {
+      "musdb": {
+        "sdr": 5.93,
+        "sir": 16.34,
+        "sar": 6.63,
+        "si_sdr": 4.52
+      },
+      "speech_0db": {
+        "sdr": 9.0,
+        "sir": 18.38,
+        "sar": 9.59,
+        "si_sdr": 8.09
+      },
+      "speech_6db": {
+        "sdr": 5.12,
+        "sir": 18.34,
+        "sar": 5.64,
+        "si_sdr": 2.92
+      },
+      "speech_all": {
+        "sdr": 5.89,
+        "sir": 18.38,
+        "sar": 6.16,
+        "si_sdr": 4.69
+      },
+      "elapsed_sec": 17.83,
+      "audio_sec": 192.46,
+      "cpu_rtf": 0.093
+    },
+    "B_mdx9703_old4096": {
+      "musdb": {
+        "sdr": 7.31,
+        "sir": 17.64,
+        "sar": 8.02,
+        "si_sdr": 6.38
+      },
+      "speech_0db": {
+        "sdr": 9.49,
+        "sir": 20.23,
+        "sar": 10.25,
+        "si_sdr": 8.99
+      },
+      "speech_6db": {
+        "sdr": 5.9,
+        "sir": 19.03,
+        "sar": 6.14,
+        "si_sdr": 4.81
+      },
+      "speech_all": {
+        "sdr": 8.21,
+        "sir": 19.25,
+        "sar": 8.47,
+        "si_sdr": 7.27
+      },
+      "elapsed_sec": 119.78,
+      "audio_sec": 192.46,
+      "cpu_rtf": 0.622
+    },
+    "B2_mdx9703_6144_T128_wiener": {
+      "musdb": {
+        "sdr": 9.76,
+        "sir": 21.3,
+        "sar": 10.26,
+        "si_sdr": 9.42
+      },
+      "speech_0db": {
+        "sdr": 13.53,
+        "sir": 25.59,
+        "sar": 13.9,
+        "si_sdr": 13.38
+      },
+      "speech_6db": {
+        "sdr": 10.15,
+        "sir": 25.35,
+        "sar": 10.39,
+        "si_sdr": 9.73
+      },
+      "speech_all": {
+        "sdr": 11.81,
+        "sir": 25.54,
+        "sar": 11.99,
+        "si_sdr": 11.58
+      },
+      "elapsed_sec": 91.8,
+      "audio_sec": 192.46,
+      "cpu_rtf": 0.477
+    },
+    "C16_kim_T128_wiener": {
+      "musdb": {
+        "sdr": 10.7,
+        "sir": 21.67,
+        "sar": 11.14,
+        "si_sdr": 10.39
+      },
+      "speech_0db": {
+        "sdr": 14.25,
+        "sir": 27.31,
+        "sar": 14.52,
+        "si_sdr": 14.06
+      },
+      "speech_6db": {
+        "sdr": 10.55,
+        "sir": 26.56,
+        "sar": 10.72,
+        "si_sdr": 10.18
+      },
+      "speech_all": {
+        "sdr": 12.67,
+        "sir": 27.31,
+        "sar": 12.86,
+        "si_sdr": 12.51
+      },
+      "elapsed_sec": 275.77,
+      "audio_sec": 192.46,
+      "cpu_rtf": 1.433
+    }
+  }
+}

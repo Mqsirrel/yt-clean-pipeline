@@ -127,6 +127,7 @@ import {
 import {
   LS_INFLIGHT_SEP,
   LS_SAFE_LOW_RAM,
+  LS_SAFE_LOW_RAM_VER,
   SFX_GAIN_MAP,
   humanizeErrorMessage,
   humanizeStageDetail,
@@ -214,7 +215,12 @@ export default function App() {
       return false;
     }
   });
-  const [initialBootRam] = useState(() => resolveSafeLowRamBootState());
+  const [initialBootRam] = useState(() =>
+    resolveSafeLowRamBootState(
+      undefined,
+      typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : undefined
+    )
+  );
   const [safeLowRam, setSafeLowRam] = useState<boolean>(initialBootRam.safeLowRam);
   const [safeLowRamNotice, setSafeLowRamNotice] = useState<boolean>(initialBootRam.showNotice);
   const [liveWatchOpen, setLiveWatchOpen] = useState(false);
@@ -499,6 +505,7 @@ export default function App() {
   const handleResetSafeLowRam = useCallback(() => {
     try {
       localStorage.removeItem(LS_SAFE_LOW_RAM);
+      localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
       localStorage.removeItem(LS_INFLIGHT_SEP);
     } catch {
       // Ignore storage errors
@@ -1272,6 +1279,7 @@ export default function App() {
       }
       try {
         localStorage.removeItem(LS_SAFE_LOW_RAM);
+        localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
       } catch {
         // Ignore
       }
@@ -1418,6 +1426,7 @@ export default function App() {
       }
       try {
         localStorage.removeItem(LS_SAFE_LOW_RAM);
+        localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
       } catch {
         // Ignore
       }

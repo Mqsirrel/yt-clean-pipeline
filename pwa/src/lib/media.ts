@@ -1076,11 +1076,15 @@ export async function streamSeparateAndRemux(
 
     const winCfg =
       model === "spleeter"
-        ? { winSec: safeLowRam ? 5.94 : 11.88, ovSec: 0.5, yieldMs: 0 }
-        : model === "kim"
-          ? { winSec: safeLowRam ? 5.94 : 11.12, ovSec: 0.5, yieldMs: 0 }
-          : model === "mdx"
-            ? { winSec: 5.94, ovSec: 0.5, yieldMs: 0 }
+        ? { winSec: safeLowRam ? 5.94 : 11.88, ovSec: 0.4, yieldMs: 0 }
+        : model === "mdx"
+          ? effectiveLowRam
+            ? { winSec: 2.97, ovSec: 0.25, yieldMs: 0 }
+            : { winSec: 5.94, ovSec: 0.4, yieldMs: 0 }
+          : model === "kim"
+            ? effectiveLowRam
+              ? { winSec: 2.97, ovSec: 0.25, yieldMs: 4 }
+              : { winSec: 5.94, ovSec: 0.4, yieldMs: 0 }
             : model === "mrx"
               ? safeLowRam
                 ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
@@ -1112,14 +1116,24 @@ export async function streamSeparateAndRemux(
     const pcmOpfsFileName =
       resumeCheckpoint?.pcmOpfsFileName ?? `ytclean_ckpt_${ckptId}.pcm`;
     let origOpfsFileName: string | null = resumeCheckpoint?.origOpfsFileName ?? null;
-    const origStagePromise: Promise<string | null> =
-      useCheckpoint && !origOpfsFileName
-        ? stageOriginalFileInOpfs(file).catch(() => null)
-        : Promise.resolve(origOpfsFileName);
-    if (useCheckpoint && !origOpfsFileName) {
-      void origStagePromise.then((name) => {
-        if (name) origOpfsFileName = name;
-      });
+    const skipLargeOrigStage =
+      !resumeCheckpoint &&
+      (model === "spleeter" || model === "mdx") &&
+      file.size > 80 * 1024 * 1024;
+    let origStageStarted = Boolean(origOpfsFileName) || !useCheckpoint || skipLargeOrigStage;
+    let origStagePromise: Promise<string | null> = Promise.resolve(origOpfsFileName);
+    const ensureOrigStagingStarted = () => {
+      if (origStageStarted) return;
+      origStageStarted = true;
+      origStagePromise = stageOriginalFileInOpfs(file, runId)
+        .then((name) => {
+          if (name) origOpfsFileName = name;
+          return name;
+        })
+        .catch(() => null);
+    };
+    if (useCheckpoint && resumeCheckpoint && !origOpfsFileName) {
+      ensureOrigStagingStarted();
     }
 
     let ckptWriter: LocalCheckpointWriter | null = null;
@@ -1295,20 +1309,23 @@ export async function streamSeparateAndRemux(
         });
       }
 
-      // Silence-window fast-skip: windows below -66 dBFS need zero neural inference.
+      // Silence-window fast-skip: windows below -55 dBFS RMS and -42 dBFS peak need zero neural inference.
       let peakAbs = 0;
-      for (let ch = 0; ch < sliceData.length && peakAbs < 0.0005; ch++) {
+      let sumSq = 0;
+      let sampleCount = 0;
+      for (let ch = 0; ch < sliceData.length; ch++) {
         const arr = sliceData[ch];
         for (let i = 0; i < arr.length; i += 8) {
-          const abs = arr[i] < 0 ? -arr[i] : arr[i];
-          if (abs > peakAbs) {
-            peakAbs = abs;
-            if (peakAbs >= 0.0005) break;
-          }
+          const v = arr[i];
+          const abs = v < 0 ? -v : v;
+          if (abs > peakAbs) peakAbs = abs;
+          sumSq += v * v;
+          sampleCount += 1;
         }
       }
 
-      const isSilentWindow = peakAbs < 0.0005;
+      const rms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
+      const isSilentWindow = rms < 0.0018 && peakAbs < 0.008;
       if (isSilentWindow) {
         silentSkippedChunks += 1;
       }
@@ -1354,6 +1371,9 @@ export async function streamSeparateAndRemux(
             signal,
           });
       chunkCount += 1;
+      if (chunkCount >= 2 && !isLast) {
+        ensureOrigStagingStarted();
+      }
       const rawChunkMs = performance.now() - tChunk0;
       totalChunkMs += rawChunkMs;
       const chunkMs = Math.round(rawChunkMs);
@@ -1421,6 +1441,9 @@ export async function streamSeparateAndRemux(
       }
     };
 
+    let inflightSep: Promise<void> = Promise.resolve();
+    let sepError: unknown = null;
+
     try {
       const sinkIter = resumeFromSec > 0 ? sink.buffers(resumeFromSec) : sink.buffers();
       const iter = sinkIter[Symbol.asyncIterator]();
@@ -1484,15 +1507,24 @@ export async function streamSeparateAndRemux(
         }
         decodeMs += performance.now() - tDec0;
 
-        // First window takes full windowFrames, subsequent windows advance by stepFrames + prepend overlapFrames
-        const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
-        while (!isShortClip && pendingFrames >= neededFresh + overlapFrames) {
+        // First window takes full windowFrames, subsequent windows advance by stepFrames + prepend overlapFrames.
+        // Double-buffer: overlap decoding/resampling of chunk N+1 with Worker/WebGPU inference of chunk N.
+        while (!isShortClip) {
+          const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
+          if (pendingFrames < neededFresh + overlapFrames) break;
+          await inflightSep;
+          if (sepError) throw sepError;
           const batch = takeFrontFrames(
             tailState.raw === null ? windowFrames : stepFrames
           );
-          await processWindow(batch, false);
+          inflightSep = processWindow(batch, false).catch((err) => {
+            sepError = err;
+          });
         }
       }
+
+      await inflightSep;
+      if (sepError) throw sepError;
 
       if (pendingFrames > 0) {
         const remaining = takeFrontFrames(pendingFrames);
@@ -1572,6 +1604,7 @@ export async function streamSeparateAndRemux(
                   : "MRX-DnR (INT8)",
       };
     } catch (innerErr) {
+      await inflightSep.catch(() => {});
       await flushWrites().catch(() => {});
       if (innerErr instanceof Error && innerErr.message === "Cancelled") {
         await ckptWriter?.abort();

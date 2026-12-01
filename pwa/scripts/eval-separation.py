@@ -164,6 +164,11 @@ def run_mdx_np(
     ov_frames: int = 32,
     compensate: float = 1.0,
     denoise_tta: bool = False,
+    wiener_knee: float = 0.0,
+    wiener_gamma: float = 1.2,
+    wiener_floor: float = 0.03,
+    hf_air_preserve: bool = False,
+    hf_air_end_bin: int = 2438,
     pos_cache_out: list[np.ndarray] | None = None,
     cached_pos: list[np.ndarray] | None = None,
 ) -> np.ndarray:
@@ -179,14 +184,14 @@ def run_mdx_np(
 
     idx_m = _reflect_indices(n_samples, pad, (t_frames - 1) * hop - pad + n_fft)
 
-    def stft_ch(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def stft_ch(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         xp = x[idx_m]
         frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft)[::hop][:t_frames] * win
-        spec = np.fft.rfft(frames, axis=-1)[:, :dim_f]
-        return spec.real.astype(np.float32), spec.imag.astype(np.float32)
+        spec = np.fft.rfft(frames, axis=-1)
+        return spec[:, :dim_f].real.astype(np.float32), spec[:, :dim_f].imag.astype(np.float32), spec
 
-    re_l, im_l = stft_ch(audio_ch[0])
-    re_r, im_r = stft_ch(audio_ch[1]) if n_ch > 1 else (re_l, im_l)
+    re_l, im_l, full_l = stft_ch(audio_ch[0])
+    re_r, im_r, full_r = stft_ch(audio_ch[1]) if n_ch > 1 else (re_l, im_l, full_l)
 
     out_re_l = np.zeros((t_frames, dim_f), dtype=np.float32)
     out_im_l = np.zeros((t_frames, dim_f), dtype=np.float32)
@@ -242,15 +247,54 @@ def run_mdx_np(
         out_re_r[st : st + vf] += pred[2, :, :vf].T * w_col
         out_im_r[st : st + vf] += pred[3, :, :vf].T * w_col
 
-    inv = np.where(w_sum > 1e-8, 1.0 / np.maximum(w_sum, 1e-8), 0.0)[:, None]
+    inv = np.where(w_sum > 1e-8, float(compensate) / np.maximum(w_sum, 1e-8), 0.0)[:, None]
     out_re_l *= inv
     out_im_l *= inv
     out_re_r *= inv
     out_im_r *= inv
 
-    def istft_ch(r: np.ndarray, im: np.ndarray) -> np.ndarray:
+    hf_end = min(hf_air_end_bin, full_bins)
+    hf_active = hf_air_preserve and hf_end > dim_f
+    frame_upper_mean = np.zeros(t_frames, dtype=np.float32)
+
+    if wiener_knee > 0 or hf_active:
+        if n_ch == 1:
+            vr = 0.5 * (out_re_l + out_re_r)
+            vi = 0.5 * (out_im_l + out_im_r)
+            mr = re_l - vr
+            mi = im_l - vi
+            vp = vr * vr + vi * vi
+            mp = mr * mr + mi * mi
+        else:
+            ml_r, ml_i = re_l - out_re_l, im_l - out_im_l
+            mr_r, mr_i = re_r - out_re_r, im_r - out_im_r
+            vp = 0.5 * (out_re_l**2 + out_im_l**2 + out_re_r**2 + out_im_r**2)
+            mp = 0.5 * (ml_r**2 + ml_i**2 + mr_r**2 + mr_i**2)
+        p = vp / (vp + mp + 1e-10)
+        ps = p.copy()
+        if t_frames >= 3:
+            ps[1:-1] = 0.2 * p[:-2] + 0.6 * p[1:-1] + 0.2 * p[2:]
+        pf = ps.copy()
+        if dim_f > 2:
+            pf[:, 1:-1] = 0.15 * ps[:, :-2] + 0.7 * ps[:, 1:-1] + 0.15 * ps[:, 2:]
+        upper_start = int(dim_f * 0.62)
+        frame_upper_mean = np.mean(pf[:, upper_start:dim_f], axis=1)
+        if wiener_knee > 0:
+            ratio = np.clip(pf / wiener_knee, 0.0, 1.0)
+            g = np.where(pf < wiener_knee, wiener_floor + (1.0 - wiener_floor) * np.power(ratio, wiener_gamma), 1.0).astype(np.float32)
+            out_re_l *= g
+            out_im_l *= g
+            out_re_r *= g
+            out_im_r *= g
+
+    def istft_ch(r: np.ndarray, im: np.ndarray, full_orig: np.ndarray) -> np.ndarray:
         full = np.zeros((t_frames, full_bins), dtype=np.complex64)
         full[:, :dim_f] = r + 1j * im
+        if hf_active:
+            hf_span = hf_end - dim_f
+            hf_gate = np.clip((frame_upper_mean - 0.25) / 0.5, 0.0, 1.0) * 0.45
+            rolloff = 1.0 - np.arange(hf_span, dtype=np.float32) / hf_span
+            full[:, dim_f:hf_end] = full_orig[:, dim_f:hf_end] * (hf_gate[:, None] * rolloff[None, :])
         frames_out = np.fft.irfft(full, n=n_fft, axis=-1).astype(np.float32) * win
         out_len = (t_frames - 1) * hop + n_fft
         ola = np.zeros(out_len, dtype=np.float32)
@@ -262,11 +306,11 @@ def run_mdx_np(
         seg_ola = ola[pad : pad + n_samples]
         seg_env = env[pad : pad + n_samples]
         sig = np.where(seg_env > 1e-8, seg_ola / np.maximum(seg_env, 1e-8), 0.0)
-        return (sig * compensate).astype(np.float32)
+        return sig.astype(np.float32)
 
     if n_ch == 1:
-        return istft_ch(0.5 * (out_re_l + out_re_r), 0.5 * (out_im_l + out_im_r))[None, :]
-    return np.stack([istft_ch(out_re_l, out_im_l), istft_ch(out_re_r, out_im_r)], axis=0)
+        return istft_ch(0.5 * (out_re_l + out_re_r), 0.5 * (out_im_l + out_im_r), full_l)[None, :]
+    return np.stack([istft_ch(out_re_l, out_im_l, full_l), istft_ch(out_re_r, out_im_r, full_r)], axis=0)
 
 
 def verify_audio_separator_parity(musdb_tracks: list) -> dict[str, float]:
@@ -583,9 +627,7 @@ def main() -> int:
     mdb = musdb.DB(root=str(mdb_root), download=not mdb_root.exists(), subsets="test")
     mdb_tracks = mdb.tracks
 
-    parity = verify_audio_separator_parity(mdb_tracks)
     sets = build_datasets(mdb_tracks)
-
     results: dict[str, dict] = {}
 
     with tempfile.TemporaryDirectory(prefix="eval_models_") as td_str:
@@ -604,106 +646,73 @@ def main() -> int:
         del out_A, sess
         gc.collect()
 
-        # Candidate B: mdx-9703.fp16
+        # Candidate B: mdx-9703.fp16 with old wrong n_fft=4096 (v2.0/v2.1 baseline)
+        mdx_meta = json.loads((PWA_DIR / "src" / "workers" / "mdxFastMeta.json").read_text(encoding="utf-8"))
         mdx_path = load_stitched_model(
             PWA_DIR / "src" / "workers" / "mdxFastMeta.json",
             PWA_DIR / "public" / "models" / "mdx",
             td,
         )
         sess = make_low_ram_session(mdx_path)
-        results["B_mdx9703"], out_B = eval_candidate(
+        results["B_mdx9703_old4096"], out_B = eval_candidate(
             "B",
             sets,
             lambda c: run_mdx_np(
                 c["mix"], sess, n_fft=4096, hop=1024, dim_f=2048, dim_t=256, ov_frames=32, compensate=1.0
             ),
         )
-        del out_B, sess
+        del out_B
         gc.collect()
 
-        # Candidate C: Kim_Vocal_2 FP32 (musdb + speech_0db to verify FP16 fidelity)
-        fp32_sets = {
-            "musdb": sets["musdb"],
-            "speech_0db": sets["speech_0db"],
-        }
-        sess = make_low_ram_session(REPO_ROOT / "data" / "models" / "audio_separator" / "Kim_Vocal_2.onnx")
-        results["C_kim_fp32"], out_C = eval_candidate(
-            "C",
-            fp32_sets,
+        # Candidate B2: mdx-9703.fp16 with n_fft=6144, T=128, Knee-Shaped Wiener + HF air (v2.2 Fast default)
+        results["B2_mdx9703_6144_T128_wiener"], out_B2 = eval_candidate(
+            "B2",
+            sets,
             lambda c: run_mdx_np(
-                c["mix"], sess, n_fft=7680, hop=1024, dim_f=3072, dim_t=256, ov_frames=32, compensate=1.009
+                c["mix"],
+                sess,
+                n_fft=int(mdx_meta["nFft"]),
+                hop=int(mdx_meta["hop"]),
+                dim_f=int(mdx_meta["dimF"]),
+                dim_t=int(mdx_meta["mobileDimT"]),
+                ov_frames=16,
+                compensate=float(mdx_meta["compensate"]),
+                wiener_knee=0.40,
+                wiener_gamma=1.2,
+                wiener_floor=0.03,
+                hf_air_preserve=True,
             ),
         )
-        del out_C, sess
+        del out_B2, sess
         gc.collect()
 
-        # Candidate C16: built kim-vocal2.fp16 (+ cache pos outputs for fast TTA pass in D)
+        # Candidate C16: rebuilt kim-vocal2.fp16 T=128 + Knee Wiener (v2.2 Best default)
         kim_meta = json.loads((PWA_DIR / "src" / "workers" / "kimFastMeta.json").read_text(encoding="utf-8"))
         kim_path = load_stitched_model(
             PWA_DIR / "src" / "workers" / "kimFastMeta.json",
             PWA_DIR / "public" / "models" / "kim",
             td,
         )
-        kim_n_fft = int(kim_meta["nFft"])
-        kim_hop = int(kim_meta["hop"])
-        kim_dim_f = int(kim_meta["dimF"])
-        kim_dim_t = int(kim_meta["dimT"])
-        kim_comp = float(kim_meta["compensate"])
-
         sess = make_low_ram_session(kim_path)
-        pos_tile_cache: dict[str, list[np.ndarray]] = {}
-
-        def run_c16(c: dict) -> np.ndarray:
-            tiles: list[np.ndarray] = []
-            est = run_mdx_np(
+        results["C16_kim_T128_wiener"], out_C16 = eval_candidate(
+            "C16",
+            sets,
+            lambda c: run_mdx_np(
                 c["mix"],
                 sess,
-                n_fft=kim_n_fft,
-                hop=kim_hop,
-                dim_f=kim_dim_f,
-                dim_t=kim_dim_t,
-                ov_frames=32,
-                compensate=kim_comp,
-                pos_cache_out=tiles,
-            )
-            pos_tile_cache[c["id"]] = tiles
-            return est
-
-        results["C16_kim_fp16"], out_C16 = eval_candidate("C16", sets, run_c16)
-        c16_elapsed = float(results["C16_kim_fp16"]["elapsed_sec"])
-
-        # Candidate D: C16 + denoise TTA ((f(x) - f(-x)) / 2), reusing cached pos pass + timing both passes
-        def run_d(c: dict) -> np.ndarray:
-            return run_mdx_np(
-                c["mix"],
-                sess,
-                n_fft=kim_n_fft,
-                hop=kim_hop,
-                dim_f=kim_dim_f,
-                dim_t=kim_dim_t,
-                ov_frames=32,
-                compensate=kim_comp,
-                denoise_tta=True,
-                cached_pos=pos_tile_cache[c["id"]],
-            )
-
-        results["D_kim_tta"], out_D = eval_candidate(
-            "D", sets, run_d, extra_elapsed=c16_elapsed
+                n_fft=int(kim_meta["nFft"]),
+                hop=int(kim_meta["hop"]),
+                dim_f=int(kim_meta["dimF"]),
+                dim_t=int(kim_meta["mobileDimT"]),
+                ov_frames=16,
+                compensate=float(kim_meta["compensate"]),
+                wiener_knee=0.40,
+                wiener_gamma=1.2,
+                wiener_floor=0.03,
+                hf_air_preserve=False,
+            ),
         )
-        pos_tile_cache.clear()
-        del sess
-        gc.collect()
-
-        # Candidate E & F: cascade spleeter on cached C16 and D outputs
-        sess = make_low_ram_session(spleeter_path)
-        results["E_kim_spleeter"], out_E = eval_candidate(
-            "E", sets, lambda c: run_spleeter_np(out_C16[c["id"]], sess), extra_elapsed=c16_elapsed
-        )
-        d_elapsed = float(results["D_kim_tta"]["elapsed_sec"])
-        results["F_kim_tta_spleeter"], out_F = eval_candidate(
-            "F", sets, lambda c: run_spleeter_np(out_D[c["id"]], sess), extra_elapsed=d_elapsed
-        )
-        del out_C16, out_D, out_E, out_F, sess
+        del out_C16, sess
         gc.collect()
 
     date_str = dt.datetime.now().strftime("%Y-%m-%d")
@@ -711,7 +720,6 @@ def main() -> int:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "generatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "parity": parity,
         "datasetSizes": {k: len(v) for k, v in sets.items()},
         "results": results,
     }

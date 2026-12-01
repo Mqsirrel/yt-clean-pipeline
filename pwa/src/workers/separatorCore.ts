@@ -9,7 +9,7 @@ import mdxFastMeta from "./mdxFastMeta.json";
 import mrxDqMeta from "./mrxDqMeta.json";
 import { separateMdxChunk } from "./mdxFastEngine.ts";
 import { separateMrxChunkFused } from "./mrxFastEngine.ts";
-import { createOrtSession, type OrtSession } from "./ortSession.ts";
+import { createOrtSession, type OrtSession, type WebGpuSessionOptions } from "./ortSession.ts";
 import { separateSpleeterChunk } from "./spleeterFastEngine.ts";
 import spleeterFastMeta from "./spleeterFastMeta.json";
 
@@ -87,6 +87,7 @@ export interface SeparatorCoreDeps {
       threads?: number;
       wasmPaths?: string | Record<string, string>;
       sessionOptions?: Record<string, unknown>;
+      webgpuOptions?: WebGpuSessionOptions;
       logLevel?: "verbose" | "info" | "warning" | "error" | "fatal";
     }
   ) => Promise<OrtSession>;
@@ -656,8 +657,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
       const sessionOptions = {
         enableCpuMemArena: false,
-        enableMemPattern: false,
-        // Compact native weights (spleeter-wiener, mdx-9703, mrx-dq) benefit cleanly from
+        enableMemPattern:
+          device === "webgpu" && (variant === "mdx-9703" || variant === "kim-vocal2"),
+        // Compact native weights (spleeter-wiener, mdx-9703, kim-vocal2, mrx-dq) benefit cleanly from
         // full ONNX graph optimizations; legacy/tiger keep "disabled" to prevent ConstantFolding
         // expanding INT8 weights to Float32 (+485 MB spike).
         graphOptimizationLevel:
@@ -668,6 +670,12 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             ? "all"
             : "disabled",
       };
+      const webgpuOptions: WebGpuSessionOptions | undefined =
+        device === "webgpu"
+          ? variant === "spleeter-wiener"
+            ? { preferredLayout: "NHWC", validationMode: "disabled" }
+            : { validationMode: "disabled" }
+          : undefined;
 
       let real: OrtSession;
       try {
@@ -675,6 +683,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           backend: device,
           threads: desiredThreads,
           sessionOptions,
+          webgpuOptions,
           wasmPaths,
         });
       } catch (firstErr) {
@@ -769,22 +778,25 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         params.forceSingleThread,
         params.onStage
       );
-      let clean = await separateMdxChunk(
-        params.sliceData,
-        params.model === "kim"
-          ? {
-              session,
-              config: {
-                nFft: kimFastMeta.nFft,
-                hop: kimFastMeta.hop,
-                dimF: kimFastMeta.dimF,
-                dimT: kimFastMeta.dimT,
-                compensate: kimFastMeta.compensate,
-                denoiseTta: Boolean(params.denoiseTta),
-              },
-            }
-          : { session, denoiseTta: Boolean(params.denoiseTta) }
-      );
+      const meta = params.model === "kim" ? kimFastMeta : mdxFastMeta;
+      const tileDimT = params.lowRam ? meta.mobileDimT : meta.dimT;
+      const tileOverlap = params.lowRam ? 16 : 32;
+      let clean = await separateMdxChunk(params.sliceData, {
+        session,
+        config: {
+          nFft: meta.nFft,
+          hop: meta.hop,
+          dimF: meta.dimF,
+          dimT: tileDimT,
+          tileOverlapFrames: tileOverlap,
+          compensate: meta.compensate,
+          denoiseTta: Boolean(params.denoiseTta),
+          wienerKnee: 0.4,
+          wienerGamma: 1.2,
+          wienerFloor: 0.03,
+          hfAirPreserve: params.model === "mdx",
+        },
+      });
       if (params.model === "kim" && params.cascadeSpleeter) {
         try {
           const spleeterSession = await getOrCreateRealSession(
@@ -986,7 +998,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         return;
       }
 
-      if (msg.type === "separate_chunk") {
+      if (msg.type === "separate_chunk" || msg.type === "separate") {
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
         const forceSingleThread = Boolean(msg.forceSingleThread);
         const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
@@ -998,27 +1010,61 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           post({ type: "stage", id: msg.id, ...info });
         };
 
-        let finalChannels: Float32Array[];
-        try {
-          finalChannels = await runChunkCore({
-            sliceData: msg.channelData,
-            sampleRate: msg.sampleRate,
-            model: activeModel,
-            device: backendUsed,
-            preset: msg.preset,
-            sfxGain: msg.sfxGain,
-            loudnorm: msg.loudnorm,
-            postCleanup: msg.postCleanup ?? true,
-            denoiseTta: Boolean(msg.denoiseTta),
-            cascadeSpleeter: activeModel === "kim" && Boolean(msg.cascadeSpleeter),
-            lowRam: effectiveLowRam,
-            forceSingleThread,
-            baseUrl: msg.baseUrl,
-            onStage: reportStage,
-          });
-        } catch (err) {
-          if (backendUsed === "webgpu") {
+        const runWithFallback = async (params: {
+          sliceData: Float32Array[];
+          applyLoudnorm: boolean;
+          postCleanup: boolean;
+          onChunkProgress?: (chunk: number, totalChunks: number) => void;
+          onBeforeRetry?: () => void;
+        }): Promise<Float32Array[]> => {
+          const invoke = (model: OfflineModelId, device: "webgpu" | "wasm", allowCascade: boolean) =>
+            runChunkCore({
+              sliceData: params.sliceData,
+              sampleRate: msg.sampleRate,
+              model,
+              device,
+              preset: msg.preset,
+              sfxGain: msg.sfxGain,
+              loudnorm: params.applyLoudnorm,
+              postCleanup: params.postCleanup,
+              denoiseTta: Boolean(msg.denoiseTta),
+              cascadeSpleeter: allowCascade && model === "kim" && Boolean(msg.cascadeSpleeter),
+              lowRam: effectiveLowRam,
+              forceSingleThread,
+              baseUrl: msg.baseUrl,
+              onStage: reportStage,
+              onChunkProgress: params.onChunkProgress,
+            });
+
+          try {
+            return await invoke(activeModel, backendUsed, true);
+          } catch (err) {
+            if (backendUsed !== "webgpu") {
+              throw err;
+            }
+            let lastErr: unknown = err;
             webgpuFailedModels.add(activeModel);
+
+            // Try fast MDX on WebGPU before dropping all the way to WASM when Kim WebGPU fails.
+            if (activeModel === "kim" && !webgpuFailedModels.has("mdx")) {
+              reportStage({
+                stage: "fallback",
+                backend: "webgpu",
+                threads: 1,
+                fallbackFrom: "kim:webgpu",
+                fallbackTo: "mdx:webgpu",
+                reason: lastErr instanceof Error ? lastErr.message : String(lastErr),
+              });
+              activeModel = "mdx";
+              params.onBeforeRetry?.();
+              try {
+                return await invoke("mdx", "webgpu", false);
+              } catch (mdxErr) {
+                webgpuFailedModels.add("mdx");
+                lastErr = mdxErr;
+              }
+            }
+
             const nextModel: OfflineModelId =
               activeModel === "mdx" || activeModel === "kim" ? "spleeter" : activeModel;
             backendUsed = "wasm";
@@ -1033,58 +1079,36 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               ),
               fallbackFrom: `${activeModel}:webgpu`,
               fallbackTo: `${nextModel}:wasm`,
-              reason: err instanceof Error ? err.message : String(err),
+              reason: lastErr instanceof Error ? lastErr.message : String(lastErr),
             });
             activeModel = nextModel;
-            finalChannels = await runChunkCore({
-              sliceData: msg.channelData,
-              sampleRate: msg.sampleRate,
-              model: activeModel,
-              device: "wasm",
-              preset: msg.preset,
-              sfxGain: msg.sfxGain,
-              loudnorm: msg.loudnorm,
-              postCleanup: msg.postCleanup ?? true,
-              denoiseTta: Boolean(msg.denoiseTta),
-              cascadeSpleeter: false,
-              lowRam: effectiveLowRam,
-              forceSingleThread,
-              baseUrl: msg.baseUrl,
-              onStage: reportStage,
-            });
-          } else {
-            throw err;
+            params.onBeforeRetry?.();
+            return await invoke(activeModel, "wasm", false);
           }
-        }
-
-        const transfers = finalChannels.map((c) => c.buffer);
-        post(
-          {
-            type: "chunk_done",
-            id: msg.id,
-            channelData: finalChannels,
-            sampleRate: msg.sampleRate,
-            backendUsed,
-          },
-          transfers
-        );
-        return;
-      }
-
-      if (msg.type === "separate") {
-        const t0 = performance.now();
-        const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
-        const forceSingleThread = Boolean(msg.forceSingleThread);
-        const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
-        const isGpuConvOnly = msg.model === "mdx" || msg.model === "kim";
-        let activeModel: OfflineModelId =
-          isGpuConvOnly && !useWebGpu ? "spleeter" : msg.model;
-        let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
-        const reportStage = (info: StageEventInfo) => {
-          post({ type: "stage", id: msg.id, ...info });
         };
 
-        const separateWindowWithFallback = async (
+        if (msg.type === "separate_chunk") {
+          const finalChannels = await runWithFallback({
+            sliceData: msg.channelData,
+            applyLoudnorm: msg.loudnorm,
+            postCleanup: msg.postCleanup ?? true,
+          });
+          const transfers = finalChannels.map((c) => c.buffer);
+          post(
+            {
+              type: "chunk_done",
+              id: msg.id,
+              channelData: finalChannels,
+              sampleRate: msg.sampleRate,
+              backendUsed,
+            },
+            transfers
+          );
+          return;
+        }
+
+        const t0 = performance.now();
+        const separateWindowWithFallback = (
           sliceData: Float32Array[],
           winIndex: number,
           totalWindows: number,
@@ -1092,81 +1116,29 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         ) => {
           const basePct = 22 + (winIndex / totalWindows) * 64;
           const winSpan = 64 / totalWindows;
-          const reportChunk = (chunk: number, totalChunks: number) => {
-            const frac = (chunk - 0.5) / Math.max(1, totalChunks);
-            const pct = Math.min(86, Math.round(basePct + frac * winSpan));
-            post({
-              type: "progress",
-              id: msg.id,
-              pct,
-              detail: "Removing music…",
-            });
-          };
-
-          try {
-            return await runChunkCore({
-              sliceData,
-              sampleRate: msg.sampleRate,
-              model: activeModel,
-              device: backendUsed,
-              preset: msg.preset,
-              sfxGain: msg.sfxGain,
-              loudnorm: applyLoudnorm,
-              postCleanup: true,
-              denoiseTta: Boolean(msg.denoiseTta),
-              cascadeSpleeter: activeModel === "kim" && Boolean(msg.cascadeSpleeter),
-              lowRam: effectiveLowRam,
-              forceSingleThread,
-              baseUrl: msg.baseUrl,
-              onStage: reportStage,
-              onChunkProgress: reportChunk,
-            });
-          } catch (err) {
-            if (backendUsed === "webgpu") {
-              webgpuFailedModels.add(activeModel);
-              const nextModel: OfflineModelId =
-                activeModel === "mdx" || activeModel === "kim" ? "spleeter" : activeModel;
-              backendUsed = "wasm";
-              reportStage({
-                stage: "fallback",
-                backend: "wasm",
-                threads: resolveSafeWasmThreads(
-                  isCrossOriginIsolated(),
-                  getHardwareConcurrency(),
-                  effectiveLowRam,
-                  forceSingleThread
-                ),
-                fallbackFrom: `${activeModel}:webgpu`,
-                fallbackTo: `${nextModel}:wasm`,
-                reason: err instanceof Error ? err.message : String(err),
+          return runWithFallback({
+            sliceData,
+            applyLoudnorm,
+            postCleanup: true,
+            onChunkProgress: (chunk, totalChunks) => {
+              const frac = (chunk - 0.5) / Math.max(1, totalChunks);
+              const pct = Math.min(86, Math.round(basePct + frac * winSpan));
+              post({
+                type: "progress",
+                id: msg.id,
+                pct,
+                detail: "Removing music…",
               });
-              activeModel = nextModel;
+            },
+            onBeforeRetry: () => {
               post({
                 type: "progress",
                 id: msg.id,
                 pct: Math.round(basePct),
                 detail: "Removing music…",
               });
-              return await runChunkCore({
-                sliceData,
-                sampleRate: msg.sampleRate,
-                model: activeModel,
-                device: "wasm",
-                preset: msg.preset,
-                sfxGain: msg.sfxGain,
-                loudnorm: applyLoudnorm,
-                postCleanup: true,
-                denoiseTta: Boolean(msg.denoiseTta),
-                cascadeSpleeter: false,
-                lowRam: effectiveLowRam,
-                forceSingleThread,
-                baseUrl: msg.baseUrl,
-                onStage: reportStage,
-                onChunkProgress: reportChunk,
-              });
-            }
-            throw err;
-          }
+            },
+          });
         };
 
         try {
@@ -1175,12 +1147,19 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           const winSec =
             activeModel === "spleeter" || activeModel === "tiger"
               ? 11.88
-              : activeModel === "kim"
-                ? 11.12
-                : activeModel === "mdx"
-                  ? 5.94
-                  : WINDOW_SEC;
-          const ovSec = activeModel === "tiger" ? 1.0 : OVERLAP_SEC;
+              : activeModel === "mdx" || activeModel === "kim"
+                ? effectiveLowRam
+                  ? 2.97
+                  : 5.94
+                : WINDOW_SEC;
+          const ovSec =
+            activeModel === "tiger"
+              ? 1.0
+              : activeModel === "mdx" || activeModel === "kim"
+                ? effectiveLowRam
+                  ? 0.25
+                  : 0.4
+                : OVERLAP_SEC;
           const windowFrames = Math.round(winSec * msg.sampleRate);
           const overlapFrames = Math.round(ovSec * msg.sampleRate);
 

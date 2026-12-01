@@ -1,6 +1,12 @@
 {
   "file": "mdx-9703.fp16.onnx",
-  "sha256": "b741e59b94bfa1df3feb0943d5e841cf5e748262f555260f1898ccfc4ab3afd8",
-  "sizeBytes": 14863702,
-  "parts": 1
+  "sha256": "62268a094851fb446fd5dca5a7e0960ab7159f0b509bafd189d5bbfc24b69c98",
+  "sizeBytes": 14858493,
+  "parts": 1,
+  "nFft": 6144,
+  "hop": 1024,
+  "dimF": 2048,
+  "dimT": 256,
+  "mobileDimT": 128,
+  "compensate": 1.035
 }

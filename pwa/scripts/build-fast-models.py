@@ -273,7 +273,7 @@ def build_spleeter_wiener(pwa_dir: Path, cache_dir: Path) -> None:
 
 
 def fold_single_consumer_bn_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
-    """Safely fold Conv -> BatchNormalization ONLY when the Conv output has exactly 1 consumer."""
+    """Safely fold Conv/ConvTranspose -> BatchNormalization ONLY when the Conv output has 1 consumer."""
     m = onnx.ModelProto()
     m.CopyFrom(model)
     consumer_count: Counter[str] = Counter()
@@ -296,16 +296,21 @@ def fold_single_consumer_bn_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
         if n.op_type != "BatchNormalization":
             continue
         conv = node_by_out.get(n.input[0])
-        if not conv or conv.op_type != "Conv" or consumer_count[n.input[0]] != 1:
+        if not conv or conv.op_type not in ("Conv", "ConvTranspose") or consumer_count[n.input[0]] != 1:
             continue
+        if conv.op_type == "ConvTranspose":
+            group = next((a.i for a in conv.attribute if a.name == "group"), 1)
+            if group != 1:
+                continue
         w_name = conv.input[1]
         if w_name not in inits or any(k not in inits for k in n.input[1:5]):
             continue
         w = inits[w_name].astype(np.float64)
+        c_out = w.shape[0] if conv.op_type == "Conv" else w.shape[1]
         b = (
             inits[conv.input[2]].astype(np.float64)
             if len(conv.input) >= 3 and conv.input[2] in inits
-            else np.zeros(w.shape[0], dtype=np.float64)
+            else np.zeros(c_out, dtype=np.float64)
         )
         gamma = inits[n.input[1]].astype(np.float64)
         beta = inits[n.input[2]].astype(np.float64)
@@ -314,7 +319,8 @@ def fold_single_consumer_bn_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
         eps = next((a.f for a in n.attribute if a.name == "epsilon"), 1e-5)
 
         scale = gamma / np.sqrt(var + eps)
-        new_w = (w * scale.reshape(-1, 1, 1, 1)).astype(np.float32)
+        w_shape = (-1, 1, 1, 1) if conv.op_type == "Conv" else (1, -1, 1, 1)
+        new_w = (w * scale.reshape(w_shape)).astype(np.float32)
         new_b = (beta + (b - mean) * scale).astype(np.float32)
         inits[w_name] = new_w
         if len(conv.input) >= 3 and conv.input[2] in inits:
@@ -346,6 +352,22 @@ def fold_single_consumer_bn_fp32(model: onnx.ModelProto) -> onnx.ModelProto:
     for name, arr in inits.items():
         if name in used_inputs:
             m.graph.initializer.append(numpy_helper.from_array(arr, name=name))
+    return m
+
+
+def make_dynamic_time_axis(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Replace static T=256 on input/output axis 3 with symbolic 'T' and clear stale value_info."""
+    m = onnx.ModelProto()
+    m.CopyFrom(model)
+    for tensor in list(m.graph.input) + list(m.graph.output):
+        dims = tensor.type.tensor_type.shape.dim
+        if len(dims) >= 1 and not dims[0].dim_param:
+            dims[0].ClearField("dim_value")
+            dims[0].dim_param = "batch_size"
+        if len(dims) >= 4:
+            dims[3].ClearField("dim_value")
+            dims[3].dim_param = "T"
+    del m.graph.value_info[:]
     return m
 
 
@@ -414,7 +436,7 @@ def convert_internal_fp32_to_fp16(model: onnx.ModelProto) -> onnx.ModelProto:
 def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
     src_path = ensure_cached(MDX_URL, cache_dir / "UVR_MDXNET_1_9703.onnx")
     orig_model = onnx.load(str(src_path))
-    folded = fold_single_consumer_bn_fp32(orig_model)
+    folded = make_dynamic_time_axis(fold_single_consumer_bn_fp32(orig_model))
 
     with tempfile.TemporaryDirectory(prefix="mdx_build_") as td_str:
         td = Path(td_str)
@@ -423,10 +445,12 @@ def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
 
         rng = np.random.default_rng(2026)
         x = rng.standard_normal((1, 4, 2048, 256)).astype(np.float32) * 0.2
+        x128 = rng.standard_normal((1, 4, 2048, 128)).astype(np.float32) * 0.2
         s_orig = ort.InferenceSession(str(src_path), providers=["CPUExecutionProvider"])
         s_fold = ort.InferenceSession(str(folded_path), providers=["CPUExecutionProvider"])
         y_orig = s_orig.run(None, {"input": x})[0]
         y_fold = s_fold.run(None, {"input": x})[0]
+        y_fold128 = s_fold.run(None, {"input": x128})[0]
         fold_snr = snr_db(y_orig, y_fold)
         if fold_snr < 80.0:
             raise RuntimeError(f"MDX BN-folding SNR {fold_snr:.2f} dB < 80.0 dB")
@@ -440,9 +464,11 @@ def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
 
         s16 = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
         y16 = s16.run(None, {"input": x})[0]
+        y16_128 = s16.run(None, {"input": x128})[0]
         fp16_snr = snr_db(y_orig, y16)
-        if fp16_snr < 40.0:
-            raise RuntimeError(f"MDX FP16 SNR {fp16_snr:.2f} dB < 40.0 dB")
+        fp16_snr_128 = snr_db(y_fold128, y16_128)
+        if fp16_snr < 40.0 or fp16_snr_128 < 40.0:
+            raise RuntimeError(f"MDX FP16 SNR too low: T256={fp16_snr:.2f} dB, T128={fp16_snr_128:.2f} dB")
 
         raw = out_path.read_bytes()
         size_bytes = len(raw)
@@ -458,6 +484,12 @@ def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
                     "sha256": digest,
                     "sizeBytes": size_bytes,
                     "parts": 1,
+                    "nFft": 6144,
+                    "hop": 1024,
+                    "dimF": 2048,
+                    "dimT": 256,
+                    "mobileDimT": 128,
+                    "compensate": 1.035,
                 },
                 indent=2,
             )
@@ -466,7 +498,7 @@ def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
         )
         print(
             f"[build-fast-models] mdx-9703.fp16.onnx OK: "
-            f"{size_bytes/1048576:.2f} MB, fold_SNR={fold_snr:.2f} dB, FP16_SNR={fp16_snr:.2f} dB, nodes={len(m16.graph.node)}"
+            f"{size_bytes/1048576:.2f} MB, fold_SNR={fold_snr:.2f} dB, FP16_SNR(256/128)={fp16_snr:.2f}/{fp16_snr_128:.2f} dB, nodes={len(m16.graph.node)}"
         )
 
 
