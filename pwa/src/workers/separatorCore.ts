@@ -4,17 +4,29 @@ import separate, {
   type Session as SeparateSession,
 } from "@audio/neural-separate";
 import { crossfadeWindowInto, mixAndNormalizeStems } from "../lib/audioMath.ts";
+import mdxFastMeta from "./mdxFastMeta.json";
 import mrxDqMeta from "./mrxDqMeta.json";
+import { separateMdxChunk } from "./mdxFastEngine.ts";
 import { separateMrxChunkFused } from "./mrxFastEngine.ts";
 import { createOrtSession, type OrtSession } from "./ortSession.ts";
+import { separateSpleeterChunk } from "./spleeterFastEngine.ts";
+import spleeterFastMeta from "./spleeterFastMeta.json";
 
-export type OfflineModelId = "mrx" | "tiger";
-export type ModelVariant = "mrx-dq" | "mrx-legacy" | "tiger";
+export type OfflineModelId = "spleeter" | "mdx" | "mrx" | "tiger";
+export type ModelVariant =
+  | "spleeter-wiener"
+  | "mdx-9703"
+  | "mrx-dq"
+  | "mrx-legacy"
+  | "tiger";
 
 export interface CacheCheckResult {
+  spleeter?: boolean;
+  mdx?: boolean;
   mrx: boolean;
   tiger: boolean;
   webgpu: boolean;
+  webgpuF16?: boolean;
 }
 
 export interface StageEventInfo {
@@ -118,6 +130,9 @@ export function defaultIsLowRamDevice(): boolean {
 }
 
 export function getHostedModelUrl(model: OfflineModelId): string {
+  if (model === "spleeter" || model === "mdx") {
+    return getSameOriginModelUrl(model, "https://localhost/");
+  }
   const preset = models[model];
   const rev = REVISIONS[model];
   return `https://huggingface.co/${preset.repo}/resolve/${rev}/${preset.file}`;
@@ -129,8 +144,14 @@ export function getSameOriginFastMrxUrl(baseUrl: string): string {
 }
 
 export function getSameOriginModelUrl(model: OfflineModelId, baseUrl: string): string {
-  const preset = models[model];
   const normalizedBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  if (model === "spleeter") {
+    return `${normalizedBase}models/spleeter/${spleeterFastMeta.file}`;
+  }
+  if (model === "mdx") {
+    return `${normalizedBase}models/mdx/${mdxFastMeta.file}`;
+  }
+  const preset = models[model];
   return `${normalizedBase}models/${model}/${preset.file}`;
 }
 
@@ -145,25 +166,36 @@ async function defaultComputeSha256(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function defaultHasWebGpuAdapter(): Promise<boolean> {
+async function defaultDetectWebGpuAdapter(): Promise<{
+  webgpu: boolean;
+  webgpuF16: boolean;
+}> {
   try {
     const nav = globalThis.navigator as Navigator & {
       gpu?: {
         requestAdapter: () => Promise<{
           info?: { isFallbackAdapter?: boolean; architecture?: string };
+          features?: { has?: (feat: string) => boolean };
         } | null>;
       };
     };
-    if (!nav?.gpu) return false;
+    if (!nav?.gpu) return { webgpu: false, webgpuF16: false };
     const adapter = await nav.gpu.requestAdapter();
-    if (!adapter) return false;
+    if (!adapter) return { webgpu: false, webgpuF16: false };
     if (adapter.info?.isFallbackAdapter || adapter.info?.architecture === "swiftshader") {
-      return false;
+      return { webgpu: false, webgpuF16: false };
     }
-    return true;
+    return {
+      webgpu: true,
+      webgpuF16: Boolean(adapter.features?.has?.("shader-f16")),
+    };
   } catch {
-    return false;
+    return { webgpu: false, webgpuF16: false };
   }
+}
+
+async function defaultHasWebGpuAdapter(): Promise<boolean> {
+  return (await defaultDetectWebGpuAdapter()).webgpu;
 }
 
 export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
@@ -180,6 +212,12 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     (async (url: string) =>
       typeof caches !== "undefined" ? caches.match(url) : undefined);
   const hasWebGpu = deps.hasWebGpu ?? defaultHasWebGpuAdapter;
+  const detectWebGpu = async (): Promise<{ webgpu: boolean; webgpuF16: boolean }> => {
+    if (deps.hasWebGpu) {
+      return { webgpu: await deps.hasWebGpu(), webgpuF16: false };
+    }
+    return defaultDetectWebGpuAdapter();
+  };
   const isCrossOriginIsolated =
     deps.isCrossOriginIsolated ?? (() => Boolean(globalThis.crossOriginIsolated));
   const getHardwareConcurrency =
@@ -192,6 +230,23 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         ? new URL("../", self.location.href).href
         : "https://localhost/");
   const computeSha256 = deps.computeSha256 ?? defaultComputeSha256;
+
+  const webgpuFailedModels = new Set<OfflineModelId>();
+
+  async function shouldUseWebGpu(
+    model: OfflineModelId,
+    effectiveLowRam: boolean,
+    forceSingleThread: boolean
+  ): Promise<boolean> {
+    if (webgpuFailedModels.has(model) || forceSingleThread) return false;
+    if (model === "spleeter" || model === "mdx") {
+      return hasWebGpu();
+    }
+    if (model === "tiger") {
+      return !effectiveLowRam && (await hasWebGpu());
+    }
+    return false;
+  }
 
   let activeSession: {
     key: string;
@@ -271,23 +326,29 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
   }
 
   async function checkCacheStatus(): Promise<CacheCheckResult> {
-    const webgpu = await hasWebGpu();
+    const { webgpu, webgpuF16 } = await detectWebGpu();
     const store = await openCache("audio-neural");
     if (!store) {
-      return { mrx: false, tiger: false, webgpu };
+      return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu, webgpuF16 };
     }
     const baseUrl = getDefaultBaseUrl();
-    const [mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
-      store.match(getSameOriginFastMrxUrl(baseUrl)),
-      store.match(getSameOriginModelUrl("mrx", baseUrl)),
-      store.match(getHostedModelUrl("mrx")),
-      store.match(getSameOriginModelUrl("tiger", baseUrl)),
-      store.match(getHostedModelUrl("tiger")),
-    ]);
+    const [spleeterSame, mdxSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
+      await Promise.all([
+        store.match(getSameOriginModelUrl("spleeter", baseUrl)),
+        store.match(getSameOriginModelUrl("mdx", baseUrl)),
+        store.match(getSameOriginFastMrxUrl(baseUrl)),
+        store.match(getSameOriginModelUrl("mrx", baseUrl)),
+        store.match(getHostedModelUrl("mrx")),
+        store.match(getSameOriginModelUrl("tiger", baseUrl)),
+        store.match(getHostedModelUrl("tiger")),
+      ]);
     return {
+      spleeter: Boolean(spleeterSame),
+      mdx: Boolean(mdxSame),
       mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
+      webgpuF16,
     };
   }
 
@@ -384,10 +445,40 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     model: OfflineModelId,
     baseUrl: string
   ): Promise<{ bytes: Uint8Array; variant: ModelVariant; fallbackReason?: string }> {
+    const store = await openCache("audio-neural");
+
+    if (model === "spleeter" || model === "mdx") {
+      const fastMeta = model === "spleeter" ? spleeterFastMeta : mdxFastMeta;
+      const variant: ModelVariant =
+        model === "spleeter" ? "spleeter-wiener" : "mdx-9703";
+      const modelUrl = getSameOriginModelUrl(model, baseUrl);
+      if (store) {
+        const cached = await readCachedVerifiedBytes(store, modelUrl, fastMeta.sha256);
+        if (cached) {
+          return { bytes: cached, variant };
+        }
+      }
+      const res = await fetchFn(modelUrl, { mode: "same-origin" });
+      const ct = res.headers.get("content-type") || "";
+      if (!res.ok || ct.includes("text/html")) {
+        throw new Error(`Failed to download ${model} (${res.status})`);
+      }
+      const bytes = await readResponseToBytes(res);
+      if (fastMeta.sha256) {
+        const actual = await computeSha256(bytes);
+        if (actual !== fastMeta.sha256) {
+          throw new Error(`Model checksum mismatch for ${model}`);
+        }
+      }
+      if (store) {
+        await storeVerifiedBytes(store, modelUrl, bytes, fastMeta.sha256);
+      }
+      return { bytes, variant };
+    }
+
     const expectedSha = models[model].sha256;
     const sameOriginUrl = getSameOriginModelUrl(model, baseUrl);
     const hostedUrl = getHostedModelUrl(model);
-    const store = await openCache("audio-neural");
 
     // Prefer native dynamic-INT8 MRX (mrx-dq.int8.onnx) when available
     let dqReason: string | undefined;
@@ -532,10 +623,13 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       const sessionOptions = {
         enableCpuMemArena: false,
         enableMemPattern: false,
-        // mrx-dq uses native DynamicQuantizeLSTM + MatMulInteger kernels so "all" stays
-        // compact in RAM while fusing MatMulIntegerToFloat; legacy/tiger keep "disabled"
-        // to avoid ConstantFolding expanding INT8 weights to Float32 (+485 MB spike).
-        graphOptimizationLevel: variant === "mrx-dq" ? "all" : "disabled",
+        // Compact native weights (spleeter-wiener, mdx-9703, mrx-dq) benefit cleanly from
+        // full ONNX graph optimizations; legacy/tiger keep "disabled" to prevent ConstantFolding
+        // expanding INT8 weights to Float32 (+485 MB spike).
+        graphOptimizationLevel:
+          variant === "spleeter-wiener" || variant === "mdx-9703" || variant === "mrx-dq"
+            ? "all"
+            : "disabled",
       };
 
       let real: OrtSession;
@@ -598,6 +692,50 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     onStage?: (info: StageEventInfo) => void;
     onChunkProgress?: (chunk: number, totalChunks: number) => void;
   }): Promise<Float32Array[]> {
+    if (params.model === "spleeter") {
+      const session = await getOrCreateRealSession(
+        "spleeter",
+        params.device,
+        params.baseUrl,
+        params.lowRam,
+        params.forceSingleThread,
+        params.onStage
+      );
+      const clean = await separateSpleeterChunk(params.sliceData, {
+        session,
+        hfAirPreserve: true,
+        maskPower: 1.15,
+      });
+      return mixAndNormalizeStems(clean, null, {
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: params.loudnorm,
+        inPlace: true,
+        postCleanup: params.postCleanup,
+        sampleRate: params.sampleRate,
+      });
+    }
+
+    if (params.model === "mdx") {
+      const session = await getOrCreateRealSession(
+        "mdx",
+        params.device,
+        params.baseUrl,
+        params.lowRam,
+        params.forceSingleThread,
+        params.onStage
+      );
+      const clean = await separateMdxChunk(params.sliceData, { session });
+      return mixAndNormalizeStems(clean, null, {
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: params.loudnorm,
+        inPlace: true,
+        postCleanup: params.postCleanup,
+        sampleRate: params.sampleRate,
+      });
+    }
+
     // Fast fused Float32 MRX path with direct ort.Tensor.dispose()
     if (params.model === "mrx" && !customSeparateFn) {
       const session = await getOrCreateRealSession(
@@ -628,7 +766,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     const chunkOpts = params.model === "mrx" ? { chunk: 4, overlap: 0.5 } : {};
     const sepRes = await separateFn(params.sliceData, {
       sampleRate: params.sampleRate,
-      model: params.model,
+      model: params.model as "mrx" | "tiger",
       device: params.device,
       targets,
       ...chunkOpts,
@@ -667,7 +805,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     model: OfflineModelId,
     post: (payload: unknown, transfers?: Transferable[]) => void
   ): Promise<void> {
-    const url = getHostedModelUrl(model);
+    const url =
+      model === "spleeter" || model === "mdx"
+        ? getSameOriginModelUrl(model, getDefaultBaseUrl())
+        : getHostedModelUrl(model);
     const store = await openCache("audio-neural");
     if (store) {
       const hit = await store.match(url);
@@ -679,7 +820,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       }
     }
 
-    const res = await fetchFn(url, { mode: "cors", credentials: "omit" });
+    const fetchOpts: RequestInit =
+      model === "spleeter" || model === "mdx"
+        ? { mode: "same-origin" }
+        : { mode: "cors", credentials: "omit" };
+    const res = await fetchFn(url, fetchOpts);
     if (!res.ok) {
       throw new Error(`Failed to download ${model} (${res.status})`);
     }
@@ -754,7 +899,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       if (msg.type === "separate_chunk") {
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
         const forceSingleThread = Boolean(msg.forceSingleThread);
-        const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
+        const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
+        let activeModel: OfflineModelId =
+          msg.model === "mdx" && !useWebGpu ? "spleeter" : msg.model;
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
@@ -765,7 +912,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           finalChannels = await runChunkCore({
             sliceData: msg.channelData,
             sampleRate: msg.sampleRate,
-            model: msg.model,
+            model: activeModel,
             device: backendUsed,
             preset: msg.preset,
             sfxGain: msg.sfxGain,
@@ -778,6 +925,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
           });
         } catch (err) {
           if (backendUsed === "webgpu") {
+            webgpuFailedModels.add(activeModel);
+            const nextModel: OfflineModelId = activeModel === "mdx" ? "spleeter" : activeModel;
             backendUsed = "wasm";
             reportStage({
               stage: "fallback",
@@ -788,14 +937,15 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                 effectiveLowRam,
                 forceSingleThread
               ),
-              fallbackFrom: "webgpu",
-              fallbackTo: "wasm",
+              fallbackFrom: `${activeModel}:webgpu`,
+              fallbackTo: `${nextModel}:wasm`,
               reason: err instanceof Error ? err.message : String(err),
             });
+            activeModel = nextModel;
             finalChannels = await runChunkCore({
               sliceData: msg.channelData,
               sampleRate: msg.sampleRate,
-              model: msg.model,
+              model: activeModel,
               device: "wasm",
               preset: msg.preset,
               sfxGain: msg.sfxGain,
@@ -829,7 +979,9 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         const t0 = performance.now();
         const effectiveLowRam = Boolean(msg.lowRam ?? defaultIsLowRamDevice());
         const forceSingleThread = Boolean(msg.forceSingleThread);
-        const useWebGpu = !effectiveLowRam && msg.model === "tiger" && (await hasWebGpu());
+        const useWebGpu = await shouldUseWebGpu(msg.model, effectiveLowRam, forceSingleThread);
+        let activeModel: OfflineModelId =
+          msg.model === "mdx" && !useWebGpu ? "spleeter" : msg.model;
         let backendUsed: "webgpu" | "wasm" = useWebGpu ? "webgpu" : "wasm";
         const reportStage = (info: StageEventInfo) => {
           post({ type: "stage", id: msg.id, ...info });
@@ -858,7 +1010,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             return await runChunkCore({
               sliceData,
               sampleRate: msg.sampleRate,
-              model: msg.model,
+              model: activeModel,
               device: backendUsed,
               preset: msg.preset,
               sfxGain: msg.sfxGain,
@@ -872,6 +1024,8 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
             });
           } catch (err) {
             if (backendUsed === "webgpu") {
+              webgpuFailedModels.add(activeModel);
+              const nextModel: OfflineModelId = activeModel === "mdx" ? "spleeter" : activeModel;
               backendUsed = "wasm";
               reportStage({
                 stage: "fallback",
@@ -882,10 +1036,11 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
                   effectiveLowRam,
                   forceSingleThread
                 ),
-                fallbackFrom: "webgpu",
-                fallbackTo: "wasm",
+                fallbackFrom: `${activeModel}:webgpu`,
+                fallbackTo: `${nextModel}:wasm`,
                 reason: err instanceof Error ? err.message : String(err),
               });
+              activeModel = nextModel;
               post({
                 type: "progress",
                 id: msg.id,
@@ -895,7 +1050,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               return await runChunkCore({
                 sliceData,
                 sampleRate: msg.sampleRate,
-                model: msg.model,
+                model: activeModel,
                 device: "wasm",
                 preset: msg.preset,
                 sfxGain: msg.sfxGain,
@@ -915,8 +1070,13 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         try {
           const totalFrames = msg.channelData[0]?.length ?? 0;
           const numChannels = msg.channelData.length;
-          const winSec = msg.model === "tiger" ? 12.0 : WINDOW_SEC;
-          const ovSec = msg.model === "tiger" ? 1.0 : OVERLAP_SEC;
+          const winSec =
+            activeModel === "spleeter" || activeModel === "tiger"
+              ? 11.88
+              : activeModel === "mdx"
+                ? 5.94
+                : WINDOW_SEC;
+          const ovSec = activeModel === "tiger" ? 1.0 : OVERLAP_SEC;
           const windowFrames = Math.round(winSec * msg.sampleRate);
           const overlapFrames = Math.round(ovSec * msg.sampleRate);
 
@@ -981,13 +1141,21 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
 
           const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
           const transfers = finalChannels.map((c) => c.buffer);
+          const modelUsedLabel =
+            activeModel === "spleeter"
+              ? "Spleeter-Wiener (FP16)"
+              : activeModel === "mdx"
+                ? "UVR MDX-Net 9703 (FP16)"
+                : activeModel === "tiger"
+                  ? "TIGER-DnR (INT8)"
+                  : "MRX-DnR (INT8)";
           post(
             {
               type: "done",
               id: msg.id,
               channelData: finalChannels,
               sampleRate: msg.sampleRate,
-              modelUsed: msg.model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
+              modelUsed: modelUsedLabel,
               backendUsed,
               elapsedSec,
             },

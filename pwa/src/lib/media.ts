@@ -56,6 +56,7 @@ export const STREAM_WINDOW_SEC = 4.0;
 export const STREAM_OVERLAP_SEC = 0.4;
 
 const MP4_COPY_AUDIO_CODECS = new Set(["aac", "mp3", "opus", "flac"]);
+export const MAX_CLOUD_AUDIO_UPLOAD_BYTES = 40 * 1024 * 1024;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -465,13 +466,62 @@ export async function extractCompressedAudio(
     formats: ALL_FORMATS,
     source: new BlobSource(file),
   });
-  const target = new BufferTarget();
-  const output = new Output({
-    format: new Mp4OutputFormat({ fastStart: false }),
-    target,
-  });
 
   try {
+    // Fast path: zero-transcode packet-copy audio demux (~0.2-0.5s for multi-minute MP4)
+    try {
+      const audioTrack = await input.getPrimaryAudioTrack();
+      const codec = audioTrack ? await audioTrack.getCodec() : null;
+      if (audioTrack && codec && MP4_COPY_AUDIO_CODECS.has(codec)) {
+        const [aConfig, aLang] = await Promise.all([
+          audioTrack.getDecoderConfig(),
+          audioTrack.getLanguageCode(),
+        ]);
+        const target = new BufferTarget();
+        const output = new Output({
+          format: new Mp4OutputFormat({ fastStart: false }),
+          target,
+        });
+        const audioSource = new EncodedAudioPacketSource(
+          codec as "aac" | "mp3" | "opus" | "flac"
+        );
+        output.addAudioTrack(audioSource, {
+          languageCode: aLang,
+          decoderConfig: aConfig ?? undefined,
+        });
+        await output.start();
+        const sink = new EncodedPacketSink(audioTrack);
+        let first = true;
+        let packets = 0;
+        for await (const pkt of sink.packets()) {
+          await audioSource.add(
+            pkt,
+            first && aConfig ? { decoderConfig: aConfig } : undefined
+          );
+          first = false;
+          packets++;
+        }
+        audioSource.close();
+        await output.finalize();
+        if (packets > 0 && target.buffer && target.buffer.byteLength > 0) {
+          onProgress?.(20, "Audio track ready (zero-copy)");
+          return {
+            audioBlob: new Blob([target.buffer], { type: "audio/mp4" }),
+            filename: "extracted_audio.m4a",
+            hasVideo: true,
+            durationSec: info.durationSec,
+          };
+        }
+      }
+    } catch {
+      // Fall through cleanly to Conversion transcoding path
+    }
+
+    const target = new BufferTarget();
+    const output = new Output({
+      format: new Mp4OutputFormat({ fastStart: false }),
+      target,
+    });
     const conversion = await Conversion.init({
       input,
       output,
@@ -480,12 +530,17 @@ export async function extractCompressedAudio(
       showWarnings: false,
     });
     if (!conversion.isValid) {
-      return {
-        audioBlob: file,
-        filename: file.name,
-        hasVideo: true,
-        durationSec: info.durationSec,
-      };
+      if (file.size <= MAX_CLOUD_AUDIO_UPLOAD_BYTES) {
+        return {
+          audioBlob: file,
+          filename: file.name,
+          hasVideo: true,
+          durationSec: info.durationSec,
+        };
+      }
+      throw new Error(
+        "AUDIO_EXTRACT_UNSUPPORTED: Could not extract compact audio track from this video."
+      );
     }
     conversion.onProgress = (p) => {
       onProgress?.(8 + p * 12, "Extracting audio track locally...");
@@ -495,6 +550,11 @@ export async function extractCompressedAudio(
       throw new Error("Audio extraction produced empty buffer.");
     }
     const audioBlob = new Blob([target.buffer], { type: "audio/mp4" });
+    if (audioBlob.size > MAX_CLOUD_AUDIO_UPLOAD_BYTES) {
+      throw new Error(
+        "AUDIO_EXTRACT_UNSUPPORTED: Extracted audio track exceeds cloud upload size limit."
+      );
+    }
     return {
       audioBlob,
       filename: "extracted_audio.m4a",
@@ -861,13 +921,15 @@ export async function streamSeparateAndRemux(
     const sourceChannels = await audioTrack.getNumberOfChannels();
     const origLang = await audioTrack.getLanguageCode();
     const monoThreshold = model === "mrx" ? FAST_MONO_THRESHOLD_SEC : LONG_MONO_THRESHOLD_SEC;
-    const downmixMono =
-      sourceChannels > 1 && (safeLowRam || info.durationSec > monoThreshold);
+    const isStereoConvModel = model === "spleeter" || model === "mdx";
+    const downmixMono = isStereoConvModel
+      ? sourceChannels > 1 && safeLowRam
+      : sourceChannels > 1 && (safeLowRam || info.durationSec > monoThreshold);
     const outChannels = resumeCheckpoint
       ? Math.max(1, resumeCheckpoint.outChannels)
       : downmixMono
         ? 1
-        : Math.max(1, sourceChannels);
+        : Math.max(1, Math.min(2, sourceChannels));
 
     output = new Output({
       format: new Mp4OutputFormat({ fastStart: false }),
@@ -929,13 +991,17 @@ export async function streamSeparateAndRemux(
     await output.start();
 
     const winCfg =
-      model === "mrx"
-        ? safeLowRam
-          ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
-          : isMobile
-            ? { winSec: 3.0, ovSec: 0.25, yieldMs: 8 }
-            : { winSec: STREAM_WINDOW_SEC, ovSec: 0.35, yieldMs: 5 }
-        : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
+      model === "spleeter"
+        ? { winSec: safeLowRam ? 5.94 : 11.88, ovSec: 0.5, yieldMs: 0 }
+        : model === "mdx"
+          ? { winSec: 5.94, ovSec: 0.5, yieldMs: 0 }
+          : model === "mrx"
+            ? safeLowRam
+              ? { winSec: 2.0, ovSec: 0.25, yieldMs: 20 }
+              : isMobile
+                ? { winSec: 3.0, ovSec: 0.25, yieldMs: 8 }
+                : { winSec: STREAM_WINDOW_SEC, ovSec: 0.35, yieldMs: 5 }
+            : { winSec: 12.0, ovSec: 1.0, yieldMs: 25 };
 
     const forceSingleThread = Boolean(safeLowRam);
     const windowFrames = Math.round(winCfg.winSec * TARGET_SEPARATION_SAMPLE_RATE);
@@ -1141,37 +1207,57 @@ export async function streamSeparateAndRemux(
         });
       }
 
+      // Silence-window fast-skip: windows below -66 dBFS need zero neural inference.
+      let peakAbs = 0;
+      for (let ch = 0; ch < sliceData.length && peakAbs < 0.0005; ch++) {
+        const arr = sliceData[ch];
+        for (let i = 0; i < arr.length; i += 8) {
+          const abs = arr[i] < 0 ? -arr[i] : arr[i];
+          if (abs > peakAbs) {
+            peakAbs = abs;
+            if (peakAbs >= 0.0005) break;
+          }
+        }
+      }
+
       const tChunk0 = performance.now();
-      const sepRes = await offlineClient.separateChunk({
-        channelData: sliceData,
-        sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
-        model,
-        preset,
-        sfxGain,
-        loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
-        postCleanup: true,
-        lowRam: effectiveLowRam,
-        forceSingleThread,
-        onStage: (st) => {
-          if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
-            modelLoadMs += st.loadMs;
-          }
-          logDiag(st.stage, {
-            runId,
-            backend: st.backend,
-            threads: st.threads,
-            loadMs: st.loadMs,
-            modelVariant: st.modelVariant,
-            from: st.fallbackFrom,
-            to: st.fallbackTo,
-            reason: st.reason,
-          });
-          if (st.stage === "model_load_done") {
-            onProgress?.(16, "Removing music…");
-          }
-        },
-        signal,
-      });
+      const sepRes =
+        peakAbs < 0.0005
+          ? {
+              channelData: sliceData.map((arr) => new Float32Array(arr.length)),
+              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+              backendUsed: finalBackendUsed,
+            }
+          : await offlineClient.separateChunk({
+              channelData: sliceData,
+              sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+              model,
+              preset,
+              sfxGain,
+              loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
+              postCleanup: true,
+              lowRam: effectiveLowRam,
+              forceSingleThread,
+              onStage: (st) => {
+                if (st.stage === "model_load_done" && typeof st.loadMs === "number") {
+                  modelLoadMs += st.loadMs;
+                }
+                logDiag(st.stage, {
+                  runId,
+                  backend: st.backend,
+                  threads: st.threads,
+                  loadMs: st.loadMs,
+                  modelVariant: st.modelVariant,
+                  from: st.fallbackFrom,
+                  to: st.fallbackTo,
+                  reason: st.reason,
+                });
+                if (st.stage === "model_load_done") {
+                  onProgress?.(16, "Removing music…");
+                }
+              },
+              signal,
+            });
       chunkCount += 1;
       const rawChunkMs = performance.now() - tChunk0;
       totalChunkMs += rawChunkMs;
@@ -1361,7 +1447,14 @@ export async function streamSeparateAndRemux(
         durationSec: info.durationSec || emittedFrames / TARGET_SEPARATION_SAMPLE_RATE,
         cleanupTemp: lowRamTarget.cleanup,
         backendUsed: finalBackendUsed,
-        modelUsed: model === "tiger" ? "TIGER-DnR (INT8)" : "MRX-DnR (INT8)",
+        modelUsed:
+          model === "spleeter"
+            ? "Spleeter-Wiener (FP16)"
+            : model === "mdx"
+              ? "UVR MDX-Net 9703 (FP16)"
+              : model === "tiger"
+                ? "TIGER-DnR (INT8)"
+                : "MRX-DnR (INT8)",
       };
     } catch (innerErr) {
       await flushWrites().catch(() => {});

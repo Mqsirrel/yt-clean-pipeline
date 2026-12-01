@@ -7,6 +7,7 @@ import {
 } from "./audioMath.ts";
 import { isMobileOrIos } from "./media.ts";
 import { offlineClient } from "./offlineClient.ts";
+import type { OfflineModelId } from "../workers/separator.worker.ts";
 
 export type LiveCleanStatus = "idle" | "buffering" | "playing" | "paused" | "error";
 
@@ -28,9 +29,12 @@ export interface LiveCleanEngineOptions {
 }
 
 const LIVE_SAMPLE_RATE = 44100;
-const LIVE_WIN_SEC = 4.5;
-const LIVE_OVERLAP_SEC = 0.5;
-const LIVE_LOOKAHEAD_SEC = 9.0;
+const LIVE_SPLEETER_WIN_SEC = 2.97; // Exact 128 frames @ hop=1024 -> minimal latency
+const LIVE_SPLEETER_OVERLAP_SEC = 0.35;
+const LIVE_SPLEETER_LOOKAHEAD_SEC = 6.0;
+const LIVE_MRX_WIN_SEC = 4.5;
+const LIVE_MRX_OVERLAP_SEC = 0.5;
+const LIVE_MRX_LOOKAHEAD_SEC = 9.0;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -305,9 +309,15 @@ export class LiveCleanEngine {
         throw new Error("Live audio decoding is unsupported for this file.");
       }
 
+      const liveModel: OfflineModelId = this.preset === "speech_only" ? "spleeter" : "mrx";
+      const winSec = liveModel === "spleeter" ? LIVE_SPLEETER_WIN_SEC : LIVE_MRX_WIN_SEC;
+      const ovSec = liveModel === "spleeter" ? LIVE_SPLEETER_OVERLAP_SEC : LIVE_MRX_OVERLAP_SEC;
+      const lookaheadSec =
+        liveModel === "spleeter" ? LIVE_SPLEETER_LOOKAHEAD_SEC : LIVE_MRX_LOOKAHEAD_SEC;
+
       const sink = new AudioBufferSink(audioTrack);
-      const windowFrames = Math.round(LIVE_WIN_SEC * LIVE_SAMPLE_RATE);
-      const overlapFrames = Math.round(LIVE_OVERLAP_SEC * LIVE_SAMPLE_RATE);
+      const windowFrames = Math.round(winSec * LIVE_SAMPLE_RATE);
+      const overlapFrames = Math.round(ovSec * LIVE_SAMPLE_RATE);
       const stepFrames = Math.max(1, windowFrames - overlapFrames);
 
       const pendingMono: Float32Array[] = [];
@@ -362,7 +372,7 @@ export class LiveCleanEngine {
         while (
           !this.disposed &&
           gen === this.seekGen &&
-          this.pumpCursorSec - (this.mediaEl.currentTime || 0) > LIVE_LOOKAHEAD_SEC
+          this.pumpCursorSec - (this.mediaEl.currentTime || 0) > lookaheadSec
         ) {
           await sleep(200);
         }
@@ -386,7 +396,7 @@ export class LiveCleanEngine {
         const sep = await offlineClient.separateChunk({
           channelData: [sliceMono],
           sampleRate: LIVE_SAMPLE_RATE,
-          model: "mrx",
+          model: liveModel,
           preset: this.preset,
           sfxGain: this.sfxGain,
           loudnorm: false,

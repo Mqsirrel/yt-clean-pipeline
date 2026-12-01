@@ -6,8 +6,13 @@ const MAX_OPFS_STAGE_BYTES = 350 * 1024 * 1024;
 const STAGE_CHUNK_BYTES = 4 * 1024 * 1024;
 
 export interface PendingCloudJob {
+  provider?: "colab" | "hf";
   eventId: string;
   spaceUrl: string;
+  jobId?: string;
+  tunnelUrl?: string;
+  sessionToken?: string;
+  controllerUrl?: string;
   title: string;
   filename: string;
   mimeType: string;
@@ -34,7 +39,9 @@ export function loadPendingCloudJob(nowMs: number = Date.now()): PendingCloudJob
     const raw = localStorage.getItem(LS_PENDING_CLOUD_JOB);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingCloudJob>;
-    if (!parsed?.eventId || !parsed?.spaceUrl || !parsed?.createdAt) {
+    const hasColabFields = Boolean(parsed?.provider === "colab" && parsed.jobId && parsed.tunnelUrl && parsed.sessionToken);
+    const hasHfFields = Boolean(parsed?.eventId && parsed?.spaceUrl);
+    if ((!hasColabFields && !hasHfFields) || !parsed?.createdAt) {
       localStorage.removeItem(LS_PENDING_CLOUD_JOB);
       return null;
     }

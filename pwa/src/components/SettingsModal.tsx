@@ -12,12 +12,20 @@ import {
   Loader2,
   Monitor,
   Moon,
+  Power,
   RotateCcw,
   Sun,
   Trash2,
   WifiOff,
   X,
+  Zap,
 } from "lucide-react";
+import {
+  getColabStatus,
+  sleepColab,
+  wakeColab,
+  type ColabControllerStatus,
+} from "../lib/colabClient.ts";
 import {
   clearDiagLogs,
   formatDiagnosticReport,
@@ -47,6 +55,11 @@ import type { CacheCheckResult, OfflineModelId } from "../workers/separator.work
 interface Props {
   open: boolean;
   onClose: () => void;
+  colabUrl: string;
+  colabKey: string;
+  colabState: ColabControllerStatus;
+  onSaveColab: (url: string, key: string) => void;
+  onColabStateChange: (next: ColabControllerStatus) => void;
   hfSpaceUrl: string;
   hfToken: string;
   onSaveHf: (spaceUrl: string, token: string) => void;
@@ -73,6 +86,11 @@ interface Props {
 export function SettingsModal({
   open,
   onClose,
+  colabUrl,
+  colabKey,
+  colabState,
+  onSaveColab,
+  onColabStateChange,
   hfSpaceUrl,
   hfToken,
   onSaveHf,
@@ -95,12 +113,19 @@ export function SettingsModal({
   onRefreshQuota,
   activeHfPreset = "speech_sfx_turbo",
 }: Props) {
+  const [colabUrlInput, setColabUrlInput] = useState(colabUrl);
+  const [colabKeyInput, setColabKeyInput] = useState(colabKey);
+  const [colabBusy, setColabBusy] = useState<"status" | "wake" | "sleep" | null>(null);
+  const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [colabOpen, setColabOpen] = useState(() => true);
   const [urlInput, setUrlInput] = useState(hfSpaceUrl);
   const [tokenInput, setTokenInput] = useState(hfToken);
   const [testing, setTesting] = useState(false);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [cloudOpen, setCloudOpen] = useState(() => Boolean(hfSpaceUrl && hfToken));
+  const [cloudOpen, setCloudOpen] = useState(() =>
+    Boolean(hfSpaceUrl && hfToken && !(colabUrl && colabKey))
+  );
   const [confirmClear, setConfirmClear] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotifPermission>(() =>
     getNotificationPermission()
@@ -108,20 +133,24 @@ export function SettingsModal({
   const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const t = MESSAGES[lang];
+  const hasColab = Boolean(colabUrl.trim() && colabKey.trim());
   const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
 
   useEffect(() => {
     if (open) {
+      setColabUrlInput(colabUrl);
+      setColabKeyInput(colabKey);
+      setColabMsg(null);
       setUrlInput(hfSpaceUrl);
       setTokenInput(hfToken);
       setTestMsg(null);
       setConfirmClear(false);
-      setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim()));
+      setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim() && !(colabUrl.trim() && colabKey.trim())));
       setNotifPerm(getNotificationPermission());
       setDiagNotice(null);
       void primeDiagnosticsEnv();
     }
-  }, [open, hfSpaceUrl, hfToken]);
+  }, [open, colabUrl, colabKey, hfSpaceUrl, hfToken]);
 
   useEffect(() => {
     if (!open) return;
@@ -140,17 +169,33 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const recommendedModel = pickRecommendedOfflineModel(cacheStatus, "balanced", true);
+  const recommendedModel = pickRecommendedOfflineModel(
+    cacheStatus,
+    "balanced",
+    true,
+    "speech_only",
+    safeLowRam
+  );
   const recommendedSize =
-    recommendedModel === "tiger"
+    recommendedModel === "spleeter"
       ? lang === "ar"
-        ? "7.3 م.ب"
-        : "7.3 MB"
-      : lang === "ar"
-        ? "31 م.ب"
-        : "31 MB";
-  const isAnyOfflineReady = cacheStatus.mrx || cacheStatus.tiger;
-  const isRecommendedReady = cacheStatus[recommendedModel];
+        ? "37 م.ب"
+        : "37 MB"
+      : recommendedModel === "mdx"
+        ? lang === "ar"
+          ? "14 م.ب"
+          : "14 MB"
+        : recommendedModel === "tiger"
+          ? lang === "ar"
+            ? "7.3 م.ب"
+            : "7.3 MB"
+          : lang === "ar"
+            ? "31 م.ب"
+            : "31 MB";
+  const isAnyOfflineReady = Boolean(
+    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
+  );
+  const isRecommendedReady = Boolean(cacheStatus[recommendedModel]);
 
   const localizeHealthMessage = (res: { ok: boolean; message: string }) => {
     const lower = res.message.toLowerCase();
@@ -177,6 +222,59 @@ export function SettingsModal({
   const handleSave = () => {
     onSaveHf(urlInput.trim(), tokenInput.trim());
     onClose();
+  };
+
+  const handleSaveColab = () => {
+    onSaveColab(colabUrlInput.trim(), colabKeyInput.trim());
+    setColabMsg({ ok: true, text: t.save });
+  };
+
+  const handleColabAction = async (action: "status" | "wake" | "sleep") => {
+    onSaveColab(colabUrlInput.trim(), colabKeyInput.trim());
+    setColabBusy(action);
+    setColabMsg(null);
+    try {
+      if (action === "status") {
+        const st = await getColabStatus(colabUrlInput, colabKeyInput);
+        onColabStateChange(st);
+        setColabMsg({
+          ok: st.oauthOk !== false,
+          text: `${st.status.toUpperCase()} · ${st.gpuName || st.gpuTier || "Colab"}${st.oauthMessage ? ` · ${st.oauthMessage}` : ""}`,
+        });
+      } else if (action === "wake") {
+        onColabStateChange({ ...colabState, status: "waking" });
+        const wk = await wakeColab(colabUrlInput, colabKeyInput);
+        onColabStateChange({
+          status: "ready",
+          tunnelUrl: wk.tunnelUrl,
+          sessionToken: wk.sessionToken,
+          gpuTier: wk.gpuTier,
+          gpuName: wk.gpuName,
+          modelReady: wk.modelReady,
+          activeJobs: wk.activeJobs,
+          queueDepth: wk.queueDepth,
+          idleTimeoutSec: wk.idleTimeoutSec,
+          idleRemainingSec: wk.idleTimeoutSec,
+          usageSummary: wk.usageSummary,
+        });
+        setColabMsg({
+          ok: true,
+          text: `Ready (${wk.gpuName || wk.gpuTier})${wk.usageSummary ? ` · ${wk.usageSummary}` : ""}`,
+        });
+      } else {
+        const sl = await sleepColab(colabUrlInput, colabKeyInput);
+        onColabStateChange({ status: "sleeping", gpuTier: colabState.gpuTier });
+        setColabMsg({ ok: sl.stopped, text: sl.message || "Colab GPU stopped." });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setColabMsg({ ok: false, text: msg });
+      if (action === "wake") {
+        onColabStateChange({ ...colabState, status: "error", lastError: msg });
+      }
+    } finally {
+      setColabBusy(null);
+    }
   };
 
   return (
@@ -271,6 +369,16 @@ export function SettingsModal({
                 </div>
                 {(
                   [
+                    {
+                      id: "spleeter" as const,
+                      name: t.spleeterLabel,
+                      cached: Boolean(cacheStatus.spleeter),
+                    },
+                    {
+                      id: "mdx" as const,
+                      name: t.mdxLabel,
+                      cached: Boolean(cacheStatus.mdx),
+                    },
                     {
                       id: "mrx" as const,
                       name: t.mrxLabel,
@@ -519,7 +627,135 @@ export function SettingsModal({
           <p className="text-[11px] text-[var(--ink-muted)]">{t.diagPrivacyNote}</p>
         </section>
 
-        {/* 4. Collapsed Cloud Boost (Optional, hidden until expanded or configured) */}
+        {/* 4. Primary Fast Colab GPU (Azure Wake Controller) */}
+        <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+          <button
+            type="button"
+            onClick={() => setColabOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 text-start"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
+              <Zap className="h-4 w-4 text-[var(--accent)]" />
+              <span>{t.colabSettingsTitle}</span>
+              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                {t.colabPrimaryBadge}
+              </span>
+              {hasColab && colabState.status === "ready" && (
+                <span className="rounded-full bg-[var(--sage-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--sage-ink)]">
+                  {colabState.gpuTier || "GPU"}
+                </span>
+              )}
+            </div>
+            <ChevronDown
+              className={`h-4 w-4 text-[var(--ink-secondary)] transition-transform ${
+                colabOpen ? "rotate-180" : ""
+              }`}
+            />
+          </button>
+
+          {colabOpen && (
+            <div className="mt-3.5 space-y-3 border-t border-[var(--border-hairline)] pt-3.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+                  {t.colabUrlLabel}
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={colabUrlInput}
+                  onChange={(e) => setColabUrlInput(e.target.value)}
+                  placeholder="https://ytclean-wake....azurecontainerapps.io"
+                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
+                  {t.colabKeyLabel}
+                </label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  autoComplete="off"
+                  value={colabKeyInput}
+                  onChange={(e) => setColabKeyInput(e.target.value)}
+                  placeholder="••••••••"
+                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start font-mono text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              {(colabState.usageSummary || colabState.idleTimeoutSec) && (
+                <div className="space-y-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-[11px] text-[var(--ink-secondary)]">
+                  {colabState.usageSummary && (
+                    <p className="font-medium text-[var(--ink-primary)]">{colabState.usageSummary}</p>
+                  )}
+                  <p>
+                    {t.colabIdleNote(Math.max(1, Math.round((colabState.idleTimeoutSec || 720) / 60)))}
+                  </p>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleColabAction("status")}
+                  disabled={colabBusy !== null || !colabUrlInput.trim()}
+                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                >
+                  {colabBusy === "status" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {t.colabCheckBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleColabAction("wake")}
+                  disabled={colabBusy !== null || !colabUrlInput.trim()}
+                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {colabBusy === "wake" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5" />
+                  )}
+                  {t.colabWakeBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleColabAction("sleep")}
+                  disabled={colabBusy !== null || !colabUrlInput.trim()}
+                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                >
+                  {colabBusy === "sleep" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Power className="h-3.5 w-3.5" />
+                  )}
+                  {t.colabSleepBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveColab}
+                  className="ms-auto min-h-[38px] rounded-xl bg-[var(--btn-dark)] px-4 py-1.5 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
+                >
+                  {t.save}
+                </button>
+              </div>
+
+              {colabMsg && (
+                <p
+                  className={`rounded-xl px-3 py-2 text-xs ${
+                    colabMsg.ok
+                      ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
+                      : "bg-[var(--error-soft)] text-[var(--error-ink)]"
+                  }`}
+                >
+                  {colabMsg.text}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* 5. Secondary Backup Cloud: HF ZeroGPU */}
         <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
           <button
             type="button"
@@ -528,7 +764,7 @@ export function SettingsModal({
           >
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
               <Cloud className="h-4 w-4 text-[var(--accent)]" />
-              <span>{t.cloudBoostOptional}</span>
+              <span>{t.colabBackupHfTitle}</span>
               {hasCloudBoost && (
                 <span className="rounded-full bg-[var(--sage-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--sage-ink)]">
                   {t.cloudActiveBadge}

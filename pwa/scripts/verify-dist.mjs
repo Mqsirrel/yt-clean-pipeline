@@ -71,6 +71,18 @@ if (!existsSync(mrxPart0) || !existsSync(mrxPart1)) {
   fail("dist/models/mrx/mrx-dq.int8.onnx.part0/1 missing. Run .venv/bin/python pwa/scripts/build-mrx-dq.py.");
 }
 
+for (const partIdx of [0, 1, 2]) {
+  const sp = join(distDir, "models", "spleeter", `spleeter-wiener.fp16.onnx.part${partIdx}`);
+  if (!existsSync(sp)) {
+    fail(`dist/models/spleeter/spleeter-wiener.fp16.onnx.part${partIdx} missing. Run .venv/bin/python pwa/scripts/build-fast-models.py.`);
+  }
+}
+
+const mdxPath = join(distDir, "models", "mdx", "mdx-9703.fp16.onnx");
+if (!existsSync(mdxPath)) {
+  fail("dist/models/mdx/mdx-9703.fp16.onnx missing. Run .venv/bin/python pwa/scripts/build-fast-models.py.");
+}
+
 for (const rel of assets) {
   if (rel === "./") continue;
   const target = join(distDir, rel.replace(/^\.\//, ""));

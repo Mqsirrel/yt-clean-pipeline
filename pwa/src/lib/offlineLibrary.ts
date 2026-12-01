@@ -65,6 +65,35 @@ export async function deleteLibraryItem(id: string): Promise<void> {
   db.close();
 }
 
+export async function renameLibraryItem(id: string, newTitle: string): Promise<void> {
+  const clean = newTitle.trim();
+  if (!clean) return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const existing = getReq.result as OfflineLibraryItem | undefined;
+      if (existing) {
+        const ext = existing.filename.includes(".")
+          ? existing.filename.slice(existing.filename.lastIndexOf("."))
+          : existing.hasVideo
+            ? ".mp4"
+            : ".m4a";
+        store.put({
+          ...existing,
+          title: clean,
+          filename: `${clean} [clean]${ext}`,
+        });
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
 export async function clearLibrary(): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {

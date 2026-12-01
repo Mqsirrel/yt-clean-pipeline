@@ -1,0 +1,280 @@
+"""Tests for colab-controller: Azure Wake Controller + Direct Colab GPU Tunnel Server."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+CTRL_DIR = ROOT / "colab-controller"
+if str(CTRL_DIR) not in sys.path:
+    sys.path.insert(0, str(CTRL_DIR))
+
+from state_store import SessionState, SessionStateStore  # noqa: E402
+from app import READY_SENTINEL, create_controller_app  # noqa: E402
+from colab_tunnel_server import create_tunnel_app  # noqa: E402
+
+
+def _make_cp(args: list[str], code: int = 0, stdout: str = "", stderr: str = ""):
+    return subprocess.CompletedProcess(args=args, returncode=code, stdout=stdout, stderr=stderr)
+
+
+def test_state_store_roundtrip_and_clear(tmp_path: Path) -> None:
+    state_file = tmp_path / "session.json"
+    store = SessionStateStore(local_path=state_file)
+    assert store.backend_name == "local-file"
+    assert store.load().state == "sleeping"
+
+    store.save(
+        SessionState(
+            state="ready",
+            tunnel_url="https://fast-demo.trycloudflare.com",
+            session_token="tok-123",
+            gpu_tier="L4",
+            gpu_name="NVIDIA L4",
+            started_at=100.0,
+            last_activity_at=101.0,
+            usage_summary="400 units",
+        )
+    )
+
+    reloaded = SessionStateStore(local_path=state_file).load()
+    assert reloaded.state == "ready"
+    assert reloaded.tunnel_url == "https://fast-demo.trycloudflare.com"
+    assert reloaded.session_token == "tok-123"
+    assert reloaded.gpu_tier == "L4"
+
+    store.clear(usage_summary="399 units")
+    after_clear = SessionStateStore(local_path=state_file).load()
+    assert after_clear.state == "sleeping"
+    assert after_clear.tunnel_url == ""
+    assert after_clear.usage_summary == "399 units"
+
+
+def test_wake_single_flight_and_scale_to_zero_recovery(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def fake_colab(args: list[str], *, timeout: float = 60.0):
+        calls.append(args)
+        sub = args[0]
+        if sub == "new":
+            time.sleep(0.08)
+            return _make_cp(args, stdout="allocated L4")
+        if sub == "upload":
+            return _make_cp(args, stdout="uploaded")
+        if sub == "exec":
+            payload = {"tunnel_url": "https://demo-l4.trycloudflare.com", "gpu_name": "NVIDIA L4", "model_ready": True}
+            return _make_cp(args, stdout=f"{READY_SENTINEL}{json.dumps(payload)}\n")
+        if sub == "usage":
+            return _make_cp(args, stdout="Current balance: 250 compute units\n")
+        return _make_cp(args, stdout="ok")
+
+    healthy = {"on": False}
+
+    async def fake_probe(url: str):
+        if healthy["on"] and url == "https://demo-l4.trycloudflare.com":
+            return {"ok": True, "gpuName": "NVIDIA L4", "modelReady": True, "activeJobs": 0, "queueDepth": 0, "idleSec": 5}
+        return None
+
+    store = SessionStateStore(local_path=tmp_path / "state.json")
+
+    def make_app():
+        return create_controller_app(
+            state_store=store,
+            run_colab_fn=lambda args, timeout=60.0: (
+                healthy.__setitem__("on", True) if args[0] == "exec" else None,
+                fake_colab(args, timeout=timeout),
+            )[1],
+            probe_health_fn=fake_probe,
+            oauth_check_fn=lambda: (True, "OK"),
+            app_access_key="secret-pass",
+            internal_secret="int-secret",
+        )
+
+    async def run_concurrent_wakes():
+        app1 = make_app()
+        transport = httpx.ASGITransport(app=app1)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resps = await asyncio.gather(
+                *[
+                    client.post(
+                        "/wake",
+                        headers={
+                            "Authorization": "Bearer secret-pass",
+                            "Origin": "https://yt-clean.mqrin.workers.dev",
+                        },
+                    )
+                    for _ in range(5)
+                ]
+            )
+            return resps
+
+    responses = asyncio.run(run_concurrent_wakes())
+    assert all(r.status_code == 200 for r in responses)
+    tokens = {r.json()["sessionToken"] for r in responses}
+    urls = {r.json()["tunnelUrl"] for r in responses}
+    assert len(tokens) == 1
+    assert urls == {"https://demo-l4.trycloudflare.com"}
+    assert sum(1 for c in calls if c[0] == "new") == 1
+    assert responses[0].headers["cross-origin-resource-policy"] == "cross-origin"
+    assert responses[0].headers["access-control-allow-origin"] == "https://yt-clean.mqrin.workers.dev"
+
+    # Simulate ACA scaling down to 0 and spinning up a brand new replica reading SessionStateStore
+    calls.clear()
+    app2 = make_app()
+    client2 = TestClient(app2)
+    r2 = client2.post("/wake", headers={"Authorization": "Bearer secret-pass"})
+    assert r2.status_code == 200
+    assert r2.json()["coldStart"] is False
+    assert r2.json()["tunnelUrl"] == "https://demo-l4.trycloudflare.com"
+    assert sum(1 for c in calls if c[0] == "new") == 0
+
+
+def test_l4_to_t4_fallback_and_412_cleanup(tmp_path: Path) -> None:
+    new_attempts: list[str] = []
+    stops = 0
+
+    def fake_colab(args: list[str], *, timeout: float = 60.0):
+        nonlocal stops
+        if args[0] == "stop":
+            stops += 1
+            return _make_cp(args, stdout="stopped")
+        if args[0] == "new":
+            tier = args[args.index("--gpu") + 1]
+            new_attempts.append(tier)
+            if tier == "L4":
+                return _make_cp(args, code=1, stderr="412 TooManyAssignmentsError")
+            return _make_cp(args, stdout="allocated T4")
+        if args[0] == "upload":
+            return _make_cp(args, stdout="ok")
+        if args[0] == "exec":
+            payload = {"tunnel_url": "https://demo-t4.trycloudflare.com", "gpu_name": "Tesla T4", "model_ready": True}
+            return _make_cp(args, stdout=f"{READY_SENTINEL}{json.dumps(payload)}\n")
+        return _make_cp(args, stdout="")
+
+    async def fake_probe(url: str):
+        if url == "https://demo-t4.trycloudflare.com":
+            return {"ok": True, "gpuName": "Tesla T4", "modelReady": True, "activeJobs": 0, "queueDepth": 0, "idleSec": 1}
+        return None
+
+    store = SessionStateStore(local_path=tmp_path / "state_fb.json")
+    app = create_controller_app(
+        state_store=store,
+        run_colab_fn=fake_colab,
+        probe_health_fn=fake_probe,
+        app_access_key="pass-1",
+        internal_secret="int-1",
+    )
+    client = TestClient(app)
+
+    # Unauthorized calls rejected cleanly with CORP headers
+    bad = client.post("/wake", headers={"Origin": "https://yt-clean.mqrin.workers.dev"})
+    assert bad.status_code == 401
+    assert bad.headers["cross-origin-resource-policy"] == "cross-origin"
+
+    ok = client.post("/wake", headers={"Authorization": "Bearer pass-1"})
+    assert ok.status_code == 200
+    assert ok.json()["gpuTier"] == "T4"
+    assert new_attempts == ["L4", "L4", "T4"]
+    assert stops >= 2
+
+    # Status never wakes Colab and idle-stop clears state
+    st = client.get("/status", headers={"Authorization": "Bearer pass-1"})
+    assert st.status_code == 200
+    assert st.json()["status"] == "ready"
+
+    forbidden = client.post("/internal/idle-stop", headers={"X-Internal-Secret": "wrong"})
+    assert forbidden.status_code == 403
+
+    idle = client.post("/internal/idle-stop", headers={"X-Internal-Secret": "int-1"})
+    assert idle.status_code == 200
+    assert idle.json()["stopped"] is True
+    assert store.load().state == "sleeping"
+
+
+def test_colab_tunnel_fifo_queue_auth_and_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YTCLEAN_JOBS_ROOT", str(tmp_path / "jobs"))
+    import colab_tunnel_server as cts
+
+    cts.JOBS_ROOT = tmp_path / "jobs"
+    execution_order: list[str] = []
+
+    def fake_sep(*, input_path: Path, output_path: Path, preset: str, sfx_gain: float, loudnorm: bool, quality: str, on_progress=None):
+        if on_progress:
+            on_progress(50.0, "Separating...")
+        time.sleep(0.03)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"FAKE_M4A_" + preset.encode("utf-8"))
+        execution_order.append(preset)
+        return "JusperLee/DBS-TIGER-DnR", "NVIDIA L4"
+
+    tunnel_app = create_tunnel_app(
+        session_token="sess-xyz",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        idle_timeout_sec=120,
+        separation_fn=fake_sep,
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+
+    async def run_flow():
+        transport = httpx.ASGITransport(app=tunnel_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://tunnel.test") as client:
+            h = await client.get("/health", headers={"Origin": "https://yt-clean.mqrin.workers.dev"})
+            assert h.status_code == 200
+            assert h.json()["ok"] is True
+            assert h.headers["cross-origin-resource-policy"] == "cross-origin"
+
+            unauth = await client.post("/jobs", files={"file": ("a.m4a", b"1234", "audio/mp4")})
+            assert unauth.status_code == 401
+            assert unauth.headers["cross-origin-resource-policy"] == "cross-origin"
+
+            r1 = await client.post(
+                "/jobs",
+                headers={"X-Session-Token": "sess-xyz", "Origin": "https://yt-clean.mqrin.workers.dev"},
+                files={"file": ("clip.m4a", b"AUDIO_BYTES_1", "audio/mp4")},
+                data={"preset": "speech_sfx", "sfx_gain": "1.0", "loudnorm": "true", "quality": "fast"},
+            )
+            r2 = await client.post(
+                "/jobs",
+                headers={"X-Session-Token": "sess-xyz"},
+                files={"file": ("clip2.m4a", b"AUDIO_BYTES_2", "audio/mp4")},
+                data={"preset": "speech_only", "sfx_gain": "0.0", "loudnorm": "false", "quality": "fast"},
+            )
+            assert r1.status_code == 202 and r2.status_code == 202
+            j1 = r1.json()["jobId"]
+            j2 = r2.json()["jobId"]
+
+            # Poll asynchronously so FastAPI background tasks advance cleanly
+            for jid in (j1, j2):
+                snap = None
+                for _ in range(80):
+                    resp = await client.get(f"/jobs/{jid}", headers={"X-Session-Token": "sess-xyz"})
+                    snap = resp.json()
+                    if snap["status"] == "done":
+                        break
+                    await asyncio.sleep(0.02)
+                assert snap is not None and snap["status"] == "done"
+
+            assert execution_order == ["speech_sfx", "speech_only"]
+
+            dl = await client.get(
+                f"/jobs/{j1}/result.m4a",
+                headers={"X-Session-Token": "sess-xyz", "Origin": "https://yt-clean.mqrin.workers.dev"},
+            )
+            assert dl.status_code == 200
+            assert dl.content == b"FAKE_M4A_speech_sfx"
+            assert dl.headers["cross-origin-resource-policy"] == "cross-origin"
+            assert dl.headers["x-model-used"] == "JusperLee/DBS-TIGER-DnR"
+            assert dl.headers["x-gpu-name"] == "NVIDIA L4"
+
+    asyncio.run(run_flow())

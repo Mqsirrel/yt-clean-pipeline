@@ -1,15 +1,21 @@
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+import mdxFastMeta from "../workers/mdxFastMeta.json";
 import mrxDqMeta from "../workers/mrxDqMeta.json";
+import spleeterFastMeta from "../workers/spleeterFastMeta.json";
 
 export const MODEL_CACHE_NAME = "audio-neural";
 export const PWA_CACHE_NAME = "ytclean-pwa-v1";
 
 export const MODEL_FILES: Record<OfflineModelId, string> = {
+  spleeter: spleeterFastMeta.file,
+  mdx: mdxFastMeta.file,
   mrx: "mrx.int8.onnx",
   tiger: "tiger.int8.onnx",
 };
 
 export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
+  spleeter: "",
+  mdx: "",
   mrx: "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
   tiger:
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
@@ -55,24 +61,29 @@ export async function detectWebGpuMainThread(): Promise<boolean> {
 export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCheckResult> {
   const webgpu = await detectWebGpuMainThread();
   if (typeof caches === "undefined") {
-    return { mrx: false, tiger: false, webgpu };
+    return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu };
   }
   try {
     const store = await caches.open(MODEL_CACHE_NAME);
-    const [mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] = await Promise.all([
-      store.match(getFastMrxUrl(baseUrl)),
-      store.match(getSameOriginModelUrl("mrx", baseUrl)),
-      store.match(OFFLINE_MODEL_URLS.mrx),
-      store.match(getSameOriginModelUrl("tiger", baseUrl)),
-      store.match(OFFLINE_MODEL_URLS.tiger),
-    ]);
+    const [spleeterSame, mdxSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
+      await Promise.all([
+        store.match(getSameOriginModelUrl("spleeter", baseUrl)),
+        store.match(getSameOriginModelUrl("mdx", baseUrl)),
+        store.match(getFastMrxUrl(baseUrl)),
+        store.match(getSameOriginModelUrl("mrx", baseUrl)),
+        store.match(OFFLINE_MODEL_URLS.mrx),
+        store.match(getSameOriginModelUrl("tiger", baseUrl)),
+        store.match(OFFLINE_MODEL_URLS.tiger),
+      ]);
     return {
+      spleeter: Boolean(spleeterSame),
+      mdx: Boolean(mdxSame),
       mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,
     };
   } catch {
-    return { mrx: false, tiger: false, webgpu };
+    return { spleeter: false, mdx: false, mrx: false, tiger: false, webgpu };
   }
 }
 
@@ -247,7 +258,7 @@ export async function prefetchOfflineBundle(
       res = await fetch(sameOriginUrl, { mode: "same-origin", cache: "no-store" });
       const ct = res.headers.get("content-type") || "";
       // Fallback for local vite preview when Cloudflare Worker proxy isn't active
-      if (!res.ok || ct.includes("text/html")) {
+      if ((!res.ok || ct.includes("text/html")) && OFFLINE_MODEL_URLS[model]) {
         res = await fetch(OFFLINE_MODEL_URLS[model], {
           mode: "cors",
           credentials: "omit",
@@ -291,7 +302,7 @@ export async function prefetchOfflineBundle(
   onProgress?.(92);
 
   const webgpu = await detectWebGpuMainThread();
-  if (model === "tiger" && webgpu) {
+  if (webgpu && (model === "spleeter" || model === "mdx" || model === "tiger")) {
     await Promise.all([
       cacheRuntimeAsset(
         pwaStore,

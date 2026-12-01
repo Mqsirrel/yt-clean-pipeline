@@ -28,7 +28,10 @@ const MODEL_UPSTREAMS: Record<string, string> = {
     "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
 };
 
-const FAST_MRX_PATH = "/models/mrx/mrx-dq.int8.onnx";
+const SPLIT_MODELS: Record<string, number> = {
+  "/models/mrx/mrx-dq.int8.onnx": 2,
+  "/models/spleeter/spleeter-wiener.fp16.onnx": 3,
+};
 
 function applyIsolationAndCorsHeaders(
   url: URL,
@@ -70,31 +73,37 @@ function applyIsolationAndCorsHeaders(
   });
 }
 
-async function serveSplitFastMrx(request: Request, url: URL, env: Env): Promise<Response> {
+async function serveSplitModel(
+  request: Request,
+  url: URL,
+  env: Env,
+  partsCount: number
+): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  const part0Req = new Request(new URL(`${FAST_MRX_PATH}.part0`, url.origin).toString(), {
-    method: request.method,
-  });
-  const part1Req = new Request(new URL(`${FAST_MRX_PATH}.part1`, url.origin).toString(), {
-    method: request.method,
-  });
+  const partRequests = Array.from({ length: partsCount }, (_, idx) =>
+    new Request(new URL(`${url.pathname}.part${idx}`, url.origin).toString(), {
+      method: request.method,
+    })
+  );
 
-  const [r0, r1] = await Promise.all([env.ASSETS.fetch(part0Req), env.ASSETS.fetch(part1Req)]);
-  if (!r0.ok || !r1.ok) {
+  const partResponses = await Promise.all(partRequests.map((req) => env.ASSETS.fetch(req)));
+  if (partResponses.some((r) => !r.ok)) {
     return new Response("Fast model asset not found", { status: 404 });
   }
 
-  const l0 = Number(r0.headers.get("content-length") || 0);
-  const l1 = Number(r1.headers.get("content-length") || 0);
+  const lengths = partResponses.map((r) => Number(r.headers.get("content-length") || 0));
   const headers = new Headers();
   headers.set("Content-Type", "application/octet-stream");
   headers.set("Cache-Control", "public, max-age=31536000, immutable");
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
-  if (l0 > 0 && l1 > 0) {
-    headers.set("Content-Length", String(l0 + l1));
+  if (lengths.every((len) => len > 0)) {
+    headers.set(
+      "Content-Length",
+      String(lengths.reduce((acc, len) => acc + len, 0))
+    );
   }
 
   if (request.method === "HEAD") {
@@ -104,7 +113,7 @@ async function serveSplitFastMrx(request: Request, url: URL, env: Env): Promise<
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        for (const resp of [r0, r1]) {
+        for (const resp of partResponses) {
           if (!resp.body) continue;
           const reader = resp.body.getReader();
           while (true) {
@@ -252,8 +261,9 @@ export default {
       return handlePushRoutes(request, url, env);
     }
 
-    if (url.pathname === FAST_MRX_PATH) {
-      return serveSplitFastMrx(request, url, env);
+    const splitParts = SPLIT_MODELS[url.pathname];
+    if (splitParts) {
+      return serveSplitModel(request, url, env, splitParts);
     }
 
     const upstreamUrl = MODEL_UPSTREAMS[url.pathname];

@@ -101,6 +101,8 @@ export interface Messages {
   hwAccel: string;
   webgpuActive: string;
   wasmActive: string;
+  spleeterLabel: string;
+  mdxLabel: string;
   mrxLabel: string;
   tigerLabel: string;
   cached: string;
@@ -175,6 +177,28 @@ export interface Messages {
   cloudQuotaEstTag: string;
   cloudQuotaRefreshAria: string;
   cloudMultiTokenHint: string;
+  colabPillSleeping: string;
+  colabPillWaking: string;
+  colabPillReady: (tier: string) => string;
+  colabPillQueue: (pos: number) => string;
+  colabPillError: string;
+  colabPrewarmBtn: string;
+  colabSettingsTitle: string;
+  colabPrimaryBadge: string;
+  colabUrlLabel: string;
+  colabKeyLabel: string;
+  colabWakeBtn: string;
+  colabSleepBtn: string;
+  colabCheckBtn: string;
+  colabBackupHfTitle: string;
+  colabIdleNote: (mins: number) => string;
+  libSearchPlaceholder: string;
+  libSortNewest: string;
+  libSortLargest: string;
+  libSortLongest: string;
+  libRenameAria: string;
+  libSaveAudioBtn: string;
+  libExtractingAudio: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {
@@ -264,8 +288,10 @@ export const MESSAGES: Record<Language, Messages> = {
     hwAccel: "Accelerator",
     webgpuActive: "WebGPU",
     wasmActive: "WASM CPU",
-    mrxLabel: "Fast (MRX · 31 MB)",
-    tigerLabel: "Best (TIGER · 7.3 MB)",
+    spleeterLabel: "Turbo (Spleeter · 37 MB)",
+    mdxLabel: "Studio GPU (MDX · 14 MB)",
+    mrxLabel: "Voice + SFX (MRX · 31 MB)",
+    tigerLabel: "TIGER (High · 7.3 MB)",
     cached: "Saved",
     notCached: "Not saved",
     ready: "Ready",
@@ -342,6 +368,28 @@ export const MESSAGES: Record<Language, Messages> = {
     cloudQuotaRefreshAria: "Refresh cloud quota",
     cloudMultiTokenHint:
       "Tip: paste multiple HF tokens (comma or newline separated) to pool daily ZeroGPU quota.",
+    colabPillSleeping: "Colab GPU · Sleeping",
+    colabPillWaking: "Waking Colab GPU… (~25s)",
+    colabPillReady: (tier) => `GPU Ready · ${tier || "L4"} · ~3–7s`,
+    colabPillQueue: (pos) => `Queue #${pos}`,
+    colabPillError: "Colab GPU unreachable",
+    colabPrewarmBtn: "Pre-warm",
+    colabSettingsTitle: "Fast Colab GPU",
+    colabPrimaryBadge: "Fastest",
+    colabUrlLabel: "Azure Wake Controller URL",
+    colabKeyLabel: "Shared Access Key",
+    colabWakeBtn: "Wake GPU",
+    colabSleepBtn: "Sleep GPU",
+    colabCheckBtn: "Status",
+    colabBackupHfTitle: "HF ZeroGPU (Backup)",
+    colabIdleNote: (mins) => `Auto-sleeps after ${mins} min idle (0 units/hr)`,
+    libSearchPlaceholder: "Search saved files…",
+    libSortNewest: "Newest",
+    libSortLargest: "Largest",
+    libSortLongest: "Longest",
+    libRenameAria: "Rename",
+    libSaveAudioBtn: "Audio .m4a",
+    libExtractingAudio: "Extracting…",
   },
   ar: {
     docTitle: "YT Clean — إزالة الموسيقى",
@@ -429,8 +477,10 @@ export const MESSAGES: Record<Language, Messages> = {
     hwAccel: "المسرّع",
     webgpuActive: "WebGPU",
     wasmActive: "WASM CPU",
-    mrxLabel: "سريع (MRX · 31 م.ب)",
-    tigerLabel: "أعلى جودة (TIGER · 7.3 م.ب)",
+    spleeterLabel: "سريع جدًا (Spleeter · 37 م.ب)",
+    mdxLabel: "استوديو GPU (MDX · 14 م.ب)",
+    mrxLabel: "صوت + مؤثرات (MRX · 31 م.ب)",
+    tigerLabel: "TIGER (جودة عالية · 7.3 م.ب)",
     cached: "محفوظ",
     notCached: "غير محفوظ",
     ready: "جاهز",
@@ -507,5 +557,27 @@ export const MESSAGES: Record<Language, Messages> = {
     cloudQuotaRefreshAria: "تحديث رصيد السحابة",
     cloudMultiTokenHint:
       "نصيحة: يمكنك لصق أكثر من رمز HF (بفاصلة أو سطر لكل رمز) لمضاعفة الرصيد اليومي.",
+    colabPillSleeping: "GPU كولاب · نائم",
+    colabPillWaking: "جارٍ إيقاظ كولاب GPU… (~25ث)",
+    colabPillReady: (tier) => `GPU جاهز · ${tier || "L4"} · ~3–7ث`,
+    colabPillQueue: (pos) => `الطابور #${pos}`,
+    colabPillError: "تعذر الاتصال بـ Colab GPU",
+    colabPrewarmBtn: "تجهيز الآن",
+    colabSettingsTitle: "Colab GPU السريع",
+    colabPrimaryBadge: "الأسرع",
+    colabUrlLabel: "رابط متحكم الإيقاظ (Azure)",
+    colabKeyLabel: "مفتاح الوصول المشترك",
+    colabWakeBtn: "إيقاظ GPU",
+    colabSleepBtn: "إيقاف GPU",
+    colabCheckBtn: "الحالة",
+    colabBackupHfTitle: "HF ZeroGPU (احتياطي)",
+    colabIdleNote: (mins) => `يتوقف تلقائيًا بعد ${mins} د خمول (0 وحدات/س)`,
+    libSearchPlaceholder: "ابحث في الملفات المحفوظة…",
+    libSortNewest: "الأحدث",
+    libSortLargest: "الأكبر",
+    libSortLongest: "الأطول",
+    libRenameAria: "إعادة تسمية",
+    libSaveAudioBtn: "صوت .m4a",
+    libExtractingAudio: "استخراج…",
   },
 };

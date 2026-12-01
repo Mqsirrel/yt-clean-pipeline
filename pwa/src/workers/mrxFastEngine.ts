@@ -1,4 +1,4 @@
-import { fft, ifft } from "fourier-transform";
+import { getFastRealFft } from "./fastFft.ts";
 import type { OrtSession, OrtTensorFeed, OrtTensorOutput } from "./ortSession.ts";
 
 export const MRX_WINDOWS = [1024, 2048, 8192] as const;
@@ -12,7 +12,7 @@ const SRC_EFFECTS = 2;
 const hannF32Cache = new Map<number, { win: Float32Array; winSq: Float32Array }>();
 const scratchCache = new Map<
   number,
-  { timeFrame: Float64Array; frameRe: Float64Array; frameIm: Float64Array }
+  { timeFrame: Float32Array; frameRe: Float32Array; frameIm: Float32Array; timeOut: Float32Array }
 >();
 const olaCache = new Map<number, { ola: Float32Array; env: Float32Array }>();
 
@@ -69,17 +69,19 @@ function getHannTables(n: number): { win: Float32Array; winSq: Float32Array } {
 }
 
 function getScratch(n: number): {
-  timeFrame: Float64Array;
-  frameRe: Float64Array;
-  frameIm: Float64Array;
+  timeFrame: Float32Array;
+  frameRe: Float32Array;
+  frameIm: Float32Array;
+  timeOut: Float32Array;
 } {
   let entry = scratchCache.get(n);
   if (!entry) {
     const bins = (n >> 1) + 1;
     entry = {
-      timeFrame: new Float64Array(n),
-      frameRe: new Float64Array(bins),
-      frameIm: new Float64Array(bins),
+      timeFrame: new Float32Array(n),
+      frameRe: new Float32Array(bins),
+      frameIm: new Float32Array(bins),
+      timeOut: new Float32Array(n),
     };
     scratchCache.set(n, entry);
   }
@@ -145,7 +147,8 @@ function computeChannelSpecs(
     const pad = n >> 1;
     const invSqrtN = 1 / Math.sqrt(n);
     const { win } = getHannTables(n);
-    const { timeFrame } = getScratch(n);
+    const { timeFrame, frameRe, frameIm } = getScratch(n);
+    const realFft = getFastRealFft(n);
 
     const re = new Float32Array(T * F);
     const im = new Float32Array(T * F);
@@ -163,11 +166,11 @@ function computeChannelSpecs(
         }
       }
 
-      const [rOut, jOut] = fft(timeFrame);
+      realFft.forward(timeFrame, frameRe, frameIm);
       const rowBase = t * F;
       for (let f = 0; f < F; f++) {
-        const rv = rOut[f];
-        const jv = jOut[f];
+        const rv = frameRe[f];
+        const jv = frameIm[f];
         re[rowBase + f] = rv;
         im[rowBase + f] = jv;
         magTf[rowBase + f] = Math.sqrt(rv * rv + jv * jv) * invSqrtN;
@@ -222,7 +225,8 @@ function synthesizeFusedChannel(
 
     const maskData = resolveOutputTensor(outputs, session, r).data as Float32Array;
     const { win, winSq } = getHannTables(n);
-    const { frameRe, frameIm } = getScratch(n);
+    const { frameRe, frameIm, timeOut } = getScratch(n);
+    const realFft = getFastRealFft(n);
 
     const outLen = (T - 1) * MRX_HOP + n;
     const { ola, env } = getOlaBuffers(n, outLen);
@@ -244,7 +248,7 @@ function synthesizeFusedChannel(
         }
       }
 
-      const timeOut = ifft(frameRe, frameIm);
+      realFft.inverse(frameRe, frameIm, timeOut);
       const pos = t * MRX_HOP;
       for (let i = 0; i < n; i++) {
         ola[pos + i] += timeOut[i] * win[i];
