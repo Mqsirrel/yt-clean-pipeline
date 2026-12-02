@@ -412,6 +412,8 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     assert "PAIR_CODE" in src
     assert "KEEP_AWAKE" in src
     assert "YTCLEAN_PAIR_CODE" in src
+    assert "YTCLEAN_BOOT_ID" in src
+    assert "SIGKILL" in src
     assert "/api/colab/register" in src
     assert "hmac.new" in src
 
@@ -470,3 +472,117 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
             break
         time.sleep(0.02)
     assert seen_vad == [False]
+
+
+def test_vectorized_vad_speed_equivalence_boot_id_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    import colab_tunnel_server as cts
+
+    # 1. Exact equivalence vs reference scalar 1-pole smoother + speed (< 0.5s for 189s audio)
+    probs = [0.02] * 25 + [0.92] * 35 + [0.01] * 40 + [0.88] * 30 + [0.02] * 20
+    sr = 44100
+    num_samples_short = int(round((len(probs) * 512 * sr) / 16000.0))
+    vec_env = cts.compute_vad_gain_curve(probs, num_samples=num_samples_short, sample_rate=sr)
+
+    # Scalar reference on same parameters
+    n_frames = len(probs)
+    floor_gain = float(10.0 ** (-42.0 / 20.0))
+    # Build padded binary speech mask identical to compute_vad_gain_curve
+    active = [False] * n_frames
+    in_speech = False
+    for idx_f, p in enumerate(probs):
+        if not in_speech and p >= 0.35:
+            in_speech = True
+        elif in_speech and p < 0.20:
+            in_speech = False
+        active[idx_f] = in_speech
+    padded = list(active)
+    for idx_f in range(n_frames):
+        if active[idx_f] and (idx_f == 0 or not active[idx_f - 1]):
+            for j in range(max(0, idx_f - 3), idx_f):
+                padded[j] = True
+        if active[idx_f] and (idx_f == n_frames - 1 or not active[idx_f + 1]):
+            for j in range(idx_f + 1, min(n_frames, idx_f + 1 + 6)):
+                padded[j] = True
+    frame_gains = np.where(np.asarray(padded), 1.0, floor_gain).astype(np.float32)
+    samples_per_frame = (512.0 * float(sr)) / 16000.0
+    frame_indices = np.minimum(
+        n_frames - 1, (np.arange(num_samples_short, dtype=np.float64) / samples_per_frame).astype(np.int64)
+    )
+    target = frame_gains[frame_indices]
+    a_c = float(np.exp(-1.0 / (0.015 * sr)))
+    r_c = float(np.exp(-1.0 / (0.040 * sr)))
+    scalar = np.empty(num_samples_short, dtype=np.float32)
+    cur = float(target[0])
+    for i in range(num_samples_short):
+        tgt = float(target[i])
+        c = a_c if tgt > cur else r_c
+        cur = c * cur + (1.0 - c) * tgt
+        scalar[i] = cur
+    assert float(np.max(np.abs(vec_env - scalar))) < 1e-5
+
+    # Benchmark 189s (8.33M samples)
+    probs_189s = ([0.02] * 30 + [0.95] * 60) * 65
+    t0 = time.monotonic()
+    env_189s = cts.compute_vad_gain_curve(probs_189s, num_samples=8_334_900, sample_rate=44100)
+    elapsed = time.monotonic() - t0
+    assert env_189s.shape == (8_334_900,)
+    assert elapsed < 0.5
+
+    # 2. bootId in /health + DELETE /jobs/{job_id} cancels queued job cleanly
+    monkeypatch.setenv("YTCLEAN_BOOT_ID", "boot-verify-42")
+    monkeypatch.setenv("YTCLEAN_JOBS_ROOT", str(tmp_path / "jobs_cancel"))
+    cts.JOBS_ROOT = tmp_path / "jobs_cancel"
+    executed: list[str] = []
+
+    def slow_sep(*, input_path: Path, output_path: Path, preset: str, sfx_gain: float, loudnorm: bool, quality: str, on_progress=None):
+        executed.append(input_path.parent.name)
+        time.sleep(0.25)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"OK")
+        return "roformer", "Tesla T4"
+
+    app = create_tunnel_app(
+        session_token="tok-cancel",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        separation_fn=slow_sep,
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+
+    async def verify_cancel():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://tunnel.test") as client:
+            h = await client.get("/health")
+            assert h.status_code == 200
+            assert h.json()["bootId"] == "boot-verify-42"
+
+            r1 = await client.post(
+                "/jobs",
+                headers={"Authorization": "Bearer tok-cancel"},
+                files={"file": ("a.m4a", b"A", "audio/mp4")},
+                data={"preset": "speech_only"},
+            )
+            r2 = await client.post(
+                "/jobs",
+                headers={"Authorization": "Bearer tok-cancel"},
+                files={"file": ("b.m4a", b"B", "audio/mp4")},
+                data={"preset": "speech_only"},
+            )
+            j1, j2 = r1.json()["jobId"], r2.json()["jobId"]
+            d = await client.delete(f"/jobs/{j2}", headers={"Authorization": "Bearer tok-cancel"})
+            assert d.status_code == 200
+            assert d.json()["status"] == "error"
+
+            for _ in range(40):
+                st1 = (await client.get(f"/jobs/{j1}", headers={"Authorization": "Bearer tok-cancel"})).json()
+                if st1["status"] == "done":
+                    break
+                await asyncio.sleep(0.02)
+            assert st1["status"] == "done"
+            await asyncio.sleep(0.05)
+            assert executed == [j1]
+
+    asyncio.run(verify_cancel())

@@ -13,6 +13,7 @@ import {
   describeDirectColabFailure,
 } from "../colabConnect.ts";
 import { redactSecrets } from "../redact.ts";
+import { humanizeStageDetail } from "../smartRouter.ts";
 
 describe("colabConnect deep-links, direct auth, and redaction", () => {
   afterEach(() => {
@@ -222,5 +223,38 @@ describe("colabConnect deep-links, direct auth, and redaction", () => {
     expect(pollCount).toBe(2);
     expect(pcts[0]).toBeGreaterThan(30);
     expect(finalSnap.status).toBe("done");
+  });
+
+  it("humanizes Colab queue/loading stages and sends DELETE /jobs/{id} on abort", async () => {
+    expect(humanizeStageDetail("Queued (#2 on Colab GPU)...", 33, "en").label).toContain("queue");
+    expect(humanizeStageDetail("Queued (#2 on Colab GPU)...", 33, "ar").label).toContain("طابور");
+    expect(humanizeStageDetail("Loading Mel-Band RoFormer on Colab GPU (12s)", 48, "en").label).toContain("Loading Colab");
+    expect(humanizeStageDetail("Loading Mel-Band RoFormer on Colab GPU (12s)", 48, "ar").label).toContain("تحميل نموذج كولاب");
+
+    const deletedUrls: string[] = [];
+    const ctrl = new AbortController();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://t4.trycloudflare.com/jobs/j-abort/events") {
+        ctrl.abort();
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (url === "https://t4.trycloudflare.com/jobs/j-abort" && init?.method === "DELETE") {
+        deletedUrls.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    await expect(
+      awaitTunnelJobProgress({
+        base: "https://t4.trycloudflare.com",
+        jobId: "j-abort",
+        authHeaders: { Authorization: "Bearer sec" },
+        isTerminalError: () => false,
+        signal: ctrl.signal,
+      })
+    ).rejects.toThrow("Aborted");
+    expect(deletedUrls).toEqual(["https://t4.trycloudflare.com/jobs/j-abort"]);
   });
 });

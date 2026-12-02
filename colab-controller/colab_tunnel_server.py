@@ -78,6 +78,8 @@ class JobRecord:
     gpu_name: str = ""
     elapsed_sec: float = 0.0
     error: str = ""
+    cancelled: bool = False
+    started_at: float = 0.0
     created_at: float = field(default_factory=time.monotonic)
     finished_at: float = 0.0
     updated_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -118,7 +120,7 @@ def _stamp_cors_corp_headers(
 ) -> Response:
     allow_origin = _resolve_cors_origin(request_origin, allowed)
     response.headers["Access-Control-Allow-Origin"] = allow_origin
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = (
         "Authorization, Content-Type, X-Session-Token"
     )
@@ -471,12 +473,22 @@ def compute_vad_gain_curve(
     attack_coeff = float(np.exp(-1.0 / (max(1.0, attack_ms) / 1000.0 * sample_rate)))
     release_coeff = float(np.exp(-1.0 / (max(1.0, release_ms) / 1000.0 * sample_rate)))
     envelope = np.empty(num_samples, dtype=np.float32)
+    change_idx = np.flatnonzero(target_curve[1:] != target_curve[:-1]) + 1
+    starts = np.concatenate((np.array([0], dtype=np.int64), change_idx))
+    ends = np.concatenate((change_idx, np.array([num_samples], dtype=np.int64)))
     cur = float(target_curve[0])
-    for i in range(num_samples):
-        tgt = float(target_curve[i])
+    for s, e in zip(starts, ends):
+        tgt = float(target_curve[s])
+        if s == 0:
+            envelope[0:e] = tgt
+            cur = tgt
+            continue
+        seg_len = int(e - s)
         coeff = attack_coeff if tgt > cur else release_coeff
-        cur = coeff * cur + (1.0 - coeff) * tgt
-        envelope[i] = cur
+        k = np.arange(1, seg_len + 1, dtype=np.float64)
+        seg = tgt + (cur - tgt) * (coeff ** k)
+        envelope[s:e] = seg.astype(np.float32)
+        cur = float(seg[-1])
     return envelope
 
 
@@ -509,11 +521,13 @@ def apply_silero_vad_gate(
     else:
         out_len = max(1, int(round(num_samples * 16000.0 / float(sample_rate))))
         ratio = float(sample_rate) / 16000.0
-        mono_16k = np.empty(out_len, dtype=np.float32)
-        for i in range(out_len):
-            s = int(i * ratio)
-            e = min(num_samples, max(s + 1, int((i + 1) * ratio)))
-            mono_16k[i] = float(np.mean(mono[s:e]))
+        cs = np.empty(num_samples + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(mono, dtype=np.float64, out=cs[1:])
+        idx = np.arange(out_len, dtype=np.float64)
+        starts = (idx * ratio).astype(np.int64)
+        ends = np.minimum(num_samples, np.maximum(starts + 1, ((idx + 1.0) * ratio).astype(np.int64)))
+        mono_16k = ((cs[ends] - cs[starts]) / (ends - starts)).astype(np.float32)
 
     vad_model.reset_states()
     probs: list[float] = []
@@ -825,6 +839,7 @@ def create_tunnel_app(
             bg_tasks.clear()
 
     app = FastAPI(title="YT Clean Colab GPU Tunnel", version="2.0.0", lifespan=lifespan)
+    boot_id = os.environ.get("YTCLEAN_BOOT_ID", "").strip() or uuid.uuid4().hex[:12]
     gpu_semaphore = asyncio.Semaphore(1)
     jobs: dict[str, JobRecord] = {}
     fifo_order: list[str] = []
@@ -950,12 +965,18 @@ def create_tunnel_app(
             loop.call_soon_threadsafe(_notify_job_updated, rec)
 
         try:
+            if rec.cancelled:
+                return
             async with gpu_semaphore:
+                if rec.cancelled:
+                    return
                 touch_activity()
                 rec.status = "running"
+                rec.started_at = time.monotonic()
                 rec.pct = max(rec.pct, 18.0)
                 rec.detail = "Separating music on Colab GPU..."
                 _notify_job_updated(rec)
+                logger.info("Job %s started (preset=%s, quality=%s)", rec.job_id, rec.preset, rec.quality)
                 t0 = time.monotonic()
                 assert rec.input_path is not None and rec.output_path is not None
 
@@ -989,6 +1010,7 @@ def create_tunnel_app(
                 rec.detail = "Done"
                 rec.status = "done"
                 rec.finished_at = time.monotonic()
+                logger.info("Job %s done in %.2fs (%s)", rec.job_id, rec.elapsed_sec, rec.model_used)
                 touch_activity()
                 _notify_job_updated(rec)
 
@@ -1001,6 +1023,7 @@ def create_tunnel_app(
                         allowed_origins=origins,
                     )
         except Exception as exc:
+            logger.exception("Job %s failed: %s", rec.job_id, exc)
             rec.status = "error"
             rec.error = str(exc) or "Separation failed on Colab GPU"
             rec.detail = rec.error
@@ -1014,6 +1037,15 @@ def create_tunnel_app(
                 except OSError:
                     pass
 
+    def _active_job_age_sec() -> int:
+        now = time.monotonic()
+        ages = [
+            int(now - j.started_at)
+            for j in jobs.values()
+            if j.status == "running" and j.started_at > 0
+        ]
+        return max(ages) if ages else 0
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         active = count_active_jobs()
@@ -1021,12 +1053,15 @@ def create_tunnel_app(
         idle_elapsed = max(0, int(time.monotonic() - activity_state["last_activity_ts"]))
         return {
             "ok": True,
+            "bootId": boot_id,
+            "pid": os.getpid(),
             "gpuName": _get_gpu_name(),
             "gpuTier": os.environ.get("YTCLEAN_GPU_TIER", ""),
             "modelReady": bool("roformer_sep" in _MODEL_STATE or "dbs_tiger_model" in _MODEL_STATE),
             "roformerReady": "roformer_sep" in _MODEL_STATE,
             "vadReady": "silero_vad" in _MODEL_STATE,
             "activeJobs": active,
+            "activeJobAgeSec": _active_job_age_sec(),
             "queueDepth": queued,
             "idleSec": idle_elapsed,
             "idleTimeoutSec": idle_sec_limit,
@@ -1040,11 +1075,14 @@ def create_tunnel_app(
         queued = sum(1 for j in jobs.values() if j.status == "queued")
         return {
             "ok": True,
+            "bootId": boot_id,
+            "pid": os.getpid(),
             "gpuName": _get_gpu_name(),
             "modelReady": bool("roformer_sep" in _MODEL_STATE or "dbs_tiger_model" in _MODEL_STATE),
             "roformerReady": "roformer_sep" in _MODEL_STATE,
             "vadReady": "silero_vad" in _MODEL_STATE,
             "activeJobs": active,
+            "activeJobAgeSec": _active_job_age_sec(),
             "queueDepth": queued,
         }
 
@@ -1152,6 +1190,27 @@ def create_tunnel_app(
         if not rec:
             raise HTTPException(status_code=404, detail="Job not found or expired.")
         return _serialize_job(rec)
+
+    @app.delete("/jobs/{job_id}")
+    async def cancel_job(job_id: str, request: Request) -> dict[str, Any]:
+        require_session_token(request)
+        touch_activity()
+        rec = jobs.get(job_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Job not found or expired.")
+        rec.cancelled = True
+        if rec.status == "queued":
+            rec.status = "error"
+            rec.error = "Cancelled"
+            rec.detail = "Cancelled"
+            rec.finished_at = time.monotonic()
+            _notify_job_updated(rec)
+            if rec.input_path and rec.input_path.is_file():
+                try:
+                    rec.input_path.unlink()
+                except OSError:
+                    pass
+        return {"ok": True, "jobId": job_id, "status": rec.status}
 
     @app.get("/jobs/{job_id}/events")
     async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:

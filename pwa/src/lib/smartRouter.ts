@@ -344,6 +344,20 @@ export function humanizeStageDetail(
     };
   }
 
+  if (lower.includes("queued")) {
+    return {
+      step: 2,
+      label: isAr ? "في انتظار طابور كولاب GPU…" : "Waiting in Colab GPU queue…",
+    };
+  }
+
+  if (lower.includes("loading mel-band") || lower.includes("loading roformer")) {
+    return {
+      step: 2,
+      label: isAr ? "تحميل نموذج كولاب (أول مرة)…" : "Loading Colab AI model (first run)…",
+    };
+  }
+
   if (lower.includes("loading ai engine") || lower.includes("loading engine")) {
     return {
       step: 2,

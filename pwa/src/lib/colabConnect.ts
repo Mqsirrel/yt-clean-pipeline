@@ -332,6 +332,21 @@ function readChunkWithTimeout(
   });
 }
 
+function cancelColabJobBestEffort(
+  base: string,
+  jobId: string,
+  authHeaders: Record<string, string>
+): void {
+  try {
+    void fetch(`${base}/jobs/${jobId}`, {
+      method: "DELETE",
+      headers: authHeaders,
+    }).catch(() => {});
+  } catch {
+    // Best-effort cancellation on abort
+  }
+}
+
 export async function pollColabJobToCompletion(params: {
   tunnelUrl: string;
   authHeaders: Record<string, string>;
@@ -341,24 +356,31 @@ export async function pollColabJobToCompletion(params: {
 }): Promise<TunnelJobSnapshot> {
   const { tunnelUrl, authHeaders, jobId, onProgress, signal } = params;
   const startedAt = Date.now();
-  while (Date.now() - startedAt < JOB_MAX_WAIT_MS) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const res = await retryTunnelRequest(
-      () => fetch(`${tunnelUrl}/jobs/${jobId}`, { method: "GET", headers: authHeaders, signal }),
-      { attempts: 4, baseDelayMs: 1200, signal }
-    );
-    if (res.status === 404 || res.status === 401 || res.status === 530) {
-      throw new Error(`Colab job expired or tunnel unavailable (${res.status}).`);
+  try {
+    while (Date.now() - startedAt < JOB_MAX_WAIT_MS) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const res = await retryTunnelRequest(
+        () => fetch(`${tunnelUrl}/jobs/${jobId}`, { method: "GET", headers: authHeaders, signal }),
+        { attempts: 4, baseDelayMs: 1200, signal }
+      );
+      if (res.status === 404 || res.status === 401 || res.status === 530) {
+        throw new Error(`Colab job expired or tunnel unavailable (${res.status}).`);
+      }
+      if (!res.ok) throw new Error(`Colab job status error (${res.status}).`);
+      const snap = (await res.json()) as TunnelJobSnapshot;
+      const { mappedPct, detail } = mapSnapProgress(snap);
+      onProgress?.(mappedPct, detail);
+      if (snap.status === "done") return snap;
+      if (snap.status === "error") throw new Error(snap.error || "Colab GPU separation failed.");
+      await waitWithAbort(POLL_INTERVAL_MS, signal);
     }
-    if (!res.ok) throw new Error(`Colab job status error (${res.status}).`);
-    const snap = (await res.json()) as TunnelJobSnapshot;
-    const { mappedPct, detail } = mapSnapProgress(snap);
-    onProgress?.(mappedPct, detail);
-    if (snap.status === "done") return snap;
-    if (snap.status === "error") throw new Error(snap.error || "Colab GPU separation failed.");
-    await waitWithAbort(POLL_INTERVAL_MS, signal);
+    throw new Error("Colab GPU job timed out.");
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      cancelColabJobBestEffort(tunnelUrl, jobId, authHeaders);
+    }
+    throw err;
   }
-  throw new Error("Colab GPU job timed out.");
 }
 
 /**
@@ -434,7 +456,10 @@ export async function awaitTunnelJobProgress(params: {
       }
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      cancelColabJobBestEffort(base, jobId, authHeaders);
+      throw err;
+    }
     if (serverFailed || isTerminalError(err)) throw err;
   }
   return pollColabJobToCompletion({ tunnelUrl: base, authHeaders, jobId, onProgress, signal });
