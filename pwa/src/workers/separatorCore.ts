@@ -354,8 +354,10 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         vadLoadFailedKey = baseUrl;
         return null;
       }
-      // In unit tests with custom separateFn and no explicit loadVadSession/fetchFn VAD mock,
-      // skip fetching Silero VAD if it isn't hosted so legacy mock tests stay fast & clean.
+      if (deps.loadSession && !deps.fetchFn) {
+        vadLoadFailedKey = baseUrl;
+        return null;
+      }
       const vadEntry = getSileroVadEntry();
       const vadUrl = getSameOriginVadUrl(baseUrl);
       const store = await openCache("audio-neural");
