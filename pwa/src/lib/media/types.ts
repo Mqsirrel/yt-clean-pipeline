@@ -64,6 +64,7 @@ export interface StreamSeparateRemuxParams {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   loudnorm: boolean;
+  vadGate?: boolean;
   dualTrack?: boolean;
   denoiseTta?: boolean;
   cascadeSpleeter?: boolean;

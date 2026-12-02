@@ -63,6 +63,8 @@ export interface Messages {
   sfxHigh: string;
   evenVolume: string;
   evenVolumeDesc: string;
+  vadGateLabel: string;
+  vadGateDesc: string;
   removeMusic: string;
   preview10s: string;
   previewing: string;

@@ -45,6 +45,8 @@ export const EN_MESSAGES: Messages = {
   sfxHigh: "High 125%",
   evenVolume: "Normalize volume",
   evenVolumeDesc: "Raises quiet speech",
+  vadGateLabel: "Mute music between talks",
+  vadGateDesc: "Silero VAD silences residual music in pauses (-42 dB)",
   removeMusic: "Remove music",
   preview10s: "10s preview",
   previewing: "Previewing…",

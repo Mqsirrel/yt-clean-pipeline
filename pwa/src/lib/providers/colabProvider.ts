@@ -29,6 +29,7 @@ export interface RunColabJobParams {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   loudnorm: boolean;
+  vadGate?: boolean;
   dualTrack: boolean;
   quality: "fast" | "studio";
   pushToken?: string;
@@ -85,6 +86,7 @@ export async function runColabJob(params: RunColabJobParams): Promise<ProviderOu
     preset: params.preset,
     sfxGain: params.sfxGain,
     loudnorm: params.loudnorm,
+    vadGate: params.vadGate ?? true,
     quality: params.quality,
     title: params.title,
     pushToken: params.pushToken,

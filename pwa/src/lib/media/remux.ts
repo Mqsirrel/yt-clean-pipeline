@@ -58,6 +58,7 @@ export async function runFullDecodeFallback(params: {
   preset: StreamSeparateRemuxParams["preset"];
   sfxGain: number;
   loudnorm: boolean;
+  vadGate?: boolean;
   dualTrack: boolean;
   denoiseTta: boolean;
   cascadeSpleeter: boolean;
@@ -90,6 +91,7 @@ export async function runFullDecodeFallback(params: {
     preset: params.preset,
     sfxGain: params.sfxGain,
     loudnorm: params.loudnorm,
+    vadGate: params.vadGate,
     denoiseTta: params.denoiseTta,
     cascadeSpleeter: params.cascadeSpleeter,
     lowRam: params.effectiveLowRam,

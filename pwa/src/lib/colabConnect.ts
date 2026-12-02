@@ -218,3 +218,47 @@ export async function checkDirectColabHealth(
     };
   }
 }
+
+const TRANSIENT_TUNNEL_STATUSES = new Set([502, 503, 504, 530]);
+
+/**
+ * Retry a direct Colab tunnel request through transient Cloudflare Quick Tunnel hiccups
+ * (502/503/504/530 or network blips, e.g. iOS briefly suspending the tab) before giving up.
+ * 401 is never retried: it means the session token is wrong or expired.
+ */
+export async function retryTunnelRequest(
+  send: () => Promise<Response>,
+  opts: { attempts?: number; baseDelayMs?: number; signal?: AbortSignal } = {}
+): Promise<Response> {
+  const attempts = Math.max(1, opts.attempts ?? 4);
+  const baseDelayMs = opts.baseDelayMs ?? 1500;
+  let lastErr: unknown = null;
+  let lastRes: Response | null = null;
+  for (let i = 0; i < attempts; i++) {
+    if (opts.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    try {
+      const res = await send();
+      if (!TRANSIENT_TUNNEL_STATUSES.has(res.status)) return res;
+      lastRes = res;
+      lastErr = null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      lastErr = err;
+      lastRes = null;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, baseDelayMs * (i + 1)));
+    }
+  }
+  if (lastRes) return lastRes;
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/** Specific, actionable message for a failed direct Colab submit (keeps status for diagnostics). */
+export function describeDirectColabFailure(status: number | null, err?: unknown): string {
+  if (status === 401) {
+    return "Colab token is invalid or expired (HTTP 401) — re-run the Colab cell and scan the new QR code.";
+  }
+  const detail = status ? `HTTP ${status}` : err instanceof Error ? err.message : "network error";
+  return `Colab GPU tunnel unreachable (${detail}) after retries — keep the Colab tab open; re-run the cell only if it keeps failing.`;
+}

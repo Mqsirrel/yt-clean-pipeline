@@ -77,6 +77,7 @@ export type WorkerRequest =
       sfxGain: number;
       loudnorm: boolean;
       postCleanup?: boolean;
+      vadGate?: boolean;
       denoiseTta?: boolean;
       cascadeSpleeter?: boolean;
       lowRam?: boolean;
@@ -92,6 +93,7 @@ export type WorkerRequest =
       preset: "speech_sfx" | "speech_only";
       sfxGain: number;
       loudnorm: boolean;
+      vadGate?: boolean;
       denoiseTta?: boolean;
       cascadeSpleeter?: boolean;
       lowRam?: boolean;
@@ -406,11 +408,12 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
       sfxGain: number;
       loudnorm: boolean;
       postCleanup: boolean;
+      vadGate?: boolean;
       sampleRate: number;
       baseUrl: string;
     }
   ): Promise<Float32Array[]> {
-    const useVad = opts.postCleanup && opts.preset === "speech_only";
+    const useVad = opts.postCleanup && opts.preset === "speech_only" && (opts.vadGate ?? true);
     const vadSess = useVad ? await getOrCreateVadSession(opts.baseUrl) : null;
     let out = mixAndNormalizeStems(dialogue, effects, {
       preset: opts.preset,
@@ -710,6 +713,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
     sfxGain: number;
     loudnorm: boolean;
     postCleanup: boolean;
+    vadGate?: boolean;
     denoiseTta?: boolean;
     cascadeSpleeter?: boolean;
     lowRam: boolean;
@@ -737,6 +741,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         sfxGain: 0,
         loudnorm: params.loudnorm,
         postCleanup: params.postCleanup,
+        vadGate: params.vadGate,
         sampleRate: params.sampleRate,
         baseUrl: params.baseUrl,
       });
@@ -807,6 +812,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         sfxGain: 0,
         loudnorm: params.loudnorm,
         postCleanup: params.postCleanup,
+        vadGate: params.vadGate,
         sampleRate: params.sampleRate,
         baseUrl: params.baseUrl,
       });
@@ -832,6 +838,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         sfxGain: 0,
         loudnorm: params.loudnorm,
         postCleanup: params.postCleanup,
+        vadGate: params.vadGate,
         sampleRate: params.sampleRate,
         baseUrl: params.baseUrl,
       });
@@ -871,6 +878,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
         sfxGain: params.sfxGain,
         loudnorm: params.loudnorm,
         postCleanup: params.postCleanup,
+        vadGate: params.vadGate,
         sampleRate: params.sampleRate,
         baseUrl: params.baseUrl,
       }
@@ -946,6 +954,7 @@ export function createSeparatorCore(deps: SeparatorCoreDeps = {}) {
               sfxGain: msg.sfxGain,
               loudnorm: params.applyLoudnorm,
               postCleanup: params.postCleanup,
+              vadGate: msg.vadGate,
               denoiseTta: Boolean(msg.denoiseTta),
               cascadeSpleeter: allowCascade && model === "kim" && Boolean(msg.cascadeSpleeter),
               lowRam: effectiveLowRam,

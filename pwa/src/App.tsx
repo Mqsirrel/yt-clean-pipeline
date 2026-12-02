@@ -149,6 +149,7 @@ const LS_PROC_PREF = "ytclean_proc_pref";
 const LS_QUALITY_PREF = "ytclean_quality_pref";
 const LS_SFX_LEVEL = "ytclean_sfx_level";
 const LS_LOUDNORM = "ytclean_loudnorm";
+const LS_VAD_GATE = "ytclean_vad_gate";
 const LS_DUAL_TRACK = "ytclean_dual_track";
 const LS_RESTORE_VOICE = "ytclean_restore_voice";
 
@@ -193,6 +194,14 @@ export default function App() {
   const [loudnorm, setLoudnorm] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(LS_LOUDNORM);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [vadGate, setVadGate] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(LS_VAD_GATE);
       return saved === null ? true : saved === "true";
     } catch {
       return true;
@@ -581,12 +590,13 @@ export default function App() {
       localStorage.setItem(LS_QUALITY_PREF, qualityPref);
       localStorage.setItem(LS_SFX_LEVEL, sfxLevel);
       localStorage.setItem(LS_LOUDNORM, String(loudnorm));
+      localStorage.setItem(LS_VAD_GATE, String(vadGate));
       localStorage.setItem(LS_DUAL_TRACK, String(dualTrack));
       localStorage.setItem(LS_RESTORE_VOICE, String(restoreVoice));
     } catch {
       // Ignore storage quota errors
     }
-  }, [processingPref, qualityPref, sfxLevel, loudnorm, dualTrack, restoreVoice]);
+  }, [processingPref, qualityPref, sfxLevel, loudnorm, vadGate, dualTrack, restoreVoice]);
 
   useEffect(() => {
     if (!processing) return;
@@ -741,6 +751,7 @@ export default function App() {
         preset,
         sfxGain: SFX_GAIN_MAP[sfxLevel],
         loudnorm,
+        vadGate,
         cascadeSpleeter: previewCascadeSpleeter,
         lowRam: isMobile || safeLowRam,
         forceSingleThread: safeLowRam,
@@ -950,6 +961,7 @@ export default function App() {
         preset,
         sfxGain,
         loudnorm,
+        vadGate,
         dualTrack,
         cascadeSpleeter: modelToUse === "kim" && plan.cascadeSpleeter,
         safeLowRam,
@@ -993,6 +1005,7 @@ export default function App() {
           preset,
           sfxGain,
           loudnorm,
+          vadGate,
           dualTrack,
           quality: qualityPref === "high" ? "studio" : "fast",
           pushToken,
@@ -2055,6 +2068,8 @@ export default function App() {
                 onChangeSfxLevel={setSfxLevel}
                 loudnorm={loudnorm}
                 onChangeLoudnorm={setLoudnorm}
+                vadGate={vadGate}
+                onChangeVadGate={setVadGate}
                 dualTrack={dualTrack}
                 onChangeDualTrack={setDualTrack}
                 restoreVoice={restoreVoice}

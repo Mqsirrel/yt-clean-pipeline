@@ -45,6 +45,8 @@ export const AR_MESSAGES: Messages = {
   sfxHigh: "عالي 125%",
   evenVolume: "توحيد الصوت",
   evenVolumeDesc: "يرفع الصوت المنخفض",
+  vadGateLabel: "كتم الموسيقى بين الكلام",
+  vadGateDesc: "يكتم بقايا الموسيقى أثناء السكوت بالذكاء الاصطناعي (-42 ديسيبل)",
   removeMusic: "إزالة الموسيقى",
   preview10s: "معاينة 10 ث",
   previewing: "تجهيز المعاينة…",

@@ -443,6 +443,35 @@ describe("separatorCore session flags, mrx-dq & tiger WebGPU gating", () => {
     expect(loadSession.mock.calls[0]?.[1]?.backend).toBe("wasm");
     expect(loadSession.mock.calls[0]?.[1]?.threads).toBe(2);
     expect(sent.at(-1)?.backendUsed).toBe("wasm");
+
+    // Passing vadGate: false skips Silero VAD fetch/session load even with speech_only + postCleanup
+    const fetchSpy = vi.fn(async () => new Response("Not Found", { status: 404 }));
+    const noVadCore = createSeparatorCore({
+      loadSession: loadSession as never,
+      separateFn: separateFn as never,
+      fetchFn: fetchSpy as never,
+      openCache: async () => fakeCache,
+      hasWebGpu: async () => false,
+      isCrossOriginIsolated: () => false,
+      getHardwareConcurrency: () => 4,
+    });
+    await noVadCore.handleMessage(
+      {
+        type: "separate_chunk",
+        id: "t_novad",
+        channelData: [new Float32Array(500).fill(0.1)],
+        sampleRate: 44100,
+        model: "tiger",
+        preset: "speech_only",
+        sfxGain: 0,
+        loudnorm: false,
+        postCleanup: true,
+        vadGate: false,
+        baseUrl,
+      },
+      () => {}
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
 });

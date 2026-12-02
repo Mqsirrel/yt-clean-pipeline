@@ -26,6 +26,8 @@ interface Props {
   onChangeSfxLevel: (next: SfxLevel) => void;
   loudnorm: boolean;
   onChangeLoudnorm: (next: boolean) => void;
+  vadGate: boolean;
+  onChangeVadGate: (next: boolean) => void;
   dualTrack: boolean;
   onChangeDualTrack: (next: boolean) => void;
   restoreVoice: boolean;
@@ -51,6 +53,8 @@ export function OptionsDrawer({
   onChangeSfxLevel,
   loudnorm,
   onChangeLoudnorm,
+  vadGate,
+  onChangeVadGate,
   dualTrack,
   onChangeDualTrack,
   restoreVoice,
@@ -193,6 +197,21 @@ export function OptionsDrawer({
               className="h-4 w-4 accent-[var(--accent)]"
             />
           </label>
+
+          {preset === "speech_only" && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+              <div>
+                <p className="text-xs font-medium text-[var(--ink-primary)]">{t.vadGateLabel}</p>
+                <p className="text-[11px] text-[var(--ink-secondary)]">{t.vadGateDesc}</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={vadGate}
+                onChange={(e) => onChangeVadGate(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </label>
+          )}
 
           <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
             <div>

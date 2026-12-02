@@ -1,3 +1,4 @@
+import { describeDirectColabFailure, retryTunnelRequest } from "./colabConnect.ts";
 import { logDiag } from "./diagnostics.ts";
 
 export type ColabLifecycleStatus = "sleeping" | "waking" | "ready" | "error";
@@ -43,6 +44,7 @@ export interface ColabJobParams {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   loudnorm: boolean;
+  vadGate?: boolean;
   quality: "fast" | "studio";
   title?: string;
   pushToken?: string;
@@ -475,6 +477,7 @@ export async function submitAndAwaitColabJob(
     form.append("preset", preset);
     form.append("sfx_gain", String(sfxGain));
     form.append("loudnorm", String(loudnorm));
+    form.append("vad_gate", String(params.vadGate ?? true));
     form.append("quality", quality);
     if (title) form.append("title", title);
     if (pushToken && pushOrigin) {
@@ -494,7 +497,8 @@ export async function submitAndAwaitColabJob(
   let submitRes: Response | null = null;
   let networkErr: unknown = null;
   try {
-    submitRes = await postJob(target.tunnelUrl, target.sessionToken);
+    const send = () => postJob(target.tunnelUrl, target.sessionToken);
+    submitRes = isDirect ? await retryTunnelRequest(send, { signal }) : await send();
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     networkErr = err;
@@ -510,7 +514,7 @@ export async function submitAndAwaitColabJob(
     submitRes.status === 530
   ) {
     if (isDirect) {
-      throw new Error("Colab GPU session disconnected — re-run the Colab cell to reconnect.");
+      throw new Error(describeDirectColabFailure(submitRes?.status ?? null, networkErr));
     }
     if (runId) {
       logDiag("fallback", {

@@ -16,6 +16,7 @@ export interface RunDeviceJobParams {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   loudnorm: boolean;
+  vadGate?: boolean;
   dualTrack: boolean;
   cascadeSpleeter: boolean;
   safeLowRam: boolean;
@@ -49,6 +50,7 @@ export async function runDeviceJob(params: RunDeviceJobParams): Promise<Provider
     preset: params.preset,
     sfxGain: params.sfxGain,
     loudnorm: params.loudnorm,
+    vadGate: params.vadGate,
     dualTrack: params.dualTrack,
     cascadeSpleeter: params.cascadeSpleeter,
     safeLowRam: params.safeLowRam,

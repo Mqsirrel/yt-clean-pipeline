@@ -217,6 +217,7 @@ export class OfflineSeparatorClient {
     sfxGain: number;
     loudnorm?: boolean;
     postCleanup?: boolean;
+    vadGate?: boolean;
     denoiseTta?: boolean;
     cascadeSpleeter?: boolean;
     lowRam?: boolean;
@@ -240,6 +241,7 @@ export class OfflineSeparatorClient {
         sfxGain: params.sfxGain,
         loudnorm: Boolean(params.loudnorm),
         postCleanup: params.postCleanup ?? true,
+        vadGate: params.vadGate ?? true,
         denoiseTta: Boolean(params.denoiseTta),
         cascadeSpleeter: Boolean(params.cascadeSpleeter),
         lowRam: params.lowRam,
@@ -267,6 +269,7 @@ export class OfflineSeparatorClient {
     preset: "speech_sfx" | "speech_only";
     sfxGain: number;
     loudnorm: boolean;
+    vadGate?: boolean;
     denoiseTta?: boolean;
     cascadeSpleeter?: boolean;
     lowRam?: boolean;
@@ -290,6 +293,7 @@ export class OfflineSeparatorClient {
         preset: params.preset,
         sfxGain: params.sfxGain,
         loudnorm: params.loudnorm,
+        vadGate: params.vadGate ?? true,
         denoiseTta: Boolean(params.denoiseTta),
         cascadeSpleeter: Boolean(params.cascadeSpleeter),
         lowRam: params.lowRam,

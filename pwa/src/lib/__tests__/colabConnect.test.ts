@@ -8,6 +8,8 @@ import {
   extractColabDeepLinkFromLocation,
   isAllowedTunnelUrl,
   parseColabConnectInput,
+  retryTunnelRequest,
+  describeDirectColabFailure,
 } from "../colabConnect.ts";
 import { redactSecrets } from "../redact.ts";
 
@@ -88,6 +90,8 @@ describe("colabConnect deep-links, direct auth, and redaction", () => {
       }
       if (url === "https://t4.trycloudflare.com/jobs") {
         expect(headers.Authorization).toBe("Bearer sec-direct-1");
+        const form = init?.body as FormData;
+        expect(form.get("vad_gate")).toBe("false");
         return new Response(JSON.stringify({ jobId: "j-direct", queuePosition: 0 }), { status: 202 });
       }
       if (url === "https://t4.trycloudflare.com/jobs/j-direct/events") {
@@ -130,11 +134,41 @@ describe("colabConnect deep-links, direct auth, and redaction", () => {
       preset: "speech_only",
       sfxGain: 0,
       loudnorm: true,
+      vadGate: false,
       quality: "studio",
     });
 
     expect(res.modelUsed).toBe("vocals_mel_band_roformer.ckpt");
     expect(res.cleanBlob.size).toBe(4);
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/wake"))).toBe(false);
+  });
+
+  it("retries transient tunnel 502/530 and network blips but never retries 401", async () => {
+    let n = 0;
+    const res = await retryTunnelRequest(
+      async () => {
+        n++;
+        if (n === 1) throw new TypeError("Load failed");
+        if (n === 2) return new Response("bad gateway", { status: 502 });
+        return new Response("ok", { status: 202 });
+      },
+      { baseDelayMs: 1 }
+    );
+    expect(res.status).toBe(202);
+    expect(n).toBe(3);
+
+    let m = 0;
+    const unauth = await retryTunnelRequest(
+      async () => {
+        m++;
+        return new Response("no", { status: 401 });
+      },
+      { baseDelayMs: 1 }
+    );
+    expect(unauth.status).toBe(401);
+    expect(m).toBe(1);
+
+    expect(describeDirectColabFailure(401)).toContain("expired");
+    expect(describeDirectColabFailure(530)).toContain("HTTP 530");
   });
 });
