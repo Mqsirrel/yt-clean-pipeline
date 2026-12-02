@@ -391,7 +391,7 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     gap_db = 20.0 * float(np.log10(max(1e-8, float(env[-1]))))
     assert -45.0 <= gap_db <= -40.0
 
-    # 1-cell Colab notebook validity check
+    # 1-cell Colab notebook validity check (self-contained, no GitHub raw fetch)
     nb_path = CTRL_DIR / "YT_Clean_Colab_GPU.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
@@ -399,7 +399,17 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     assert len(code_cells) == 1
     src = "".join(code_cells[0]["source"])
     assert "colab_tunnel_server.py" in src
+    assert "raw.githubusercontent.com" not in src
     assert "trycloudflare.com" in src
     assert "#token=" in src
     assert "silero-vad" in src
     assert "audio-separator" in src
+
+    import base64
+    import re
+    import zlib
+
+    m = re.search(r'SERVER_ZLIB_B64\s*=\s*"([^"]+)"', src)
+    assert m is not None
+    embedded = zlib.decompress(base64.b64decode(m.group(1)))
+    assert embedded == (CTRL_DIR / "colab_tunnel_server.py").read_bytes()
