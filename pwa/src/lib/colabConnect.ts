@@ -262,3 +262,180 @@ export function describeDirectColabFailure(status: number | null, err?: unknown)
   const detail = status ? `HTTP ${status}` : err instanceof Error ? err.message : "network error";
   return `Colab GPU tunnel unreachable (${detail}) after retries — keep the Colab tab open; re-run the cell only if it keeps failing.`;
 }
+
+export interface TunnelJobSnapshot {
+  jobId: string;
+  status: "queued" | "running" | "done" | "error";
+  pct: number;
+  detail: string;
+  queuePosition: number;
+  elapsedSec: number;
+  modelUsed: string;
+  gpuName: string;
+  error?: string | null;
+}
+
+const POLL_INTERVAL_MS = 1500;
+const JOB_MAX_WAIT_MS = 15 * 60 * 1000;
+
+function mapSnapProgress(snap: TunnelJobSnapshot): { mappedPct: number; detail: string } {
+  const mappedPct = Math.min(89, Math.max(30, Math.round(30 + (snap.pct / 100) * 58)));
+  const detail =
+    snap.status === "queued" && snap.queuePosition > 0
+      ? `Queued (#${snap.queuePosition + 1} on Colab GPU)...`
+      : snap.detail || "Separating music on Colab GPU...";
+  return { mappedPct, detail };
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function readChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number
+): Promise<ReadableStreamReadResult<Uint8Array> | "timeout"> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve("timeout");
+      }
+    }, timeoutMs);
+    reader.read().then(
+      (chunk) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(chunk);
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+export async function pollColabJobToCompletion(params: {
+  tunnelUrl: string;
+  authHeaders: Record<string, string>;
+  jobId: string;
+  onProgress?: (pct: number, detail: string) => void;
+  signal?: AbortSignal;
+}): Promise<TunnelJobSnapshot> {
+  const { tunnelUrl, authHeaders, jobId, onProgress, signal } = params;
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < JOB_MAX_WAIT_MS) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const res = await retryTunnelRequest(
+      () => fetch(`${tunnelUrl}/jobs/${jobId}`, { method: "GET", headers: authHeaders, signal }),
+      { attempts: 4, baseDelayMs: 1200, signal }
+    );
+    if (res.status === 404 || res.status === 401 || res.status === 530) {
+      throw new Error(`Colab job expired or tunnel unavailable (${res.status}).`);
+    }
+    if (!res.ok) throw new Error(`Colab job status error (${res.status}).`);
+    const snap = (await res.json()) as TunnelJobSnapshot;
+    const { mappedPct, detail } = mapSnapProgress(snap);
+    onProgress?.(mappedPct, detail);
+    if (snap.status === "done") return snap;
+    if (snap.status === "error") throw new Error(snap.error || "Colab GPU separation failed.");
+    await waitWithAbort(POLL_INTERVAL_MS, signal);
+  }
+  throw new Error("Colab GPU job timed out.");
+}
+
+/**
+ * Watch a Colab tunnel job via SSE first, but cancel and switch to JSON polling if the stream
+ * stalls/buffers (e.g., iOS Safari WebKit holding small HTTP/2 SSE chunks).
+ */
+export async function awaitTunnelJobProgress(params: {
+  base: string;
+  jobId: string;
+  authHeaders: Record<string, string>;
+  isTerminalError: (err: unknown) => boolean;
+  sseIdleTimeoutMs?: number;
+  onProgress?: (pct: number, detail: string) => void;
+  signal?: AbortSignal;
+}): Promise<TunnelJobSnapshot> {
+  const { base, jobId, authHeaders, isTerminalError, onProgress, signal } = params;
+  const sseIdleTimeoutMs = params.sseIdleTimeoutMs ?? 6000;
+  let serverFailed = false;
+  try {
+    const sseRes = await fetch(`${base}/jobs/${jobId}/events`, {
+      method: "GET",
+      headers: authHeaders,
+      signal,
+    });
+    if (sseRes.status === 404 || sseRes.status === 401 || sseRes.status === 530) {
+      throw new Error(`Colab job expired (${sseRes.status}).`);
+    }
+    if (sseRes.ok && sseRes.body) {
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let finalSnap: TunnelJobSnapshot | null = null;
+      try {
+        while (true) {
+          const next = await readChunkWithTimeout(reader, sseIdleTimeoutMs);
+          if (next === "timeout") {
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          if (next.done) break;
+          buf += decoder.decode(next.value, { stream: true }).replace(/\r\n/g, "\n");
+          const blocks = buf.split("\n\n");
+          buf = blocks.pop() ?? "";
+          for (const block of blocks) {
+            if (!block.trim() || block.trim().startsWith(":")) continue;
+            const dataLine = block
+              .split("\n")
+              .find((ln) => ln.trim().startsWith("data:"))
+              ?.trim()
+              .slice(5)
+              .trim();
+            if (!dataLine) continue;
+            try {
+              const snap = JSON.parse(dataLine) as TunnelJobSnapshot;
+              const { mappedPct, detail } = mapSnapProgress(snap);
+              onProgress?.(mappedPct, detail);
+              if (snap.status === "done") {
+                finalSnap = snap;
+                break;
+              }
+              if (snap.status === "error") {
+                serverFailed = true;
+                throw new Error(snap.error || "Colab GPU separation failed.");
+              }
+            } catch (err) {
+              if (err instanceof Error && !err.message.includes("JSON")) throw err;
+            }
+          }
+          if (finalSnap) return finalSnap;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    if (serverFailed || isTerminalError(err)) throw err;
+  }
+  return pollColabJobToCompletion({ tunnelUrl: base, authHeaders, jobId, onProgress, signal });
+}

@@ -4,6 +4,7 @@ import {
   submitAndAwaitColabJob,
 } from "../colabClient.ts";
 import {
+  awaitTunnelJobProgress,
   checkDirectColabHealth,
   extractColabDeepLinkFromLocation,
   isAllowedTunnelUrl,
@@ -170,5 +171,56 @@ describe("colabConnect deep-links, direct auth, and redaction", () => {
 
     expect(describeDirectColabFailure(401)).toContain("expired");
     expect(describeDirectColabFailure(530)).toContain("HTTP 530");
+  });
+
+  it("cancels stalled SSE stream after idle timeout and falls back to JSON polling past 30%", async () => {
+    let canceled = false;
+    let pollCount = 0;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        canceled = true;
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://t4.trycloudflare.com/jobs/j-stall/events") {
+        return new Response(stalledStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url === "https://t4.trycloudflare.com/jobs/j-stall") {
+        pollCount++;
+        const done = pollCount >= 2;
+        return new Response(
+          JSON.stringify({
+            jobId: "j-stall",
+            status: done ? "done" : "running",
+            pct: done ? 100 : 42,
+            detail: done ? "Done" : "Separating vocals...",
+            queuePosition: 0,
+            elapsedSec: 4.5,
+            modelUsed: "vocals_mel_band_roformer.ckpt",
+            gpuName: "Tesla T4",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const pcts: number[] = [];
+    const finalSnap = await awaitTunnelJobProgress({
+      base: "https://t4.trycloudflare.com",
+      jobId: "j-stall",
+      authHeaders: { Authorization: "Bearer sec" },
+      isTerminalError: () => false,
+      sseIdleTimeoutMs: 25,
+      onProgress: (pct) => pcts.push(pct),
+    });
+    expect(canceled).toBe(true);
+    expect(pollCount).toBe(2);
+    expect(pcts[0]).toBeGreaterThan(30);
+    expect(finalSnap.status).toBe("done");
   });
 });

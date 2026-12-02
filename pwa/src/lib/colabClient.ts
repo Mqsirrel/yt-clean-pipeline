@@ -1,4 +1,8 @@
-import { describeDirectColabFailure, retryTunnelRequest } from "./colabConnect.ts";
+import {
+  awaitTunnelJobProgress,
+  describeDirectColabFailure,
+  retryTunnelRequest,
+} from "./colabConnect.ts";
 import { logDiag } from "./diagnostics.ts";
 
 export type ColabLifecycleStatus = "sleeping" | "waking" | "ready" | "error";
@@ -226,72 +230,6 @@ export async function sleepColab(
   return (await res.json()) as { status: string; stopped: boolean; message: string };
 }
 
-interface TunnelJobSnapshot {
-  jobId: string;
-  status: "queued" | "running" | "done" | "error";
-  pct: number;
-  detail: string;
-  queuePosition: number;
-  elapsedSec: number;
-  modelUsed: string;
-  gpuName: string;
-  error?: string | null;
-}
-
-async function pollColabJobToCompletion(params: {
-  tunnelUrl: string;
-  sessionToken: string;
-  jobId: string;
-  onProgress?: (pct: number, detail: string) => void;
-  signal?: AbortSignal;
-}): Promise<TunnelJobSnapshot> {
-  const { tunnelUrl, sessionToken, jobId, onProgress, signal } = params;
-  const startedAt = Date.now();
-  const maxWaitMs = 15 * 60 * 1000;
-
-  while (Date.now() - startedAt < maxWaitMs) {
-    if (signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    const res = await fetch(`${tunnelUrl}/jobs/${jobId}`, {
-      method: "GET",
-      headers: tunnelAuthHeaders(sessionToken),
-      signal,
-    });
-    if (res.status === 404 || res.status === 502 || res.status === 530) {
-      throw new Error(`Colab job expired or tunnel unavailable (${res.status}).`);
-    }
-    if (!res.ok) {
-      throw new Error(`Colab job status error (${res.status}).`);
-    }
-    const snap = (await res.json()) as TunnelJobSnapshot;
-    const mappedPct = Math.min(89, Math.max(30, Math.round(30 + (snap.pct / 100) * 58)));
-    const detail =
-      snap.status === "queued" && snap.queuePosition > 0
-        ? `Queued (#${snap.queuePosition + 1} on Colab GPU)...`
-        : snap.detail || "Separating music on Colab GPU...";
-    onProgress?.(mappedPct, detail);
-
-    if (snap.status === "done") return snap;
-    if (snap.status === "error") {
-      throw new Error(snap.error || "Colab GPU separation failed.");
-    }
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-      }, 1500);
-      const onAbort = () => {
-        clearTimeout(timer);
-        reject(new DOMException("Aborted", "AbortError"));
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
-  }
-
-  throw new Error("Colab GPU job timed out.");
-}
-
 async function awaitColabJobAndFetchResult(params: {
   tunnelUrl: string;
   sessionToken: string;
@@ -303,102 +241,26 @@ async function awaitColabJobAndFetchResult(params: {
   const { tunnelUrl, sessionToken, jobId, runId, onProgress, signal } = params;
   const base = tunnelUrl.replace(/\/+$/, "");
 
-  let finalSnap: TunnelJobSnapshot | null = null;
-  try {
-    const sseRes = await fetch(`${base}/jobs/${jobId}/events`, {
-      method: "GET",
-      headers: tunnelAuthHeaders(sessionToken),
-      signal,
-    });
-    if (sseRes.status === 404 || sseRes.status === 401 || sseRes.status === 530) {
-      throw new Error(`Colab job expired (${sseRes.status}).`);
-    }
-    if (!sseRes.ok || !sseRes.body) {
-      finalSnap = await pollColabJobToCompletion({
-        tunnelUrl: base,
-        sessionToken,
-        jobId,
-        onProgress,
-        signal,
-      });
-    } else {
-      const reader = sseRes.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buf = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const blocks = buf.split("\n\n");
-        buf = blocks.pop() ?? "";
-        for (const block of blocks) {
-          if (!block.trim() || block.trim().startsWith(":")) continue;
-          const dataLine = block
-            .split("\n")
-            .find((ln) => ln.trim().startsWith("data:"))
-            ?.trim()
-            .slice(5)
-            .trim();
-          if (!dataLine) continue;
-          try {
-            const snap = JSON.parse(dataLine) as TunnelJobSnapshot;
-            const mappedPct = Math.min(89, Math.max(30, Math.round(30 + (snap.pct / 100) * 58)));
-            const detail =
-              snap.status === "queued" && snap.queuePosition > 0
-                ? `Queued (#${snap.queuePosition + 1} on Colab GPU)...`
-                : snap.detail || "Separating music on Colab GPU...";
-            onProgress?.(mappedPct, detail);
-            if (snap.status === "done") {
-              finalSnap = snap;
-              break;
-            }
-            if (snap.status === "error") {
-              throw new Error(snap.error || "Colab GPU separation failed.");
-            }
-          } catch (err) {
-            if (err instanceof Error && !err.message.includes("JSON")) {
-              throw err;
-            }
-          }
-        }
-        if (finalSnap) break;
-      }
-
-      if (!finalSnap) {
-        finalSnap = await pollColabJobToCompletion({
-          tunnelUrl: base,
-          sessionToken,
-          jobId,
-          onProgress,
-          signal,
-        });
-      }
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
-    }
-    if (isColabTerminalError(err)) {
-      throw err;
-    }
-    // Transient SSE drop (e.g. mobile network blip): fall back to status polling seamlessly
-    finalSnap = await pollColabJobToCompletion({
-      tunnelUrl: base,
-      sessionToken,
-      jobId,
-      onProgress,
-      signal,
-    });
-  }
+  const finalSnap = await awaitTunnelJobProgress({
+    base,
+    jobId,
+    authHeaders: tunnelAuthHeaders(sessionToken),
+    isTerminalError: isColabTerminalError,
+    onProgress,
+    signal,
+  });
 
   onProgress?.(90, "Downloading cleaned audio from Colab GPU...");
   const tDl0 = performance.now();
-  const resultRes = await fetch(`${base}/jobs/${jobId}/result.m4a`, {
-    method: "GET",
-    headers: tunnelAuthHeaders(sessionToken),
-    signal,
-  });
+  const resultRes = await retryTunnelRequest(
+    () =>
+      fetch(`${base}/jobs/${jobId}/result.m4a`, {
+        method: "GET",
+        headers: tunnelAuthHeaders(sessionToken),
+        signal,
+      }),
+    { attempts: 3, baseDelayMs: 1200, signal }
+  );
   if (!resultRes.ok) {
     if (runId) {
       logDiag("colab_error", { runId, stage: "download", status: resultRes.status });

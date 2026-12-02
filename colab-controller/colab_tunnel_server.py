@@ -52,7 +52,9 @@ DEFAULT_ALLOWED_ORIGINS = [
 ]
 
 _MODEL_STATE: dict[str, Any] = {}
-_MODEL_SYNC_LOCK = threading.Lock()
+_TIGER_LOCK = threading.Lock()
+_ROFORMER_LOCK = threading.Lock()
+_VAD_LOCK = threading.Lock()
 
 
 @dataclass
@@ -168,7 +170,7 @@ def _load_dbs_tiger_model() -> tuple[Any, Any, Any]:
 
     _configure_cuda_fast_math(torch)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    with _MODEL_SYNC_LOCK:
+    with _TIGER_LOCK:
         if "dbs_tiger_model" not in _MODEL_STATE:
             hf_cache = CACHE_ROOT / "hf"
             hf_cache.mkdir(parents=True, exist_ok=True)
@@ -494,7 +496,7 @@ def apply_silero_vad_gate(
         logger.info("silero_vad not installed; skipping post-separation VAD gate.")
         return stereo_ch_first
 
-    with _MODEL_SYNC_LOCK:
+    with _VAD_LOCK:
         vad_model = _MODEL_STATE.get("silero_vad")
         if vad_model is None:
             vad_model = load_silero_vad(onnx=True)
@@ -537,7 +539,7 @@ def _load_roformer_separator(out_dir: Path) -> Any:
     _configure_cuda_fast_math(torch)
     as_dir = CACHE_ROOT / "models" / "audio_separator"
     as_dir.mkdir(parents=True, exist_ok=True)
-    with _MODEL_SYNC_LOCK:
+    with _ROFORMER_LOCK:
         sep = _MODEL_STATE.get("roformer_sep")
         if sep is None:
             sep_kwargs: dict[str, Any] = {
@@ -572,6 +574,34 @@ def _load_roformer_separator(out_dir: Path) -> Any:
         return sep
 
 
+def _start_progress_ticker(
+    on_progress: ProgressHook | None,
+    *,
+    start_pct: float,
+    end_pct: float,
+    label: str,
+    interval_sec: float = 3.0,
+) -> tuple[threading.Event, threading.Thread | None]:
+    stop_ev = threading.Event()
+    if on_progress is None:
+        return stop_ev, None
+
+    def _run() -> None:
+        t0 = time.monotonic()
+        pct = start_pct
+        while not stop_ev.wait(interval_sec):
+            elapsed = int(time.monotonic() - t0)
+            pct = min(end_pct, pct + max(1.0, (end_pct - start_pct) / 14.0))
+            try:
+                on_progress(round(pct, 1), f"{label} ({elapsed}s)")
+            except Exception:
+                pass
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    return stop_ev, th
+
+
 def _separate_with_roformer(
     *,
     input_path: Path,
@@ -591,11 +621,34 @@ def _separate_with_roformer(
         audio_np, sr = _decode_audio_f32le(input_path, sample_rate=44100)
         sf.write(decoded_wav, audio_np, sr, format="WAV", subtype="FLOAT")
 
-        sep = _load_roformer_separator(tmp_dir)
+        load_stop, load_th = _start_progress_ticker(
+            on_progress,
+            start_pct=24.0,
+            end_pct=36.0,
+            label="Loading Mel-Band RoFormer on Colab GPU",
+        )
+        try:
+            sep = _load_roformer_separator(tmp_dir)
+        finally:
+            load_stop.set()
+            if load_th is not None:
+                load_th.join(timeout=0.5)
+
         gpu_name = _get_gpu_name()
         if on_progress:
             on_progress(38.0, "Separating vocals with Mel-Band RoFormer...")
-        files = sep.separate(str(decoded_wav))
+        sep_stop, sep_th = _start_progress_ticker(
+            on_progress,
+            start_pct=38.0,
+            end_pct=79.0,
+            label="Separating vocals with Mel-Band RoFormer",
+        )
+        try:
+            files = sep.separate(str(decoded_wav))
+        finally:
+            sep_stop.set()
+            if sep_th is not None:
+                sep_th.join(timeout=0.5)
         vocals_file: Path | None = None
         for f in files:
             p = Path(f) if Path(f).is_absolute() else tmp_dir / f
@@ -841,12 +894,30 @@ def create_tunnel_app(
             resp = JSONResponse({"detail": "Internal GPU tunnel error"}, status_code=500)
         return _stamp_cors_corp_headers(resp, req_origin, origins)
 
+    def _warmup_sync() -> None:
+        # Warm Silero VAD + Mel-Band RoFormer first (default speech_only mode) without blocking DBS-TIGER
+        try:
+            from silero_vad import load_silero_vad  # type: ignore[import-not-found]
+
+            with _VAD_LOCK:
+                if "silero_vad" not in _MODEL_STATE:
+                    _MODEL_STATE["silero_vad"] = load_silero_vad(onnx=True)
+        except Exception as exc:
+            logger.warning("VAD warmup skipped: %s", exc)
+        try:
+            warm_dir = CACHE_ROOT / "warmup"
+            warm_dir.mkdir(parents=True, exist_ok=True)
+            _load_roformer_separator(warm_dir)
+        except Exception as exc:
+            logger.warning("RoFormer warmup skipped; falling back to DBS-TIGER: %s", exc)
+            _load_dbs_tiger_model()
+
     async def _warmup_background() -> None:
         if activity_state["warmup_started"]:
             return
         activity_state["warmup_started"] = True
         try:
-            await asyncio.to_thread(_load_dbs_tiger_model)
+            await asyncio.to_thread(_warmup_sync)
         except Exception as exc:
             logger.warning("Background warmup skipped: %s", exc)
 
@@ -1094,6 +1165,8 @@ def create_tunnel_app(
             sub_ev = asyncio.Event()
             rec.subscribers.append(sub_ev)
             try:
+                # 2 KB padding flushes Cloudflare / iOS WebKit SSE stream buffers immediately
+                yield f": {' ' * 2048}\n\n"
                 while True:
                     sub_ev.clear()
                     touch_activity()
