@@ -1,0 +1,205 @@
+{
+  "generatedAt": "2026-12-01T18:50:10.282677+00:00",
+  "parity": {
+    "timechunk_min_snr_db": 74.11,
+    "mdxfast_min_sisnr_db": 22.39
+  },
+  "datasetSizes": {
+    "musdb": 10,
+    "speech_0db": 10,
+    "speech_6db": 10
+  },
+  "results": {
+    "A_spleeter": {
+      "musdb": {
+        "sdr": 5.93,
+        "sir": 16.34,
+        "sar": 6.63,
+        "si_sdr": 4.52
+      },
+      "speech_0db": {
+        "sdr": 9.0,
+        "sir": 18.38,
+        "sar": 9.59,
+        "si_sdr": 8.09
+      },
+      "speech_6db": {
+        "sdr": 5.12,
+        "sir": 18.34,
+        "sar": 5.64,
+        "si_sdr": 2.92
+      },
+      "speech_all": {
+        "sdr": 5.89,
+        "sir": 18.38,
+        "sar": 6.16,
+        "si_sdr": 4.69
+      },
+      "elapsed_sec": 17.38,
+      "audio_sec": 192.46,
+      "cpu_rtf": 0.09
+    },
+    "B_mdx9703": {
+      "musdb": {
+        "sdr": 7.3,
+        "sir": 17.63,
+        "sar": 8.02,
+        "si_sdr": 6.38
+      },
+      "speech_0db": {
+        "sdr": 9.49,
+        "sir": 20.34,
+        "sar": 10.25,
+        "si_sdr": 8.99
+      },
+      "speech_6db": {
+        "sdr": 5.91,
+        "sir": 19.09,
+        "sar": 6.14,
+        "si_sdr": 4.81
+      },
+      "speech_all": {
+        "sdr": 8.21,
+        "sir": 19.3,
+        "sar": 8.47,
+        "si_sdr": 7.27
+      },
+      "elapsed_sec": 95.9,
+      "audio_sec": 192.46,
+      "cpu_rtf": 0.498
+    },
+    "C_kim_fp32": {
+      "musdb": {
+        "sdr": 10.92,
+        "sir": 20.36,
+        "sar": 11.55,
+        "si_sdr": 10.57
+      },
+      "speech_0db": {
+        "sdr": 14.37,
+        "sir": 26.16,
+        "sar": 14.76,
+        "si_sdr": 14.22
+      },
+      "elapsed_sec": 190.37,
+      "audio_sec": 130.23,
+      "cpu_rtf": 1.462
+    },
+    "C16_kim_fp16": {
+      "musdb": {
+        "sdr": 10.93,
+        "sir": 20.32,
+        "sar": 11.55,
+        "si_sdr": 10.57
+      },
+      "speech_0db": {
+        "sdr": 14.37,
+        "sir": 26.11,
+        "sar": 14.76,
+        "si_sdr": 14.22
+      },
+      "speech_6db": {
+        "sdr": 10.57,
+        "sir": 24.67,
+        "sar": 10.86,
+        "si_sdr": 10.3
+      },
+      "speech_all": {
+        "sdr": 12.96,
+        "sir": 25.35,
+        "sar": 13.21,
+        "si_sdr": 12.81
+      },
+      "elapsed_sec": 281.25,
+      "audio_sec": 192.46,
+      "cpu_rtf": 1.461
+    },
+    "D_kim_tta": {
+      "musdb": {
+        "sdr": 10.95,
+        "sir": 20.3,
+        "sar": 11.58,
+        "si_sdr": 10.59
+      },
+      "speech_0db": {
+        "sdr": 14.42,
+        "sir": 26.16,
+        "sar": 14.81,
+        "si_sdr": 14.27
+      },
+      "speech_6db": {
+        "sdr": 10.69,
+        "sir": 24.37,
+        "sar": 10.99,
+        "si_sdr": 10.42
+      },
+      "speech_all": {
+        "sdr": 13.02,
+        "sir": 25.35,
+        "sar": 13.28,
+        "si_sdr": 12.89
+      },
+      "elapsed_sec": 552.54,
+      "audio_sec": 192.46,
+      "cpu_rtf": 2.871
+    },
+    "E_kim_spleeter": {
+      "musdb": {
+        "sdr": 10.87,
+        "sir": 20.47,
+        "sar": 11.45,
+        "si_sdr": 10.3
+      },
+      "speech_0db": {
+        "sdr": 14.38,
+        "sir": 26.04,
+        "sar": 14.76,
+        "si_sdr": 14.23
+      },
+      "speech_6db": {
+        "sdr": 10.57,
+        "sir": 24.81,
+        "sar": 10.86,
+        "si_sdr": 10.3
+      },
+      "speech_all": {
+        "sdr": 12.95,
+        "sir": 25.64,
+        "sar": 13.21,
+        "si_sdr": 12.82
+      },
+      "elapsed_sec": 295.3,
+      "audio_sec": 192.46,
+      "cpu_rtf": 1.534
+    },
+    "F_kim_tta_spleeter": {
+      "musdb": {
+        "sdr": 10.88,
+        "sir": 20.41,
+        "sar": 11.49,
+        "si_sdr": 10.32
+      },
+      "speech_0db": {
+        "sdr": 14.43,
+        "sir": 26.03,
+        "sar": 14.81,
+        "si_sdr": 14.27
+      },
+      "speech_6db": {
+        "sdr": 10.69,
+        "sir": 24.64,
+        "sar": 10.99,
+        "si_sdr": 10.42
+      },
+      "speech_all": {
+        "sdr": 13.04,
+        "sir": 25.6,
+        "sar": 13.28,
+        "si_sdr": 12.9
+      },
+      "elapsed_sec": 566.52,
+      "audio_sec": 192.46,
+      "cpu_rtf": 2.944
+    }
+  }
+}

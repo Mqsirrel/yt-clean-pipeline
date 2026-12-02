@@ -3,11 +3,14 @@ import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleAnalyticsRoutes,
+  parseRetentionDays,
+  pruneOldTelemetry,
   sanitizeTelemetryEvent,
   type AnalyticsEnv,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
 } from "../analyticsWorker.ts";
+import worker from "../../../worker.ts";
 import { collectEnvironmentSnapshot, formatAgentDiagnosticReport } from "../diagnostics.ts";
 import {
   LS_ANON_ID,
@@ -327,8 +330,68 @@ describe("Worker analytics endpoints & dashboard", () => {
     const dashRes = await handleAnalyticsRoutes(dashReq, new URL(dashReq.url), env);
     expect(dashRes.status).toBe(200);
     expect(dashRes.headers.get("content-type")).toContain("text/html");
+    expect(dashRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(dashRes.headers.get("x-frame-options")).toBe("DENY");
     const html = await dashRes.text();
     expect(html).toContain("YT Clean");
     expect(html).toContain("Live Analytics");
+    expect(html).toContain("&#39;");
+    expect(html).not.toContain("title='");
+
+    const queryKeyReq = new Request(
+      "https://yt-clean.mqrin.workers.dev/api/analytics/summary?range=24h&key=secret-key-xyz"
+    );
+    const queryKeyRes = await handleAnalyticsRoutes(queryKeyReq, new URL(queryKeyReq.url), env);
+    expect(queryKeyRes.status).toBe(401);
+  });
+
+  it("keeps extraJson valid JSON <= 1024 bytes when extra exceeds 1 KiB", () => {
+    const bigExtra: Record<string, string> = {};
+    for (let i = 0; i < 24; i++) {
+      bigExtra[`field_${i}`] = "a".repeat(120);
+    }
+    const cleaned = sanitizeTelemetryEvent({
+      anonId: "u_12345678",
+      eventType: "job_started",
+      extra: bigExtra,
+    });
+    expect(cleaned).not.toBeNull();
+    expect(cleaned?.extraJson).toBeTruthy();
+    expect((cleaned?.extraJson ?? "").length).toBeLessThanOrEqual(1024);
+    expect(() => JSON.parse(cleaned?.extraJson ?? "")).not.toThrow();
+  });
+
+  it("prunes old D1 telemetry rows via pruneOldTelemetry and worker scheduled() cron", async () => {
+    expect(parseRetentionDays(undefined)).toBe(90);
+    expect(parseRetentionDays("2")).toBe(7);
+    expect(parseRetentionDays("999")).toBe(365);
+    expect(parseRetentionDays("30")).toBe(30);
+
+    const { db, recorded } = createMockD1();
+    const fixedNow = Date.parse("2026-12-01T03:00:00.000Z");
+    const res = await pruneOldTelemetry(db, {
+      eventRetentionDays: 90,
+      userRetentionDays: 365,
+      nowMs: fixedNow,
+    });
+    expect(res.eventCutoffIso).toBe("2026-09-02T03:00:00.000Z");
+    expect(res.userCutoffIso).toBe("2025-12-01T03:00:00.000Z");
+    expect(recorded.some((r) => /DELETE FROM telemetry_events WHERE ts < \?/i.test(r.sql))).toBe(true);
+    expect(recorded.some((r) => /DELETE FROM telemetry_users WHERE last_seen_at < \?/i.test(r.sql))).toBe(true);
+
+    const waitUntilPromises: Promise<unknown>[] = [];
+    await worker.scheduled(
+      { cron: "0 3 * * *" },
+      {
+        ASSETS: { fetch: async () => new Response("ok") },
+        ANALYTICS_DB: db,
+        ANALYTICS_RETENTION_DAYS: "45",
+      },
+      { waitUntil: (p) => waitUntilPromises.push(p) }
+    );
+    expect(waitUntilPromises).toHaveLength(1);
+    await Promise.all(waitUntilPromises);
+    const delEventsCall = recorded.filter((r) => /DELETE FROM telemetry_events/i.test(r.sql)).at(-1);
+    expect(delEventsCall).toBeDefined();
   });
 });

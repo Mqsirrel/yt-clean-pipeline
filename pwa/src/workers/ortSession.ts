@@ -38,11 +38,17 @@ export interface OrtSession {
   free(): void;
 }
 
+export interface WebGpuSessionOptions {
+  preferredLayout?: "NCHW" | "NHWC";
+  validationMode?: "disabled" | "wgpuOnly" | "basic" | "full";
+}
+
 export interface CreateOrtSessionOptions {
   backend: OrtBackend;
   threads?: number;
   wasmPaths?: string | Record<string, string>;
   sessionOptions?: Record<string, unknown>;
+  webgpuOptions?: WebGpuSessionOptions;
   logLevel?: "verbose" | "info" | "warning" | "error" | "fatal";
 }
 
@@ -86,6 +92,9 @@ interface RawOrtModule {
     wasm?: {
       wasmPaths?: string | Record<string, string>;
       numThreads?: number;
+    };
+    webgpu?: {
+      powerPreference?: "low-power" | "high-performance";
     };
   };
 }
@@ -231,7 +240,15 @@ export async function createOrtSession(
   }
   if (ort.env) {
     ort.env.logLevel = opts.logLevel ?? "error";
+    if (opts.backend === "webgpu" && ort.env.webgpu) {
+      ort.env.webgpu.powerPreference = "high-performance";
+    }
   }
+
+  const executionProviders =
+    opts.backend === "webgpu" && opts.webgpuOptions
+      ? [{ name: "webgpu", ...opts.webgpuOptions }]
+      : [opts.backend];
 
   const sessionOpts: Record<string, unknown> = {
     enableCpuMemArena: false,
@@ -240,7 +257,7 @@ export async function createOrtSession(
     // pre-dequantizes weights to Float32 (+480 MB instant WASM spike on iOS).
     graphOptimizationLevel: "disabled",
     ...opts.sessionOptions,
-    executionProviders: [opts.backend],
+    executionProviders,
   };
 
   const rawSession = await ort.InferenceSession.create(modelBytes, sessionOpts);

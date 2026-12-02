@@ -111,7 +111,7 @@ def verify_snr(orig_path: Path, dq_path: Path, min_snr_db: float = 35.0) -> list
 def main() -> int:
     pwa_dir = Path(__file__).resolve().parent.parent
     out_dir = pwa_dir / "public" / "models" / "mrx"
-    meta_path = pwa_dir / "src" / "workers" / "mrxDqMeta.json"
+    manifest_path = pwa_dir / "models.manifest.json"
 
     src_cache = Path.home() / ".cache" / "audiojs" / "neural" / "mrx" / "mrx.int8.onnx"
     src_path = ensure_source_model(src_cache)
@@ -147,13 +147,16 @@ def main() -> int:
         for idx, chunk in enumerate(parts):
             (out_dir / f"mrx-dq.int8.onnx.part{idx}").write_bytes(chunk)
 
-        meta = {
-            "file": "mrx-dq.int8.onnx",
-            "sha256": digest,
-            "sizeBytes": size_bytes,
-            "parts": len(parts),
-        }
-        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["models"]["mrx"]["fastVariant"].update(
+            {
+                "file": "mrx-dq.int8.onnx",
+                "sha256": digest,
+                "sizeBytes": size_bytes,
+                "parts": len(parts),
+            }
+        )
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         print(
             f"[build-mrx-dq] OK: {size_bytes} bytes ({size_bytes / 1048576:.2f} MB) "

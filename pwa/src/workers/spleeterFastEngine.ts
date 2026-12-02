@@ -14,6 +14,12 @@ const stftScratch = new Map<
 >();
 const olaCache = new Map<number, { ola: Float32Array; env: Float32Array }>();
 
+export function clearSpleeterEnginePool(): void {
+  olaCache.clear();
+  hannCache.clear();
+  stftScratch.clear();
+}
+
 function getHannTables(n: number): { win: Float32Array; winSq: Float32Array } {
   let entry = hannCache.get(n);
   if (!entry) {

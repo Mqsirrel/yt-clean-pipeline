@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import { extractCompressedAudio } from "../lib/media.ts";
-import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
+import { getLibraryItemBlob, type OfflineLibraryItem } from "../lib/offlineLibrary.ts";
 import {
   formatEngineDisplay,
   formatPresetDisplay,
@@ -84,7 +84,8 @@ async function shareOrDownloadBlob(
 }
 
 export async function shareOrDownloadItem(item: OfflineLibraryItem): Promise<void> {
-  await shareOrDownloadBlob(item.blob, item.filename, item.mimeType, item.title);
+  const blob = await getLibraryItemBlob(item);
+  await shareOrDownloadBlob(blob, item.filename, item.mimeType, item.title);
 }
 
 export function OfflineLibrary({ items, lang, onPlay, onDelete, onRename }: Props) {
@@ -136,7 +137,8 @@ export function OfflineLibrary({ items, lang, onPlay, onDelete, onRename }: Prop
     if (extractingId) return;
     setExtractingId(item.id);
     try {
-      const file = new File([item.blob], item.filename, { type: item.mimeType });
+      const blob = await getLibraryItemBlob(item);
+      const file = new File([blob], item.filename, { type: item.mimeType });
       const res = await extractCompressedAudio(file);
       await shareOrDownloadBlob(
         res.audioBlob,

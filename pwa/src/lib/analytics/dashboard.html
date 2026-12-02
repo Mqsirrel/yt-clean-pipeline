@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>YT Clean · Live Analytics</title>
+<style>
+  :root {
+    --bg: #f6f4ef;
+    --card: #ffffff;
+    --subtle: #eeebe3;
+    --border: #e3ded4;
+    --ink: #1a1915;
+    --muted: #6e695f;
+    --accent: #c85a32;
+    --sage: #246a45;
+    --sage-bg: #e7f4ec;
+    --err: #b3362c;
+    --err-bg: #fbeceb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141310;
+      --card: #1d1b17;
+      --subtle: #282520;
+      --border: #322e28;
+      --ink: #f3efe6;
+      --muted: #a69f91;
+      --accent: #e06d44;
+      --sage: #6ad196;
+      --sage-bg: #183224;
+      --err: #f2847b;
+      --err-bg: #361c1a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 48px; }
+  .top {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px;
+  }
+  h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { font-size: 12px; color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pills {
+    display: inline-flex; background: var(--subtle); padding: 3px; border-radius: 10px;
+    border: 1px solid var(--border);
+  }
+  .btn, .pill {
+    border: 1px solid var(--border); background: var(--card); color: var(--ink);
+    border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .pill { border: none; background: transparent; color: var(--muted); }
+  .pill.active { background: var(--card); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .live-dot {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--sage-bg); color: var(--sage);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .auth-box {
+    max-width: 420px; margin: 64px auto; background: var(--card);
+    border: 1px solid var(--border); border-radius: 18px; padding: 24px;
+  }
+  .auth-box input {
+    width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--ink); font-family: monospace; margin: 12px 0;
+  }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+  }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 12px; margin-bottom: 14px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 13px; font-weight: 700; }
+  .bar-row { margin-bottom: 8px; font-size: 12px; }
+  .bar-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+  .bar-track { height: 6px; border-radius: 999px; background: var(--subtle); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+  .spark {
+    display: flex; align-items: flex-end; gap: 3px; height: 70px; padding-top: 8px;
+  }
+  .spark-col {
+    flex: 1; min-width: 4px; background: var(--accent); border-radius: 3px 3px 0 0; opacity: .85;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td {
+    text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
+    white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis;
+  }
+  th { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .table-wrap { overflow-x: auto; }
+  .tag {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: var(--subtle);
+  }
+  .tag.ok { background: var(--sage-bg); color: var(--sage); }
+  .tag.err { background: var(--err-bg); color: var(--err); }
+  .err-banner {
+    padding: 10px 14px; border-radius: 10px; background: var(--err-bg); color: var(--err);
+    font-size: 12px; margin-bottom: 12px; display: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="authView" class="auth-box" style="display:none">
+    <h2>YT Clean Analytics</h2>
+    <p class="sub">Enter your Cloudflare Worker <code>ANALYTICS_ADMIN_KEY</code> to view live telemetry.</p>
+    <input id="keyInput" type="password" placeholder="Admin key" autocomplete="off" />
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button id="loginBtn" class="btn primary">Unlock Dashboard</button>
+    </div>
+    <p id="authErr" class="sub" style="color:var(--err);margin-top:10px"></p>
+  </div>
+
+  <div id="dashView" style="display:none">
+    <div class="top">
+      <div>
+        <h1>YT Clean · Live Analytics</h1>
+        <div id="metaLine" class="sub">Loading…</div>
+      </div>
+      <div class="controls">
+        <span class="live-dot"><span class="dot"></span><span id="liveLabel">Live 10s</span></span>
+        <div class="pills" id="rangePills">
+          <button class="pill active" data-range="24h">24h</button>
+          <button class="pill" data-range="7d">7d</button>
+          <button class="pill" data-range="30d">30d</button>
+          <button class="pill" data-range="all">All</button>
+        </div>
+        <button id="autoBtn" class="btn">Auto: ON</button>
+        <button id="refreshBtn" class="btn">Refresh</button>
+        <button id="csvBtn" class="btn">CSV</button>
+        <button id="jsonBtn" class="btn">JSON</button>
+        <button id="logoutBtn" class="btn">Lock</button>
+      </div>
+    </div>
+
+    <div id="errBanner" class="err-banner"></div>
+    <div id="kpis" class="kpis"></div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h2>Activity Timeline</h2>
+      <div id="spark" class="spark"></div>
+    </div>
+
+    <div id="breakdowns" class="grid"></div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h2>Recent Errors &amp; Fallbacks</h2>
+      <div class="table-wrap"><table id="errTable"></table></div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h2>Active Users (Latest 30)</h2>
+      <div class="table-wrap"><table id="usersTable"></table></div>
+    </div>
+
+    <div class="card">
+      <h2>Live Event Feed (Latest 60)</h2>
+      <div class="table-wrap"><table id="eventsTable"></table></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var KEY_STORAGE = "ytclean_analytics_key";
+  var state = { range: "24h", auto: true, timer: null };
+
+  function esc(s){
+    return String(s == null ? "" : s)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+  }
+  function fmtBytes(b){
+    b = Number(b || 0);
+    if (b >= 1073741824) return (b/1073741824).toFixed(2) + " GB";
+    if (b >= 1048576) return (b/1048576).toFixed(1) + " MB";
+    if (b >= 1024) return (b/1024).toFixed(0) + " KB";
+    return b + " B";
+  }
+  function fmtDur(s){
+    s = Number(s || 0);
+    if (s >= 3600) return (s/3600).toFixed(1) + " h";
+    if (s >= 60) return (s/60).toFixed(1) + " min";
+    return s.toFixed(0) + " s";
+  }
+  function getKey(){ return sessionStorage.getItem(KEY_STORAGE) || ""; }
+  function setKey(k){ sessionStorage.setItem(KEY_STORAGE, k); }
+
+  function showAuth(msg){
+    document.getElementById("authView").style.display = "block";
+    document.getElementById("dashView").style.display = "none";
+    document.getElementById("authErr").textContent = msg || "";
+  }
+  function showDash(){
+    document.getElementById("authView").style.display = "none";
+    document.getElementById("dashView").style.display = "block";
+  }
+
+  function renderBars(title, items, labelFn, valFn){
+    var max = 1;
+    for (var i=0;i<items.length;i++){
+      var v = valFn(items[i]);
+      if (v > max) max = v;
+    }
+    var html = '<div class="card"><h2>' + esc(title) + '</h2>';
+    if (!items.length) return html + '<div class="sub">No data yet</div></div>';
+    for (var j=0;j<items.length;j++){
+      var it = items[j];
+      var val = valFn(it);
+      var pct = Math.max(4, Math.round((val / max) * 100));
+      html += '<div class="bar-row"><div class="bar-top"><span>' + esc(labelFn(it)) + '</span><span>' + esc(val) + '</span></div>' +
+        '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div></div>';
+    }
+    return html + '</div>';
+  }
+
+  function renderData(d){
+    var t = d.totals || {};
+    document.getElementById("metaLine").textContent =
+      "Range: " + d.range + " · Updated: " + (d.generatedAt || "").replace("T"," ").slice(0,19) + " UTC";
+
+    var kpis = [
+      ["Total Users", t.totalUsers, "Active now (15m): " + (t.activeNow15m || 0) + " · Range: " + (t.activeUsers || 0)],
+      ["Sessions", t.totalSessions, "All-time opens"],
+      ["Files Picked", t.mediaSelected, fmtBytes(t.totalInputBytes) + " · " + fmtDur(t.totalDurationSec)],
+      ["Jobs Done / Failed", (t.jobsCompleted||0) + " / " + (t.jobsFailed||0), "Success rate: " + (t.successRatePct||100) + "%"],
+      ["Avg Speed (RTF)", t.avgRtf != null ? t.avgRtf + "x" : "—", t.avgInferMs != null ? "Avg infer " + (t.avgInferMs/1000).toFixed(1) + "s" : "Lower RTF = faster"],
+      ["Jobs Cancelled", t.jobsCancelled || 0, "Started: " + (t.jobsStarted || 0)],
+    ];
+    document.getElementById("kpis").innerHTML = kpis.map(function(k){
+      return '<div class="card"><div class="kpi-label">' + esc(k[0]) + '</div><div class="kpi-val">' + esc(k[1]) + '</div><div class="kpi-sub">' + esc(k[2]) + '</div></div>';
+    }).join("");
+
+    var series = d.hourlySeries || [];
+    var sMax = 1;
+    series.forEach(function(s){ if (s.events > sMax) sMax = s.events; });
+    document.getElementById("spark").innerHTML = series.length
+      ? series.map(function(s){
+          var h = Math.max(6, Math.round((s.events / sMax) * 60));
+          return '<div class="spark-col" title="' + esc(s.bucket + ": " + s.events + " events, " + s.completed + " done") + '" style="height:' + h + 'px"></div>';
+        }).join("")
+      : '<span class="sub">No timeline events in range</span>';
+
+    var bHtml = "";
+    bHtml += renderBars("App Versions", d.versions || [], function(x){ return "v" + x.name + " (" + x.events + " ev)"; }, function(x){ return x.users; });
+    bHtml += renderBars("Platforms & Browsers", d.platforms || [], function(x){ return x.os + " · " + x.browser + " (PWA:" + x.pwaEvents + ")"; }, function(x){ return x.users; });
+    bHtml += renderBars("Models & Backends", d.models || [], function(x){
+      return x.model + " [" + x.backend + "] · " + (x.avgRtf != null ? Number(x.avgRtf).toFixed(2) + "x" : "—") + " · err:" + x.failed;
+    }, function(x){ return x.total; });
+    bHtml += renderBars("Resolutions", d.resolutions || [], function(x){ return x.name; }, function(x){ return x.count; });
+    bHtml += renderBars("Containers", d.containers || [], function(x){ return x.name + " (" + fmtBytes(x.totalBytes) + ")"; }, function(x){ return x.count; });
+    bHtml += renderBars("Codecs", d.codecs || [], function(x){ return x.videoCodec + " / " + x.audioCodec; }, function(x){ return x.count; });
+    bHtml += renderBars("File Size Buckets", d.sizeBuckets || [], function(x){ return x.name; }, function(x){ return x.count; });
+    bHtml += renderBars("Countries", d.countries || [], function(x){ return x.name + " (" + x.events + " ev)"; }, function(x){ return x.users; });
+    document.getElementById("breakdowns").innerHTML = bHtml;
+
+    var errs = d.recentErrors || [];
+    document.getElementById("errTable").innerHTML =
+      "<tr><th>Time</th><th>User</th><th>Event</th><th>Ver</th><th>Device</th><th>Model</th><th>Details</th></tr>" +
+      (errs.length ? errs.map(function(e){
+        return "<tr><td>" + esc((e.ts||"").slice(0,19).replace("T"," ")) + "</td><td><code>" + esc(e.anonId) + "</code></td>" +
+          "<td><span class=\"tag err\">" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
+          "<td>" + esc((e.os||"") + "/" + (e.browser||"")) + "</td><td>" + esc((e.model||"") + " " + (e.backend||"")) + "</td>" +
+          "<td title=\"" + esc(e.errorMsg || e.fallbacks) + "\">" + esc(e.errorMsg || e.fallbacks || "—") + "</td></tr>";
+      }).join("") : "<tr><td colspan=\"7\" class=\"sub\">No errors or fallbacks in this range</td></tr>");
+
+    var users = d.recentUsers || [];
+    document.getElementById("usersTable").innerHTML =
+      "<tr><th>Anon ID</th><th>Last Seen</th><th>Ver</th><th>Device</th><th>PWA</th><th>WebGPU</th><th>Country</th><th>Uploads</th><th>Data</th><th>Done/Fail</th></tr>" +
+      (users.length ? users.map(function(u){
+        return "<tr><td><code>" + esc(u.anonId) + "</code></td><td>" + esc((u.lastSeenAt||"").slice(0,19).replace("T"," ")) + "</td>" +
+          "<td>" + esc(u.appVersion) + "</td><td>" + esc((u.os||"?") + " · " + (u.browser||"?")) + "</td>" +
+          "<td>" + (u.standalone ? "Yes" : "No") + "</td><td>" + (u.hasWebGpu ? "Yes" : "No") + "</td>" +
+          "<td>" + esc(u.country || "—") + "</td><td>" + esc(u.uploadsCount) + "</td>" +
+          "<td>" + esc(fmtBytes(u.totalBytes) + " · " + fmtDur(u.totalDurationSec)) + "</td>" +
+          "<td>" + esc(u.jobsDoneCount + " / " + u.jobsFailedCount) + "</td></tr>";
+      }).join("") : "<tr><td colspan=\"10\" class=\"sub\">No users recorded yet</td></tr>");
+
+    var evs = d.recentEvents || [];
+    document.getElementById("eventsTable").innerHTML =
+      "<tr><th>Time</th><th>User</th><th>Event</th><th>Ver</th><th>Device</th><th>Media</th><th>Engine</th><th>Perf</th></tr>" +
+      (evs.length ? evs.map(function(e){
+        var media = [e.mediaType, e.container, e.sizeBytes ? fmtBytes(e.sizeBytes) : "", e.durationSec ? fmtDur(e.durationSec) : "", e.videoHeight ? (e.videoWidth+"x"+e.videoHeight) : ""].filter(Boolean).join(" · ");
+        var eng = [e.target, e.model, e.backend].filter(Boolean).join(" · ");
+        var perf = [e.elapsedMs != null ? (e.elapsedMs/1000).toFixed(1)+"s" : "", e.rtf != null ? e.rtf+"x" : "", e.errorMsg].filter(Boolean).join(" · ");
+        var cls = e.eventType === "job_completed" ? "ok" : (e.eventType.indexOf("fail")>=0 || e.eventType.indexOf("error")>=0 ? "err" : "");
+        return "<tr><td>" + esc((e.ts||"").slice(0,19).replace("T"," ")) + "</td><td><code>" + esc(e.anonId) + "</code></td>" +
+          "<td><span class=\"tag " + cls + "\">" + esc(e.eventType) + "</span></td><td>" + esc(e.appVersion) + "</td>" +
+          "<td>" + esc((e.os||"?") + " · " + (e.browser||"?")) + "</td><td>" + esc(media || "—") + "</td>" +
+          "<td>" + esc(eng || "—") + "</td><td title=\"" + esc(perf) + "\">" + esc(perf || "—") + "</td></tr>";
+      }).join("") : "<tr><td colspan=\"8\" class=\"sub\">No events yet</td></tr>");
+  }
+
+  async function loadSummary(){
+    var k = getKey();
+    if (!k) { showAuth(); return; }
+    var banner = document.getElementById("errBanner");
+    try {
+      var res = await fetch("/api/analytics/summary?range=" + encodeURIComponent(state.range), {
+        headers: { "x-analytics-key": k }
+      });
+      if (res.status === 401 || res.status === 503) {
+        sessionStorage.removeItem(KEY_STORAGE);
+        showAuth(res.status === 401 ? "Invalid admin key." : "ANALYTICS_ADMIN_KEY not set on server.");
+        return;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      banner.style.display = "none";
+      showDash();
+      renderData(data);
+    } catch (err) {
+      banner.textContent = "Failed to refresh: " + (err && err.message ? err.message : err);
+      banner.style.display = "block";
+    }
+  }
+
+  async function downloadExport(fmt){
+    var k = getKey();
+    if (!k) return;
+    var res = await fetch("/api/analytics/export?range=" + encodeURIComponent(state.range) + "&format=" + fmt, {
+      headers: { "x-analytics-key": k }
+    });
+    if (!res.ok) return;
+    var blob = await res.blob();
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = "ytclean-analytics-" + state.range + "." + fmt;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+  }
+
+  function resetTimer(){
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (state.auto) { state.timer = setInterval(loadSummary, 10000); }
+    document.getElementById("autoBtn").textContent = "Auto: " + (state.auto ? "ON" : "OFF");
+    document.getElementById("liveLabel").textContent = state.auto ? "Live 10s" : "Paused";
+  }
+
+  document.getElementById("loginBtn").onclick = function(){
+    var v = document.getElementById("keyInput").value.trim();
+    if (!v) return;
+    setKey(v);
+    loadSummary();
+  };
+  document.getElementById("keyInput").onkeydown = function(e){
+    if (e.key === "Enter") document.getElementById("loginBtn").click();
+  };
+  document.getElementById("logoutBtn").onclick = function(){
+    sessionStorage.removeItem(KEY_STORAGE);
+    showAuth();
+  };
+  document.getElementById("refreshBtn").onclick = loadSummary;
+  document.getElementById("autoBtn").onclick = function(){ state.auto = !state.auto; resetTimer(); };
+  document.getElementById("csvBtn").onclick = function(){ downloadExport("csv"); };
+  document.getElementById("jsonBtn").onclick = function(){ downloadExport("json"); };
+  document.getElementById("rangePills").onclick = function(e){
+    var btn = e.target.closest("[data-range]");
+    if (!btn) return;
+    state.range = btn.getAttribute("data-range");
+    var all = document.querySelectorAll("#rangePills .pill");
+    for (var i=0;i<all.length;i++) all[i].classList.toggle("active", all[i] === btn);
+    loadSummary();
+  };
+
+  resetTimer();
+  loadSummary();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,237 @@
+{
+  "version": 1,
+  "models": {
+    "spleeter": {
+      "id": "spleeter",
+      "variant": "spleeter-wiener",
+      "displayLabel": "Spleeter-Wiener (FP16)",
+      "dir": "spleeter",
+      "file": "spleeter-wiener.fp16.onnx",
+      "sha256": "07cf954d6811d34964058ebb09545d6b60e6409434760cfcddba673f61309a1e",
+      "sizeBytes": 39311645,
+      "parts": 3,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": ".venv/bin/python pwa/scripts/build-fast-models.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": false,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": "NHWC",
+      "enableWebGpuMemPattern": false,
+      "windowSec": {
+        "standard": 11.88,
+        "lowRam": 11.88
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.4
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.025,
+          "overhead": 1.5,
+          "min": 2
+        },
+        "wasm": {
+          "slope": 0.055,
+          "overhead": 2,
+          "min": 3
+        }
+      }
+    },
+    "mdx": {
+      "id": "mdx",
+      "variant": "mdx-9703",
+      "displayLabel": "UVR MDX-Net 9703 (FP16)",
+      "dir": "mdx",
+      "file": "mdx-9703.fp16.onnx",
+      "sha256": "62268a094851fb446fd5dca5a7e0960ab7159f0b509bafd189d5bbfc24b69c98",
+      "sizeBytes": 14858493,
+      "parts": 1,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": ".venv/bin/python pwa/scripts/build-fast-models.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": true,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": true,
+      "mdx": {
+        "nFft": 6144,
+        "hop": 1024,
+        "dimF": 2048,
+        "dimT": 256,
+        "mobileDimT": 128,
+        "compensate": 1.035,
+        "hfAirPreserve": true
+      },
+      "windowSec": {
+        "standard": 5.94,
+        "lowRam": 2.97
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.25
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.065,
+          "overhead": 1.5,
+          "min": 2
+        },
+        "wasm": {
+          "slope": 0.065,
+          "overhead": 1.5,
+          "min": 2
+        }
+      }
+    },
+    "kim": {
+      "id": "kim",
+      "variant": "kim-vocal2",
+      "displayLabel": "Kim Vocal 2 MDX (FP16)",
+      "cascadeDisplayLabel": "Kim Vocal 2 + Spleeter (FP16)",
+      "dir": "kim",
+      "file": "kim-vocal2.fp16.onnx",
+      "sha256": "faccd116772acb457b6f6fe693fc1f0511dc6300ac869b0ce15d355470109a25",
+      "sizeBytes": 33383693,
+      "parts": 3,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": "uv run --no-sync --with musdb python pwa/scripts/build-kim-model.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": true,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": true,
+      "mdx": {
+        "nFft": 7680,
+        "hop": 1024,
+        "dimF": 3072,
+        "dimT": 256,
+        "mobileDimT": 128,
+        "compensate": 1.009,
+        "hfAirPreserve": false
+      },
+      "windowSec": {
+        "standard": 5.94,
+        "lowRam": 2.97
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.25
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.18,
+          "overhead": 2.5,
+          "min": 4
+        },
+        "wasm": {
+          "slope": 0.18,
+          "overhead": 2.5,
+          "min": 4
+        }
+      }
+    },
+    "mrx": {
+      "id": "mrx",
+      "variant": "mrx-legacy",
+      "displayLabel": "MRX-DnR (INT8)",
+      "dir": "mrx",
+      "file": "mrx.int8.onnx",
+      "sha256": null,
+      "sizeBytes": null,
+      "parts": 0,
+      "bundled": false,
+      "upstreamUrl": "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
+      "fastVariant": {
+        "variant": "mrx-dq",
+        "file": "mrx-dq.int8.onnx",
+        "sha256": "9c90724e1e8f2f8625e24de431ef016c24b06fa052bc4a3229a030bfa04afa71",
+        "sizeBytes": 31385948,
+        "parts": 2,
+        "bundled": true,
+        "graphOptimizationLevel": "all",
+        "buildCommand": ".venv/bin/python pwa/scripts/build-mrx-dq.py"
+      },
+      "supportsWebGpu": false,
+      "webGpuOnly": false,
+      "graphOptimizationLevel": "disabled",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": false,
+      "windowSec": {
+        "standard": 4.0,
+        "lowRam": 4.0
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.4
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.28,
+          "overhead": 3,
+          "min": 4
+        },
+        "wasm": {
+          "slope": 0.28,
+          "overhead": 3,
+          "min": 4
+        }
+      }
+    },
+    "tiger": {
+      "id": "tiger",
+      "variant": "tiger",
+      "displayLabel": "TIGER-DnR (INT8)",
+      "dir": "tiger",
+      "file": "tiger.int8.onnx",
+      "sha256": null,
+      "sizeBytes": null,
+      "parts": 0,
+      "bundled": false,
+      "upstreamUrl": "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
+      "supportsWebGpu": true,
+      "webGpuOnly": false,
+      "graphOptimizationLevel": "disabled",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": false,
+      "windowSec": {
+        "standard": 11.88,
+        "lowRam": 11.88
+      },
+      "overlapSec": {
+        "standard": 1.0,
+        "lowRam": 1.0
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.5,
+          "overhead": 4,
+          "min": 6
+        },
+        "wasm": {
+          "slope": 1.4,
+          "overhead": 5,
+          "min": 10
+        }
+      }
+    }
+  },
+  "auxiliary": {
+    "sileroVad": {
+      "id": "silero-vad",
+      "variant": "silero-vad-v5",
+      "displayLabel": "Silero VAD v5",
+      "dir": "vad",
+      "file": "silero_vad.onnx",
+      "sha256": "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f",
+      "sizeBytes": 2327524,
+      "parts": 1,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": ".venv/bin/python pwa/scripts/build-vad-model.py"
+    }
+  }
+}

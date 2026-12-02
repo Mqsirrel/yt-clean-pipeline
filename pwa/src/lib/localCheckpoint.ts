@@ -1,3 +1,4 @@
+import { openOpfsSyncWriter, readOpfsFile } from "./opfsClient.ts";
 import { removeOpfsFile } from "./pendingCloudJob.ts";
 
 export const LS_LOCAL_CKPT = "ytclean_local_ckpt_v1";
@@ -89,19 +90,11 @@ export async function readCheckpointOriginalFile(
   ckpt: LocalCheckpoint
 ): Promise<File | null> {
   if (!ckpt.origOpfsFileName) return null;
-  try {
-    if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) {
-      return null;
-    }
-    const root = await navigator.storage.getDirectory();
-    const handle = await root.getFileHandle(ckpt.origOpfsFileName);
-    const f = await handle.getFile();
-    return new File([f], ckpt.filename, {
-      type: ckpt.mimeType || f.type || "video/mp4",
-    });
-  } catch {
-    return null;
-  }
+  const f = await readOpfsFile(ckpt.origOpfsFileName);
+  if (!f) return null;
+  return new File([f], ckpt.filename, {
+    type: ckpt.mimeType || f.type || "video/mp4",
+  });
 }
 
 function interleaveFloat32(channels: Float32Array[]): ArrayBuffer {
@@ -129,85 +122,11 @@ export async function createLocalCheckpointWriter(
   outChannels: number,
   initialFrames = 0
 ): Promise<LocalCheckpointWriter | null> {
-  if (
-    typeof navigator === "undefined" ||
-    !navigator.storage?.getDirectory ||
-    typeof Worker === "undefined"
-  ) {
-    return null;
-  }
-
-  let worker: Worker | null = null;
-  let root: FileSystemDirectoryHandle;
-  try {
-    root = await navigator.storage.getDirectory();
-    worker = new Worker(
-      new URL("../workers/opfsWriter.worker.ts", import.meta.url),
-      { type: "module" }
-    );
-  } catch {
-    return null;
-  }
-
-  let msgId = 0;
-  const pending = new Map<
-    string,
-    { resolve: () => void; reject: (err: Error) => void }
-  >();
-
-  worker.onmessage = (ev: MessageEvent) => {
-    const d = ev.data;
-    if (d?.type !== "ack" || typeof d.id !== "string") return;
-    const entry = pending.get(d.id);
-    if (!entry) return;
-    pending.delete(d.id);
-    if (d.ok) entry.resolve();
-    else entry.reject(new Error(d.error || "Checkpoint OPFS write failed"));
-  };
-
-  worker.onerror = (err) => {
-    for (const entry of pending.values()) {
-      entry.reject(new Error(err.message || "Checkpoint OPFS worker crashed"));
-    }
-    pending.clear();
-  };
-
-  const rpc = (
-    payload: Record<string, unknown>,
-    transfers: Transferable[] = [],
-    timeoutMs = 15000
-  ) =>
-    new Promise<void>((resolve, reject) => {
-      if (!worker) {
-        reject(new Error("Checkpoint worker closed"));
-        return;
-      }
-      const id = `ckpt_${++msgId}`;
-      const timer = window.setTimeout(() => {
-        pending.delete(id);
-        reject(new Error("Checkpoint OPFS timeout"));
-      }, timeoutMs);
-      pending.set(id, {
-        resolve: () => {
-          window.clearTimeout(timer);
-          resolve();
-        },
-        reject: (err) => {
-          window.clearTimeout(timer);
-          reject(err);
-        },
-      });
-      worker.postMessage({ ...payload, id }, transfers);
-    });
-
-  try {
-    await rpc({ type: "open", fileName: pcmOpfsFileName }, [], 2500);
-  } catch {
-    worker.terminate();
-    worker = null;
-    if (initialFrames === 0) {
-      await root.removeEntry(pcmOpfsFileName).catch(() => {});
-    }
+  const writer = await openOpfsSyncWriter(pcmOpfsFileName, {
+    prefix: "ckpt",
+    removeOnOpenFail: initialFrames === 0,
+  });
+  if (!writer) {
     return null;
   }
 
@@ -216,26 +135,14 @@ export async function createLocalCheckpointWriter(
   return {
     appendPlanar: async (channels: Float32Array[]) => {
       const frames = channels[0]?.length ?? 0;
-      if (frames === 0 || !worker) return;
+      if (frames === 0) return;
       const buf = interleaveFloat32(channels);
       const writeAt = byteCursor;
       byteCursor += buf.byteLength;
-      await rpc({ type: "write", position: writeAt, buffer: buf }, [buf]);
+      await writer.writeAt(writeAt, buf);
     },
-    close: async () => {
-      if (!worker) return;
-      await rpc({ type: "close" }, [], 5000).catch(() => {});
-      worker.terminate();
-      worker = null;
-    },
-    abort: async () => {
-      if (worker) {
-        await rpc({ type: "abort", fileName: pcmOpfsFileName }, [], 1500).catch(() => {});
-        worker.terminate();
-        worker = null;
-      }
-      await root.removeEntry(pcmOpfsFileName).catch(() => {});
-    },
+    close: () => writer.close(),
+    abort: () => writer.abort(),
   };
 }
 

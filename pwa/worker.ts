@@ -1,5 +1,11 @@
 import {
+  getModelUpstreamsMap,
+  getSplitModelsMap,
+} from "./src/lib/modelsManifest.ts";
+import {
   handleAnalyticsRoutes,
+  parseRetentionDays,
+  pruneOldTelemetry,
   type AnalyticsEnv,
   type D1DatabaseLike,
 } from "./src/lib/analyticsWorker.ts";
@@ -28,17 +34,9 @@ interface CfRequestInit extends RequestInit {
   };
 }
 
-const MODEL_UPSTREAMS: Record<string, string> = {
-  "/models/mrx/mrx.int8.onnx":
-    "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
-  "/models/tiger/tiger.int8.onnx":
-    "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
-};
+const MODEL_UPSTREAMS: Record<string, string> = getModelUpstreamsMap();
 
-const SPLIT_MODELS: Record<string, number> = {
-  "/models/mrx/mrx-dq.int8.onnx": 2,
-  "/models/spleeter/spleeter-wiener.fp16.onnx": 3,
-};
+const SPLIT_MODELS: Record<string, number> = getSplitModelsMap();
 
 function applyIsolationAndCorsHeaders(
   url: URL,
@@ -139,14 +137,29 @@ async function serveSplitModel(
   return new Response(stream, { status: 200, headers });
 }
 
+const MAX_PUSH_BODY_BYTES = 8192;
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+async function readBoundedJson<T>(request: Request, maxBytes: number): Promise<T | Response> {
+  const lenHeader = Number(request.headers.get("content-length") || 0);
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    return jsonResponse({ error: "Payload too large." }, 413);
+  }
+  const raw = await request.text();
+  if (raw.length > maxBytes) {
+    return jsonResponse({ error: "Payload too large." }, 413);
+  }
+  return JSON.parse(raw) as T;
 }
 
 async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<Response> {
@@ -167,10 +180,12 @@ async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<R
 
   if (url.pathname === "/api/push/seal" && request.method === "POST") {
     try {
-      const body = (await request.json()) as {
+      const parsed = await readBoundedJson<{
         subscription?: PushSubscriptionShape;
         lang?: "en" | "ar";
-      };
+      }>(request, MAX_PUSH_BODY_BYTES);
+      if (parsed instanceof Response) return parsed;
+      const body = parsed;
       if (!body?.subscription) {
         return jsonResponse({ error: "Missing subscription." }, 400);
       }
@@ -190,11 +205,13 @@ async function handlePushRoutes(request: Request, url: URL, env: Env): Promise<R
 
   if (url.pathname === "/api/push/notify" && request.method === "POST") {
     try {
-      const body = (await request.json()) as {
+      const parsed = await readBoundedJson<{
         pushToken?: string;
         title?: string;
         body?: string;
-      };
+      }>(request, MAX_PUSH_BODY_BYTES);
+      if (parsed instanceof Response) return parsed;
+      const body = parsed;
       if (!body?.pushToken) {
         return jsonResponse({ error: "Missing pushToken." }, 400);
       }
@@ -314,7 +331,6 @@ export default {
     headers.set("Content-Type", "application/octet-stream");
     headers.set("Cache-Control", "public, max-age=31536000, immutable");
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
-    headers.set("Accept-Ranges", "bytes");
     const contentLength = upstream.headers.get("content-length");
     if (contentLength) headers.set("Content-Length", contentLength);
     const etag = upstream.headers.get("etag");
@@ -324,5 +340,17 @@ export default {
       status: 200,
       headers,
     });
+  },
+
+  async scheduled(
+    _controller: { scheduledTime?: number; cron?: string },
+    env: Env,
+    ctx: { waitUntil(promise: Promise<unknown>): void }
+  ): Promise<void> {
+    if (!env.ANALYTICS_DB) return;
+    const retentionDays = parseRetentionDays(env.ANALYTICS_RETENTION_DAYS);
+    ctx.waitUntil(
+      pruneOldTelemetry(env.ANALYTICS_DB, { eventRetentionDays: retentionDays }).catch(() => {})
+    );
   },
 };

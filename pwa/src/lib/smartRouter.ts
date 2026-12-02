@@ -1,5 +1,6 @@
 import type { HFPreset } from "./hfSpace.ts";
 import type { Language } from "./i18n.ts";
+import { MODEL_IDS, estimateModelDurationSec } from "./modelsManifest.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 
 export type ProcessingPreference = "auto" | "device" | "cloud";
@@ -17,9 +18,39 @@ export const SFX_GAIN_MAP: Record<SfxLevel, number> = {
 export const LONG_CLIP_THRESHOLD_SEC = 90;
 export const LS_INFLIGHT_SEP = "ytclean_inflight_sep";
 export const LS_SAFE_LOW_RAM = "ytclean_safe_low_ram";
+export const LS_SAFE_LOW_RAM_VER = "ytclean_safe_low_ram_ver";
+export const LS_SAFE_LOW_RAM_AT = "ytclean_safe_low_ram_at";
+export const SAFE_LOW_RAM_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function markSeparationGracefulExit(
+  storage?: Pick<Storage, "removeItem">
+): void {
+  try {
+    (storage ?? globalThis.localStorage)?.removeItem(LS_INFLIGHT_SEP);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function clearSafeLowRamState(
+  storage?: Pick<Storage, "removeItem">
+): void {
+  try {
+    const s = storage ?? globalThis.localStorage;
+    if (!s) return;
+    s.removeItem(LS_SAFE_LOW_RAM);
+    s.removeItem(LS_SAFE_LOW_RAM_VER);
+    s.removeItem(LS_SAFE_LOW_RAM_AT);
+    s.removeItem(LS_INFLIGHT_SEP);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export function resolveSafeLowRamBootState(
-  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+  currentVersion?: string,
+  nowMs: number = Date.now()
 ): { safeLowRam: boolean; showNotice: boolean } {
   try {
     const s = storage ?? globalThis.localStorage;
@@ -28,12 +59,23 @@ export function resolveSafeLowRamBootState(
     if (crashed) {
       s.removeItem(LS_INFLIGHT_SEP);
       s.setItem(LS_SAFE_LOW_RAM, "1");
+      s.setItem(LS_SAFE_LOW_RAM_AT, String(nowMs));
+      if (currentVersion) {
+        s.setItem(LS_SAFE_LOW_RAM_VER, currentVersion);
+      }
       return { safeLowRam: true, showNotice: true };
     }
-    return {
-      safeLowRam: s.getItem(LS_SAFE_LOW_RAM) === "1",
-      showNotice: false,
-    };
+    if (s.getItem(LS_SAFE_LOW_RAM) === "1") {
+      const storedVer = s.getItem(LS_SAFE_LOW_RAM_VER);
+      const rawAt = Number(s.getItem(LS_SAFE_LOW_RAM_AT) || 0);
+      const expired = rawAt > 0 && nowMs - rawAt > SAFE_LOW_RAM_TTL_MS;
+      if ((currentVersion && storedVer !== currentVersion) || expired) {
+        clearSafeLowRamState(s);
+        return { safeLowRam: false, showNotice: false };
+      }
+      return { safeLowRam: true, showNotice: false };
+    }
+    return { safeLowRam: false, showNotice: false };
   } catch {
     return { safeLowRam: false, showNotice: false };
   }
@@ -44,6 +86,7 @@ export interface RoutingPlan {
   cloudProvider: "colab" | "hf" | null;
   offlineModel: OfflineModelId;
   fallbackOfflineModel: OfflineModelId;
+  cascadeSpleeter: boolean;
   hfPreset: HFPreset;
   estimatedSec: number;
   humanEngineLabel: string;
@@ -60,6 +103,7 @@ export interface RoutingInput {
   isOnline: boolean;
   hasCloudSpace: boolean;
   hasColabController?: boolean;
+  hasColabDirect?: boolean;
   colabWarm?: boolean;
   cacheStatus: CacheCheckResult;
   lang?: Language;
@@ -69,7 +113,10 @@ export interface RoutingInput {
 
 /**
  * Pick the best local neural separation model for speed, quality, preset, and cache state.
- * - speech_only: defaults to pure-Conv2D `spleeter` (or `mdx` on WebGPU when quality=high) for 10x-50x speedup.
+ * - speech_only (WebGPU + !safeLowRam + balanced): selects `mdx` (MDX-9703 n_fft=6144 + Knee Wiener, 14 MB, fast & crash-free).
+ * - speech_only (WebGPU + !safeLowRam + high): selects `kim` (Kim Vocal 2 FP16, dynamic T=128 on mobile).
+ * - speech_only (WebGPU + safeLowRam): steps down to low-RAM `mdx` (14.8 MB, 2.97s tiles) instead of muddy `spleeter`.
+ * - speech_only (no WebGPU / offline fallback): falls back to `spleeter` -> `mrx` -> `tiger`.
  * - speech_sfx: keeps 3-stem `mrx` for dialogue + sound effects mixing.
  */
 export function pickRecommendedOfflineModel(
@@ -82,23 +129,35 @@ export function pickRecommendedOfflineModel(
   if (preset === "speech_sfx") {
     if (!isOnline && !cacheStatus.mrx) {
       if (cacheStatus.spleeter) return "spleeter";
+      if (cacheStatus.mdx && cacheStatus.webgpu) return "mdx";
+      if (cacheStatus.kim && cacheStatus.webgpu && !safeLowRam) return "kim";
       if (cacheStatus.tiger) return "tiger";
-      if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
     }
     return "mrx";
   }
 
+  if (cacheStatus.webgpu) {
+    if (safeLowRam) {
+      if (isOnline || cacheStatus.mdx) return "mdx";
+      if (cacheStatus.spleeter) return "spleeter";
+    } else if (quality === "high") {
+      if (isOnline || cacheStatus.kim) return "kim";
+      if (cacheStatus.mdx) return "mdx";
+    } else {
+      if (isOnline || cacheStatus.mdx) return "mdx";
+      if (cacheStatus.spleeter) return "spleeter";
+      if (cacheStatus.kim) return "kim";
+    }
+  }
+
   if (!isOnline) {
+    if (cacheStatus.mdx && cacheStatus.webgpu) return "mdx";
     if (cacheStatus.spleeter) return "spleeter";
-    if (quality === "high" && cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
+    if (cacheStatus.kim && cacheStatus.webgpu && !safeLowRam) return "kim";
     if (cacheStatus.mrx) return "mrx";
-    if (cacheStatus.mdx && cacheStatus.webgpu && !safeLowRam) return "mdx";
     if (cacheStatus.tiger) return "tiger";
   }
 
-  if (quality === "high" && cacheStatus.webgpu && !safeLowRam) {
-    return "mdx";
-  }
   return "spleeter";
 }
 
@@ -115,6 +174,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     isOnline,
     hasCloudSpace,
     hasColabController = false,
+    hasColabDirect = false,
     colabWarm = false,
     cacheStatus,
     lang = "en",
@@ -129,8 +189,10 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     preset,
     safeLowRam
   );
-  if (safeLowRam) {
-    offlineModel = preset === "speech_sfx" ? "mrx" : "spleeter";
+  if (safeLowRam && preset === "speech_sfx") {
+    offlineModel = "mrx";
+  } else if (safeLowRam && !cacheStatus.webgpu) {
+    offlineModel = "spleeter";
   } else if (isMobile && offlineModel === "tiger") {
     offlineModel = preset === "speech_sfx" ? "mrx" : "spleeter";
   }
@@ -142,13 +204,14 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
         ? "speech_sfx"
         : "speech_sfx_turbo";
 
-  const hasAnyCloud = Boolean(hasColabController || hasCloudSpace);
+  const hasColab = Boolean(hasColabDirect || hasColabController);
+  const hasAnyCloud = Boolean(hasColab || hasCloudSpace);
   let target: "device" | "cloud";
   let cloudProvider: "colab" | "hf" | null = null;
 
   if (!hasAnyCloud || mode === "device" || !isOnline) {
     target = "device";
-  } else if (hasColabController) {
+  } else if (hasColab) {
     target = "cloud";
     cloudProvider = "colab";
   } else if (mode === "cloud") {
@@ -161,32 +224,26 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     target = "device";
   }
 
-  const anyLocalCached = Boolean(
-    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
-  );
+  const anyLocalCached = MODEL_IDS.some((id) => Boolean(cacheStatus[id]));
+  const cascadeSpleeter = false;
   const needsFirstTimeDownload = target === "device" && !cacheStatus[offlineModel];
   const blockedOffline = !isOnline && target === "device" && !anyLocalCached;
 
   let estimatedSec: number;
   if (target === "cloud" && cloudProvider === "colab") {
-    estimatedSec = colabWarm
-      ? Math.max(4, Math.round(durationSec * 0.028 + 3))
-      : Math.max(22, Math.round(durationSec * 0.028 + 25));
+    estimatedSec =
+      colabWarm || hasColabDirect
+        ? Math.max(4, Math.round(durationSec * 0.028 + 3))
+        : Math.max(22, Math.round(durationSec * 0.028 + 25));
   } else if (target === "cloud") {
     estimatedSec = Math.max(8, Math.round(durationSec * 0.08 + 8));
-  } else if (offlineModel === "spleeter") {
-    estimatedSec =
-      cacheStatus.webgpu && !safeLowRam
-        ? Math.max(2, Math.round(durationSec * 0.025 + 1.5))
-        : Math.max(3, Math.round(durationSec * 0.055 + 2));
-  } else if (offlineModel === "mdx") {
-    estimatedSec = Math.max(3, Math.round(durationSec * 0.05 + 2));
-  } else if (offlineModel === "mrx") {
-    estimatedSec = Math.max(4, Math.round(durationSec * 0.28 + 3));
-  } else if (cacheStatus.webgpu) {
-    estimatedSec = Math.max(6, Math.round(durationSec * 0.5 + 4));
   } else {
-    estimatedSec = Math.max(10, Math.round(durationSec * 1.4 + 5));
+    estimatedSec = estimateModelDurationSec(
+      offlineModel,
+      durationSec,
+      cacheStatus.webgpu,
+      safeLowRam
+    );
   }
 
   const isAr = lang === "ar";
@@ -211,9 +268,13 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
       ? isAr
         ? "كولاب GPU جاهز · سريع جدًا"
         : "Colab GPU ready · ultra-fast"
-      : isAr
-        ? "كولاب GPU · يوقظ تلقائيًا"
-        : "Colab GPU · auto-wake";
+      : hasColabDirect
+        ? isAr
+          ? "كولاب GPU · متصل"
+          : "Colab GPU · connected"
+        : isAr
+          ? "كولاب GPU · يوقظ تلقائيًا"
+          : "Colab GPU · auto-wake";
   } else if (target === "cloud") {
     summaryNote = isAr ? "التسريع السحابي" : "Cloud boost";
   } else if (needsFirstTimeDownload) {
@@ -227,6 +288,7 @@ export function resolveProcessingPlan(input: RoutingInput): RoutingPlan {
     cloudProvider,
     offlineModel,
     fallbackOfflineModel,
+    cascadeSpleeter,
     hfPreset,
     estimatedSec,
     humanEngineLabel,

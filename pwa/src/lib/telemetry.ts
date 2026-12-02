@@ -1,10 +1,9 @@
 import type { TelemetryEventType } from "./analyticsWorker.ts";
+import { SENSITIVE_KEY_RE, redactSecrets } from "./redact.ts";
 
 export const LS_TELEMETRY_ENABLED = "ytclean_telemetry_enabled";
 export const LS_ANON_ID = "ytclean_anon_id";
 
-const SENSITIVE_KEY_RE =
-  /^(?:file(?:name)?|.*filename.*|title|.*token.*|.*auth.*|.*secret.*|.*url.*|.*access.?key.*)$/i;
 const MAX_PENDING_QUEUE = 20;
 
 const KNOWN_COLUMNS = new Set([
@@ -157,12 +156,7 @@ export function parseUserAgent(ua: string): { os: string; browser: string } {
 }
 
 function redactString(raw: string, maxLen = 240): string {
-  return raw
-    .replace(/\bhf_[A-Za-z0-9_-]+/g, "hf_[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/(x-session-token\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
-    .replace(/([?&](?:token|access_key|auth|key)=)[^&\s]+/gi, "$1[REDACTED]")
-    .slice(0, maxLen);
+  return redactSecrets(raw, maxLen);
 }
 
 function collectRuntimeContext() {

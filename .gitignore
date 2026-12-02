@@ -11,6 +11,8 @@ pwa/node_modules/
 pwa/dist/
 pwa/public/ort/
 pwa/public/models/
+pwa/test-results/
+pwa/playwright-report/
 *.tsbuildinfo
 .env
 *.log

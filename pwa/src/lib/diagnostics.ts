@@ -1,3 +1,5 @@
+import { SENSITIVE_KEY_RE, redactSecrets } from "./redact.ts";
+
 export const LS_DIAG_LOGS = "ytclean_diag_logs_v1";
 export const LS_DIAG_RUNS = "ytclean_diag_runs_v2";
 
@@ -5,8 +7,6 @@ const MAX_DIAG_ENTRIES = 120;
 const MAX_DIAG_RUNS = 15;
 const MAX_DIAG_STORAGE_BYTES = 18 * 1024;
 const MAX_RUNS_STORAGE_BYTES = 12 * 1024;
-const SENSITIVE_KEY_RE =
-  /^(?:file(?:name)?|.*filename.*|title|.*token.*|.*auth.*|.*secret.*|.*url.*|.*access.?key.*)$/i;
 
 export type DiagScalar = string | number | boolean | null;
 
@@ -106,12 +106,7 @@ export function resetCachedDiagEnvForTests(): void {
 }
 
 function sanitizeString(raw: string, maxLen = 240): string {
-  return raw
-    .replace(/\bhf_[A-Za-z0-9_-]+/g, "hf_[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
-    .replace(/(x-session-token\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
-    .replace(/([?&](?:token|access_key|auth|key)=)[^&\s]+/gi, "$1[REDACTED]")
-    .slice(0, maxLen);
+  return redactSecrets(raw, maxLen);
 }
 
 function sanitizeData(

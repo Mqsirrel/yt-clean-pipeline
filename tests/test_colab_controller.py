@@ -278,3 +278,128 @@ def test_colab_tunnel_fifo_queue_auth_and_headers(tmp_path: Path, monkeypatch: p
             assert dl.headers["x-gpu-name"] == "NVIDIA L4"
 
     asyncio.run(run_flow())
+
+
+def test_fail_closed_auth_and_push_origin_allowlist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("YTCLEAN_ALLOW_INSECURE_DEV", raising=False)
+
+    ctrl_app = create_controller_app(
+        state_store=SessionStateStore(local_path=tmp_path / "fail_closed.json"),
+        app_access_key="",
+        internal_secret="",
+    )
+    ctrl_client = TestClient(ctrl_app)
+    assert ctrl_client.post("/wake").status_code == 503
+    assert ctrl_client.post("/internal/idle-stop").status_code == 503
+
+    tunnel_app = create_tunnel_app(
+        session_token="",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+    tunnel_client = TestClient(tunnel_app)
+    resp = tunnel_client.post("/jobs", files={"file": ("a.m4a", b"1234", "audio/mp4")})
+    assert resp.status_code == 503
+
+    import colab_tunnel_server as cts
+
+    posted_urls: list[str] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url: str, **kwargs):
+            posted_urls.append(url)
+            return httpx.Response(200)
+
+    monkeypatch.setattr(cts.httpx, "AsyncClient", FakeAsyncClient)
+
+    asyncio.run(
+        cts._send_web_push_notification(
+            "https://evil.example",
+            "tok-1",
+            "Title",
+            1.5,
+            allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        )
+    )
+    assert posted_urls == []
+
+    asyncio.run(
+        cts._send_web_push_notification(
+            "https://yt-clean.mqrin.workers.dev/",
+            "tok-1",
+            "Title",
+            1.5,
+            allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        )
+    )
+    assert posted_urls == ["https://yt-clean.mqrin.workers.dev/api/push/notify"]
+
+
+def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    import colab_tunnel_server as cts
+
+    tunnel_app = create_tunnel_app(
+        session_token="direct-secret-99",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+    client = TestClient(tunnel_app)
+
+    unauth = client.get("/auth", headers={"Origin": "https://yt-clean.mqrin.workers.dev"})
+    assert unauth.status_code == 401
+    assert unauth.headers["cross-origin-resource-policy"] == "cross-origin"
+
+    ok = client.get(
+        "/auth",
+        headers={
+            "Authorization": "Bearer direct-secret-99",
+            "Origin": "https://yt-clean.mqrin.workers.dev",
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+    assert ok.headers["cross-origin-resource-policy"] == "cross-origin"
+
+    # Fail-closed when token is unset
+    monkeypatch.delenv("YTCLEAN_ALLOW_INSECURE_DEV", raising=False)
+    unset_client = TestClient(
+        create_tunnel_app(session_token="", enable_warmup=False, idle_check_interval_sec=60.0)
+    )
+    assert unset_client.get("/auth").status_code == 503
+
+    # Silero VAD gain envelope: speech preserved at 1.0, hangover preserved, gaps ~ -42 dB
+    probs = [0.02] * 4 + [0.9, 0.95, 0.85, 0.5] + [0.01] * 17
+    sr = 44100
+    num_samples = int(round((25 * 512 * sr) / 16000.0))
+    env = cts.compute_vad_gain_curve(probs, num_samples=num_samples, sample_rate=sr)
+    assert env.shape == (num_samples,)
+    samples_per_frame = (512.0 * sr) / 16000.0
+    assert float(env[int(5.5 * samples_per_frame)]) > 0.99
+    assert float(env[int(10.0 * samples_per_frame)]) > 0.99  # hangover
+    gap_db = 20.0 * float(np.log10(max(1e-8, float(env[-1]))))
+    assert -45.0 <= gap_db <= -40.0
+
+    # 1-cell Colab notebook validity check
+    nb_path = CTRL_DIR / "YT_Clean_Colab_GPU.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) == 1
+    src = "".join(code_cells[0]["source"])
+    assert "colab_tunnel_server.py" in src
+    assert "trycloudflare.com" in src
+    assert "#token=" in src
+    assert "silero-vad" in src
+    assert "audio-separator" in src

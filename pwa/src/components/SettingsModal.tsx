@@ -4,7 +4,6 @@ import {
   Bug,
   CheckCircle2,
   ChevronDown,
-  Cloud,
   Copy,
   Download,
   FileDown,
@@ -12,20 +11,12 @@ import {
   Loader2,
   Monitor,
   Moon,
-  Power,
-  RotateCcw,
   Sun,
   Trash2,
   WifiOff,
   X,
-  Zap,
 } from "lucide-react";
-import {
-  getColabStatus,
-  sleepColab,
-  wakeColab,
-  type ColabControllerStatus,
-} from "../lib/colabClient.ts";
+import type { ColabControllerStatus } from "../lib/colabClient.ts";
 import {
   clearDiagLogs,
   formatAgentDiagnosticReportAsync,
@@ -33,14 +24,7 @@ import {
   saveDiagnosticReportTxt,
   shareOrCopyDiagnosticReport,
 } from "../lib/diagnostics.ts";
-import {
-  computeQuotaCapacity,
-  formatGpuSecondsShort,
-  formatResetCountdown,
-  type HFPresetQuota,
-  type PoolQuotaSummary,
-} from "../lib/hfQuota.ts";
-import { checkSpaceHealth } from "../lib/hfSpace.ts";
+import type { HFPresetQuota, PoolQuotaSummary } from "../lib/hfQuota.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import {
   ensurePushToken,
@@ -51,10 +35,16 @@ import {
 } from "../lib/notifications.ts";
 import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
+import { AdvancedCloudSection } from "./AdvancedCloudSection.tsx";
+import { ColabCloudCard } from "./ColabCloudCard.tsx";
 
 interface Props {
   open: boolean;
   onClose: () => void;
+  colabDirectUrl: string;
+  colabDirectToken: string;
+  onSaveColabDirect: (url: string, token: string) => void;
+  onDisconnectColabDirect: () => void;
   colabUrl: string;
   colabKey: string;
   colabState: ColabControllerStatus;
@@ -90,6 +80,10 @@ interface Props {
 export function SettingsModal({
   open,
   onClose,
+  colabDirectUrl,
+  colabDirectToken,
+  onSaveColabDirect,
+  onDisconnectColabDirect,
   colabUrl,
   colabKey,
   colabState,
@@ -121,19 +115,7 @@ export function SettingsModal({
   appVersion,
   appBuildId,
 }: Props) {
-  const [colabUrlInput, setColabUrlInput] = useState(colabUrl);
-  const [colabKeyInput, setColabKeyInput] = useState(colabKey);
-  const [colabBusy, setColabBusy] = useState<"status" | "wake" | "sleep" | null>(null);
-  const [colabMsg, setColabMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [colabOpen, setColabOpen] = useState(() => true);
-  const [urlInput, setUrlInput] = useState(hfSpaceUrl);
-  const [tokenInput, setTokenInput] = useState(hfToken);
-  const [testing, setTesting] = useState(false);
-  const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [cloudOpen, setCloudOpen] = useState(() =>
-    Boolean(hfSpaceUrl && hfToken && !(colabUrl && colabKey))
-  );
   const [confirmClear, setConfirmClear] = useState(false);
   const [notifPerm, setNotifPerm] = useState<NotifPermission>(() =>
     getNotificationPermission()
@@ -141,24 +123,15 @@ export function SettingsModal({
   const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const t = MESSAGES[lang];
-  const hasColab = Boolean(colabUrl.trim() && colabKey.trim());
-  const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
 
   useEffect(() => {
     if (open) {
-      setColabUrlInput(colabUrl);
-      setColabKeyInput(colabKey);
-      setColabMsg(null);
-      setUrlInput(hfSpaceUrl);
-      setTokenInput(hfToken);
-      setTestMsg(null);
       setConfirmClear(false);
-      setCloudOpen(Boolean(hfSpaceUrl.trim() && hfToken.trim() && !(colabUrl.trim() && colabKey.trim())));
       setNotifPerm(getNotificationPermission());
       setDiagNotice(null);
       void primeDiagnosticsEnv();
     }
-  }, [open, colabUrl, colabKey, hfSpaceUrl, hfToken]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -189,101 +162,29 @@ export function SettingsModal({
       ? lang === "ar"
         ? "37 م.ب"
         : "37 MB"
-      : recommendedModel === "mdx"
+      : recommendedModel === "kim"
         ? lang === "ar"
-          ? "14 م.ب"
-          : "14 MB"
-        : recommendedModel === "tiger"
+          ? "32 م.ب"
+          : "32 MB"
+        : recommendedModel === "mdx"
           ? lang === "ar"
-            ? "7.3 م.ب"
-            : "7.3 MB"
-          : lang === "ar"
-            ? "31 م.ب"
-            : "31 MB";
+            ? "14 م.ب"
+            : "14 MB"
+          : recommendedModel === "tiger"
+            ? lang === "ar"
+              ? "7.3 م.ب"
+              : "7.3 MB"
+            : lang === "ar"
+              ? "31 م.ب"
+              : "31 MB";
   const isAnyOfflineReady = Boolean(
-    cacheStatus.spleeter || cacheStatus.mdx || cacheStatus.mrx || cacheStatus.tiger
+    cacheStatus.spleeter ||
+      cacheStatus.mdx ||
+      cacheStatus.kim ||
+      cacheStatus.mrx ||
+      cacheStatus.tiger
   );
   const isRecommendedReady = Boolean(cacheStatus[recommendedModel]);
-
-  const localizeHealthMessage = (res: { ok: boolean; message: string }) => {
-    const lower = res.message.toLowerCase();
-    if (lower.includes("enter your hf")) return t.spaceEnterUrlMsg;
-    if (lower.includes("/separate endpoint ready")) return t.spaceConnectedMsg;
-    if (res.ok) return t.spaceOnlineMsg;
-    const httpMatch = res.message.match(/HTTP (\d+)/i);
-    if (httpMatch) return t.spaceHttpErrorMsg(Number(httpMatch[1]));
-    return t.spaceUnreachableMsg;
-  };
-
-  const handleTest = async () => {
-    setTesting(true);
-    setTestMsg(null);
-    const res = await checkSpaceHealth(urlInput, tokenInput);
-    setTesting(false);
-    if (res.normalizedUrl) {
-      setUrlInput(res.normalizedUrl);
-      onSaveHf(res.normalizedUrl, tokenInput.trim());
-    }
-    setTestMsg({ ok: res.ok, text: localizeHealthMessage(res) });
-  };
-
-  const handleSave = () => {
-    onSaveHf(urlInput.trim(), tokenInput.trim());
-    onClose();
-  };
-
-  const handleSaveColab = () => {
-    onSaveColab(colabUrlInput.trim(), colabKeyInput.trim());
-    setColabMsg({ ok: true, text: t.save });
-  };
-
-  const handleColabAction = async (action: "status" | "wake" | "sleep") => {
-    onSaveColab(colabUrlInput.trim(), colabKeyInput.trim());
-    setColabBusy(action);
-    setColabMsg(null);
-    try {
-      if (action === "status") {
-        const st = await getColabStatus(colabUrlInput, colabKeyInput);
-        onColabStateChange(st);
-        setColabMsg({
-          ok: st.oauthOk !== false,
-          text: `${st.status.toUpperCase()} · ${st.gpuName || st.gpuTier || "Colab"}${st.oauthMessage ? ` · ${st.oauthMessage}` : ""}`,
-        });
-      } else if (action === "wake") {
-        onColabStateChange({ ...colabState, status: "waking" });
-        const wk = await wakeColab(colabUrlInput, colabKeyInput);
-        onColabStateChange({
-          status: "ready",
-          tunnelUrl: wk.tunnelUrl,
-          sessionToken: wk.sessionToken,
-          gpuTier: wk.gpuTier,
-          gpuName: wk.gpuName,
-          modelReady: wk.modelReady,
-          activeJobs: wk.activeJobs,
-          queueDepth: wk.queueDepth,
-          idleTimeoutSec: wk.idleTimeoutSec,
-          idleRemainingSec: wk.idleTimeoutSec,
-          usageSummary: wk.usageSummary,
-        });
-        setColabMsg({
-          ok: true,
-          text: `Ready (${wk.gpuName || wk.gpuTier})${wk.usageSummary ? ` · ${wk.usageSummary}` : ""}`,
-        });
-      } else {
-        const sl = await sleepColab(colabUrlInput, colabKeyInput);
-        onColabStateChange({ status: "sleeping", gpuTier: colabState.gpuTier });
-        setColabMsg({ ok: sl.stopped, text: sl.message || "Colab GPU stopped." });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setColabMsg({ ok: false, text: msg });
-      if (action === "wake") {
-        onColabStateChange({ ...colabState, status: "error", lastError: msg });
-      }
-    } finally {
-      setColabBusy(null);
-    }
-  };
 
   return (
     <div
@@ -378,14 +279,19 @@ export function SettingsModal({
                 {(
                   [
                     {
-                      id: "spleeter" as const,
-                      name: t.spleeterLabel,
-                      cached: Boolean(cacheStatus.spleeter),
-                    },
-                    {
                       id: "mdx" as const,
                       name: t.mdxLabel,
                       cached: Boolean(cacheStatus.mdx),
+                    },
+                    {
+                      id: "kim" as const,
+                      name: t.kimLabel,
+                      cached: Boolean(cacheStatus.kim),
+                    },
+                    {
+                      id: "spleeter" as const,
+                      name: t.spleeterLabel,
+                      cached: Boolean(cacheStatus.spleeter),
                     },
                     {
                       id: "mrx" as const,
@@ -673,281 +579,35 @@ export function SettingsModal({
           </div>
         </section>
 
-        {/* 4. Primary Fast Colab GPU (Azure Wake Controller) */}
-        <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-          <button
-            type="button"
-            onClick={() => setColabOpen((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 text-start"
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
-              <Zap className="h-4 w-4 text-[var(--accent)]" />
-              <span>{t.colabSettingsTitle}</span>
-              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                {t.colabPrimaryBadge}
-              </span>
-              {hasColab && colabState.status === "ready" && (
-                <span className="rounded-full bg-[var(--sage-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--sage-ink)]">
-                  {colabState.gpuTier || "GPU"}
-                </span>
-              )}
-            </div>
-            <ChevronDown
-              className={`h-4 w-4 text-[var(--ink-secondary)] transition-transform ${
-                colabOpen ? "rotate-180" : ""
-              }`}
-            />
-          </button>
+        {/* 4. Primary Cloud GPU (Google Colab 1-Click) */}
+        <ColabCloudCard
+          t={t}
+          directUrl={colabDirectUrl}
+          directToken={colabDirectToken}
+          colabState={colabState}
+          onSaveDirect={onSaveColabDirect}
+          onDisconnectDirect={onDisconnectColabDirect}
+          onColabStateChange={onColabStateChange}
+        />
 
-          {colabOpen && (
-            <div className="mt-3.5 space-y-3 border-t border-[var(--border-hairline)] pt-3.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-                  {t.colabUrlLabel}
-                </label>
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={colabUrlInput}
-                  onChange={(e) => setColabUrlInput(e.target.value)}
-                  placeholder="https://ytclean-wake....azurecontainerapps.io"
-                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-                  {t.colabKeyLabel}
-                </label>
-                <input
-                  type="password"
-                  dir="ltr"
-                  autoComplete="off"
-                  value={colabKeyInput}
-                  onChange={(e) => setColabKeyInput(e.target.value)}
-                  placeholder="••••••••"
-                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start font-mono text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-
-              {(colabState.usageSummary || colabState.idleTimeoutSec) && (
-                <div className="space-y-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-[11px] text-[var(--ink-secondary)]">
-                  {colabState.usageSummary && (
-                    <p className="font-medium text-[var(--ink-primary)]">{colabState.usageSummary}</p>
-                  )}
-                  <p>
-                    {t.colabIdleNote(Math.max(1, Math.round((colabState.idleTimeoutSec || 720) / 60)))}
-                  </p>
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleColabAction("status")}
-                  disabled={colabBusy !== null || !colabUrlInput.trim()}
-                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                >
-                  {colabBusy === "status" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {t.colabCheckBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleColabAction("wake")}
-                  disabled={colabBusy !== null || !colabUrlInput.trim()}
-                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                >
-                  {colabBusy === "wake" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Zap className="h-3.5 w-3.5" />
-                  )}
-                  {t.colabWakeBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleColabAction("sleep")}
-                  disabled={colabBusy !== null || !colabUrlInput.trim()}
-                  className="flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                >
-                  {colabBusy === "sleep" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Power className="h-3.5 w-3.5" />
-                  )}
-                  {t.colabSleepBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveColab}
-                  className="ms-auto min-h-[38px] rounded-xl bg-[var(--btn-dark)] px-4 py-1.5 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
-                >
-                  {t.save}
-                </button>
-              </div>
-
-              {colabMsg && (
-                <p
-                  className={`rounded-xl px-3 py-2 text-xs ${
-                    colabMsg.ok
-                      ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
-                      : "bg-[var(--error-soft)] text-[var(--error-ink)]"
-                  }`}
-                >
-                  {colabMsg.text}
-                </p>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* 5. Secondary Backup Cloud: HF ZeroGPU */}
-        <section className="mt-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-          <button
-            type="button"
-            onClick={() => setCloudOpen((v) => !v)}
-            className="flex w-full items-center justify-between gap-2 text-start"
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
-              <Cloud className="h-4 w-4 text-[var(--accent)]" />
-              <span>{t.colabBackupHfTitle}</span>
-              {hasCloudBoost && (
-                <span className="rounded-full bg-[var(--sage-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--sage-ink)]">
-                  {t.cloudActiveBadge}
-                </span>
-              )}
-            </div>
-            <ChevronDown
-              className={`h-4 w-4 text-[var(--ink-secondary)] transition-transform ${
-                cloudOpen ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-
-          {cloudOpen && (
-            <div className="mt-3.5 space-y-3 border-t border-[var(--border-hairline)] pt-3.5">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-                  {t.spaceAddress}
-                </label>
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="user/space-name or https://…hf.space"
-                  className="min-h-[42px] w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start text-sm text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">
-                  {t.accessToken}
-                </label>
-                <textarea
-                  rows={2}
-                  dir="ltr"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="hf_..."
-                  className="w-full resize-none rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2 text-start font-mono text-xs text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-muted)]">
-                  {t.cloudMultiTokenHint}
-                </p>
-              </div>
-
-              {hasCloudBoost && quotaSummary && (() => {
-                const cap = computeQuotaCapacity(quotaSummary.remainingSec, activeHfPreset);
-                const resetStr = formatResetCountdown(quotaSummary.resetsAt, lang);
-                const pctLeft =
-                  quotaSummary.totalBaseSec > 0
-                    ? Math.min(
-                        100,
-                        Math.max(
-                          0,
-                          Math.round((quotaSummary.remainingSec / quotaSummary.totalBaseSec) * 100)
-                        )
-                      )
-                    : 0;
-                return (
-                  <div className="space-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-2.5 text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--ink-primary)]">
-                        {t.cloudQuotaLabel}
-                        {quotaSummary.accountsCount > 1 && (
-                          <span className="ms-1.5 rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
-                            {t.cloudQuotaAccounts(quotaSummary.accountsCount)}
-                          </span>
-                        )}
-                      </span>
-                      {onRefreshQuota && (
-                        <button
-                          type="button"
-                          onClick={onRefreshQuota}
-                          disabled={quotaLoading}
-                          aria-label={t.cloudQuotaRefreshAria}
-                          className="rounded-lg p-1 text-[var(--ink-secondary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                        >
-                          <RotateCcw className={`h-3.5 w-3.5 ${quotaLoading ? "animate-spin" : ""}`} />
-                        </button>
-                      )}
-                    </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                      <div
-                        className="h-full rounded-full bg-[var(--accent)] transition-all"
-                        style={{ width: `${pctLeft}%` }}
-                      />
-                    </div>
-                    <p className="tabular-nums text-[var(--ink-secondary)]">
-                      {quotaSummary.remainingSec > 0
-                        ? t.cloudQuotaSummary(
-                            formatGpuSecondsShort(quotaSummary.remainingSec, lang),
-                            cap.estVideos5Min,
-                            cap.totalVideoMin
-                          )
-                        : t.cloudQuotaEmpty(resetStr)}
-                      {quotaSummary.source === "estimated" && ` (${t.cloudQuotaEstTag})`}
-                    </p>
-                  </div>
-                );
-              })()}
-
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleTest()}
-                  disabled={testing}
-                  className="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3.5 py-2 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                >
-                  {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {t.testConnection}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSave}
-                  className="ms-auto min-h-[40px] rounded-xl bg-[var(--btn-dark)] px-4 py-2 text-xs font-semibold text-[var(--btn-dark-ink)] transition hover:bg-[var(--btn-dark-hover)]"
-                >
-                  {t.save}
-                </button>
-              </div>
-
-              {testMsg && (
-                <p
-                  className={`rounded-xl px-3 py-2 text-xs ${
-                    testMsg.ok
-                      ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
-                      : "bg-[var(--error-soft)] text-[var(--error-ink)]"
-                  }`}
-                >
-                  {testMsg.text}
-                </p>
-              )}
-            </div>
-          )}
-        </section>
+        {/* 5. Collapsed Advanced / Other Cloud (HF ZeroGPU + Azure Controller) */}
+        <AdvancedCloudSection
+          t={t}
+          lang={lang}
+          colabUrl={colabUrl}
+          colabKey={colabKey}
+          colabState={colabState}
+          onSaveColab={onSaveColab}
+          onColabStateChange={onColabStateChange}
+          hfSpaceUrl={hfSpaceUrl}
+          hfToken={hfToken}
+          onSaveHf={onSaveHf}
+          quotaSummary={quotaSummary}
+          quotaLoading={quotaLoading}
+          onRefreshQuota={onRefreshQuota}
+          activeHfPreset={activeHfPreset}
+          onCloseSettings={onClose}
+        />
 
         {/* Version footer */}
         <footer className="mt-4 flex items-center justify-between border-t border-[var(--border-hairline)] px-1 pt-3 text-[11px] text-[var(--ink-muted)]">
