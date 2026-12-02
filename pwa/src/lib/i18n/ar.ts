@@ -198,6 +198,18 @@ export const AR_MESSAGES: Messages = {
     "شغّل الخلية الوحيدة في Google Colab، ثم امسح رمز QR بالآيفون أو الصق الرابط هنا.",
   colabAutoConnectedToast: (gpu) => `تم الاتصال بـ Colab GPU (${gpu})`,
   colabReconnectBtn: "إعادة الاتصال",
+  colabPairTitle: "رمز الربط التلقائي",
+  colabPairHint:
+    "الصق هذا الرمز مرة واحدة في PAIR_CODE داخل مفكرة كولاب (أو في أسرار كولاب باسم YTCLEAN_PAIR_CODE). في المرة القادمة عند تشغيل كولاب سيتصل التطبيق تلقائيًا دون مسح QR.",
+  colabPairPlaceholder: "أنشئ رمزًا أو الصق رمزك (16+ حرفًا)",
+  colabPairGenerateBtn: "رمز جديد",
+  colabPairCopyBtn: "نسخ",
+  colabPairCopied: "تم النسخ",
+  colabPairFindBtn: "البحث عن كولاب الآن",
+  colabPairNotFound:
+    "لم يُعثر على جلسة كولاب نشطة لهذا الرمز بعد. شغّل الخلية في كولاب أولًا.",
+  colabKeepAliveHint:
+    "أثناء فتح التطبيق يتم إرسال نبضة إبقاء كل 4 دقائق مع متابعة تغيّر الرابط تلقائيًا.",
   advancedCloudTitle: "متقدم / سحابة أخرى",
   advancedCloudDesc: "HF ZeroGPU ومتحكم إيقاظ Azure",
   libSearchPlaceholder: "ابحث في الملفات المحفوظة…",

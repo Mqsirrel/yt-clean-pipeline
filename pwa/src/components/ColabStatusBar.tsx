@@ -6,12 +6,15 @@ interface Props {
   t: Messages;
   isOnline: boolean;
   hasColabDirect: boolean;
+  hasColabPair?: boolean;
   hasColabController: boolean;
+  reconnectingPaired?: boolean;
   processingPref: "auto" | "device" | "cloud";
   colabState: ColabControllerStatus;
   connectToast: string | null;
   onDismissToast: () => void;
   onPrewarmColab: () => void;
+  onReconnectPaired?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -19,16 +22,20 @@ export function ColabStatusBar({
   t,
   isOnline,
   hasColabDirect,
+  hasColabPair = false,
   hasColabController,
+  reconnectingPaired = false,
   processingPref,
   colabState,
   connectToast,
   onDismissToast,
   onPrewarmColab,
+  onReconnectPaired,
   onOpenSettings,
 }: Props) {
+  const hasColabLink = hasColabDirect || hasColabPair;
   const showBar =
-    isOnline && processingPref !== "device" && (hasColabDirect || hasColabController);
+    isOnline && processingPref !== "device" && (hasColabLink || hasColabController);
 
   return (
     <>
@@ -77,14 +84,16 @@ export function ColabStatusBar({
             )}
           </div>
 
-          {hasColabDirect ? (
+          {hasColabLink ? (
             colabState.status !== "ready" && (
               <button
                 type="button"
-                onClick={onOpenSettings}
-                className="shrink-0 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+                disabled={reconnectingPaired}
+                onClick={hasColabPair && onReconnectPaired ? onReconnectPaired : onOpenSettings}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
-                {t.colabReconnectBtn}
+                {reconnectingPaired && <Loader2 className="h-3 w-3 animate-spin" />}
+                <span>{t.colabReconnectBtn}</span>
               </button>
             )
           ) : (

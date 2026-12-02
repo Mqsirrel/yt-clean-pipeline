@@ -9,6 +9,7 @@ import {
   type AnalyticsEnv,
   type D1DatabaseLike,
 } from "./src/lib/analyticsWorker.ts";
+import { handleColabRendezvous } from "./src/lib/colabRendezvous.ts";
 import {
   encryptWebPushPayload,
   sealPushSubscription,
@@ -292,6 +293,10 @@ export default {
       url.pathname === "/analytics/"
     ) {
       return handleAnalyticsRoutes(request, url, env, ctx);
+    }
+
+    if (url.pathname.startsWith("/api/colab/")) {
+      return handleColabRendezvous(request, url, env);
     }
 
     if (url.pathname.startsWith("/api/push/")) {

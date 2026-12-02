@@ -391,19 +391,34 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     gap_db = 20.0 * float(np.log10(max(1e-8, float(env[-1]))))
     assert -45.0 <= gap_db <= -40.0
 
-    # 1-cell Colab notebook validity check (self-contained, no GitHub raw fetch)
+    # 1-cell Colab notebook validity check (self-contained, no GitHub raw fetch, pairing + keep-awake)
+    import ast
+    import hashlib
+    import hmac
+
     nb_path = CTRL_DIR / "YT_Clean_Colab_GPU.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
     assert len(code_cells) == 1
     src = "".join(code_cells[0]["source"])
+    ast.parse(src)
     assert "colab_tunnel_server.py" in src
     assert "raw.githubusercontent.com" not in src
     assert "trycloudflare.com" in src
     assert "#token=" in src
     assert "silero-vad" in src
     assert "audio-separator" in src
+    assert "PAIR_CODE" in src
+    assert "KEEP_AWAKE" in src
+    assert "YTCLEAN_PAIR_CODE" in src
+    assert "/api/colab/register" in src
+    assert "hmac.new" in src
+
+    tv = "ytclean-pair-test-vector-0001"
+    assert hashlib.sha256(f"id:{tv}".encode()).hexdigest() == "9be89e3bcd470c549a5e4aec8d562cd083aa3be55a96db542237eb7595cc1ff5"
+    assert hashlib.sha256(f"reg:{tv}".encode()).hexdigest() == "f10f38c0fd9283e99fbf944a02571b44b320cf70771e7919e6b0481e2b4cf41f"
+    assert hmac.new(tv.encode(), b"session", hashlib.sha256).hexdigest() == "1ff7a220a4c06e46013d6f93e4e53facb879068caafdb3e16bf24e45bc66ee46"
 
     import base64
     import re
@@ -413,3 +428,45 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     assert m is not None
     embedded = zlib.decompress(base64.b64decode(m.group(1)))
     assert embedded == (CTRL_DIR / "colab_tunnel_server.py").read_bytes()
+
+    # Verify vad_gate form parameter propagates cleanly to separation_fn
+    seen_vad: list[bool] = []
+
+    def fake_sep_vad(
+        *,
+        input_path: Path,
+        output_path: Path,
+        preset: str,
+        sfx_gain: float,
+        loudnorm: bool,
+        quality: str,
+        vad_gate: bool = True,
+        on_progress=None,
+    ):
+        seen_vad.append(vad_gate)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"OK")
+        return "vocals_mel_band_roformer.ckpt", "Tesla T4"
+
+    vad_app = create_tunnel_app(
+        session_token="vad-tok",
+        allowed_origins=["https://yt-clean.mqrin.workers.dev"],
+        separation_fn=fake_sep_vad,
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+    )
+    vad_client = TestClient(vad_app)
+    r_off = vad_client.post(
+        "/jobs",
+        headers={"Authorization": "Bearer vad-tok"},
+        files={"file": ("talk.m4a", b"AUDIO", "audio/mp4")},
+        data={"preset": "speech_only", "vad_gate": "false", "loudnorm": "true", "quality": "studio"},
+    )
+    assert r_off.status_code == 202
+    jid = r_off.json()["jobId"]
+    for _ in range(40):
+        st = vad_client.get(f"/jobs/{jid}", headers={"Authorization": "Bearer vad-tok"}).json()
+        if st["status"] == "done":
+            break
+        time.sleep(0.02)
+    assert seen_vad == [False]

@@ -43,12 +43,7 @@ import {
   wakeColab,
   type ColabControllerStatus,
 } from "./lib/colabClient.ts";
-import {
-  LS_COLAB_DIRECT_TOKEN,
-  LS_COLAB_DIRECT_URL,
-  checkDirectColabHealth,
-  extractColabDeepLinkFromLocation,
-} from "./lib/colabConnect.ts";
+import { useColabDirect } from "./lib/useColabDirect.ts";
 import {
   createDiagRunId,
   formatAgentDiagnosticReportAsync,
@@ -237,13 +232,6 @@ export default function App() {
     resolveActualTheme(readEnum(LS_THEME, ["light", "dark", "system"], "light"))
   );
 
-  const [colabDirectUrl, setColabDirectUrl] = useState(
-    () => localStorage.getItem(LS_COLAB_DIRECT_URL) || ""
-  );
-  const [colabDirectToken, setColabDirectToken] = useState(
-    () => localStorage.getItem(LS_COLAB_DIRECT_TOKEN) || ""
-  );
-  const [colabConnectToast, setColabConnectToast] = useState<string | null>(null);
   const [colabUrl, setColabUrl] = useState(() => localStorage.getItem(LS_COLAB_URL) || "");
   const [colabAccessKey, setColabAccessKey] = useState(
     () => localStorage.getItem(LS_COLAB_KEY) || ""
@@ -271,10 +259,8 @@ export default function App() {
     }
   };
 
-  const hasColabDirect = Boolean(colabDirectUrl.trim() && colabDirectToken.trim());
   const hasColabController = Boolean(colabUrl.trim() && colabAccessKey.trim());
   const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
-  const hasAnyCloud = hasColabDirect || hasColabController || hasCloudBoost;
   const isMobile = useMemo(() => isMobileOrIos(), []);
 
   const [isOnline, setIsOnline] = useState(() =>
@@ -316,6 +302,17 @@ export default function App() {
     errorMsg,
     cloudErrorCanRetryLocal,
   } = jobState;
+
+  const colabDirect = useColabDirect({
+    isOnline,
+    processing,
+    hasColabController,
+    setColabState,
+    formatConnectedToast: t.colabAutoConnectedToast,
+    onDeepLinkError: (msg) => dispatchJob({ type: "SET_ERROR", errorMsg: msg }),
+  });
+  const hasColabDirect = colabDirect.hasColabDirect;
+  const hasAnyCloud = hasColabDirect || colabDirect.hasColabPair || hasColabController || hasCloudBoost;
 
   const [libraryItems, setLibraryItems] = useState<OfflineLibraryItem[]>([]);
   const [storageSummary, setStorageSummary] = useState({ count: 0, totalBytes: 0 });
@@ -423,17 +420,13 @@ export default function App() {
   }, [hasColabController, isOnline, processingPref, colabState.status, colabUrl, colabAccessKey]);
 
   useEffect(() => {
-    if (!isOnline) return;
-    if (hasColabDirect) {
-      void checkDirectColabHealth(colabDirectUrl, colabDirectToken).then(setColabState).catch(() => {});
-      return;
-    }
+    if (!isOnline || hasColabDirect) return;
     if (hasColabController) {
       void refreshColabStatus();
-    } else {
+    } else if (!colabDirect.hasColabPair) {
       setColabState({ status: "sleeping" });
     }
-  }, [hasColabDirect, colabDirectUrl, colabDirectToken, hasColabController, isOnline, refreshColabStatus]);
+  }, [hasColabDirect, colabDirect.hasColabPair, hasColabController, isOnline, refreshColabStatus]);
 
   useEffect(() => {
     if (hasCloudBoost && isOnline) {
@@ -606,32 +599,6 @@ export default function App() {
     }, 250);
     return () => clearInterval(timer);
   }, [processing]);
-
-  const handleSaveColabDirect = (url: string, token: string) => {
-    const cleanUrl = url.trim().replace(/\/+$/, "");
-    const cleanToken = token.trim();
-    setColabDirectUrl(cleanUrl);
-    setColabDirectToken(cleanToken);
-    try {
-      localStorage.setItem(LS_COLAB_DIRECT_URL, cleanUrl);
-      localStorage.setItem(LS_COLAB_DIRECT_TOKEN, cleanToken);
-    } catch {
-      // Ignore storage errors
-    }
-  };
-
-  const handleDisconnectColabDirect = () => {
-    setColabDirectUrl("");
-    setColabDirectToken("");
-    setColabConnectToast(null);
-    try {
-      localStorage.removeItem(LS_COLAB_DIRECT_URL);
-      localStorage.removeItem(LS_COLAB_DIRECT_TOKEN);
-    } catch {
-      // Ignore storage errors
-    }
-    setColabState({ status: "sleeping" });
-  };
 
   const handleSaveColab = (url: string, key: string) => {
     const normalized = normalizeControllerUrl(url);
@@ -877,7 +844,7 @@ export default function App() {
       isOnline,
       hasCloudSpace: hasCloudBoost,
       hasColabController,
-      hasColabDirect,
+      hasColabDirect: hasColabDirect || (processingPref === "cloud" && colabDirect.hasColabPair),
       colabWarm: colabState.status === "ready",
       cacheStatus,
       lang,
@@ -994,8 +961,9 @@ export default function App() {
         return runColabJob({
           controllerUrl: colabUrl,
           accessKey: colabAccessKey,
-          directTunnelUrl: colabDirectUrl,
-          directToken: colabDirectToken,
+          directTunnelUrl: colabDirect.directUrl,
+          directToken: colabDirect.directToken,
+          pairCode: colabDirect.pairCode,
           file,
           title,
           hasVideo: info.hasVideo,
@@ -1013,6 +981,7 @@ export default function App() {
           signal: controller.signal,
           opfsStagePromise,
           onColabReady: (status) => setColabState(status),
+          onDirectTunnelUpdated: colabDirect.saveDirect,
           onPendingJobChange: (job) => setPendingCloudJob(job),
           onProgress,
         });
@@ -1389,29 +1358,6 @@ export default function App() {
   resumeCloudRef.current = handleResumeCloudJob;
 
   useEffect(() => {
-    const deepLink = extractColabDeepLinkFromLocation(window.location);
-    if (deepLink) {
-      window.history.replaceState(null, "", deepLink.cleanedUrl);
-      if (deepLink.token) {
-        setColabDirectUrl(deepLink.tunnelUrl);
-        setColabDirectToken(deepLink.token);
-        try {
-          localStorage.setItem(LS_COLAB_DIRECT_URL, deepLink.tunnelUrl);
-          localStorage.setItem(LS_COLAB_DIRECT_TOKEN, deepLink.token);
-        } catch {
-          // Ignore storage errors
-        }
-        void checkDirectColabHealth(deepLink.tunnelUrl, deepLink.token).then((st) => {
-          setColabState(st);
-          if (st.status === "ready") {
-            setColabConnectToast(t.colabAutoConnectedToast(st.gpuName || st.gpuTier || "T4"));
-          } else if (st.lastError) {
-            dispatchJob({ type: "SET_ERROR", errorMsg: st.lastError });
-          }
-        });
-      }
-    }
-
     const params = new URLSearchParams(window.location.search);
     if (params.get("resumeCloud") === "1") {
       params.delete("resumeCloud");
@@ -1876,12 +1822,15 @@ export default function App() {
                 t={t}
                 isOnline={isOnline}
                 hasColabDirect={hasColabDirect}
+                hasColabPair={colabDirect.hasColabPair}
                 hasColabController={hasColabController}
+                reconnectingPaired={colabDirect.reconnectingPaired}
                 processingPref={processingPref}
                 colabState={colabState}
-                connectToast={colabConnectToast}
-                onDismissToast={() => setColabConnectToast(null)}
+                connectToast={colabDirect.connectToast}
+                onDismissToast={colabDirect.dismissToast}
                 onPrewarmColab={prewarmColab}
+                onReconnectPaired={() => void colabDirect.reconnectPaired({ silent: false })}
                 onOpenSettings={() => setSettingsOpen(true)}
               />
 
@@ -2280,10 +2229,15 @@ export default function App() {
           <SettingsModal
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
-            colabDirectUrl={colabDirectUrl}
-            colabDirectToken={colabDirectToken}
-            onSaveColabDirect={handleSaveColabDirect}
-            onDisconnectColabDirect={handleDisconnectColabDirect}
+            colabDirectUrl={colabDirect.directUrl}
+            colabDirectToken={colabDirect.directToken}
+            colabPair={{
+              code: colabDirect.pairCode,
+              onSave: colabDirect.savePairCode,
+              onReconnect: () => colabDirect.reconnectPaired({ silent: false }),
+            }}
+            onSaveColabDirect={colabDirect.saveDirect}
+            onDisconnectColabDirect={colabDirect.disconnectDirect}
             colabUrl={colabUrl}
             colabKey={colabAccessKey}
             colabState={colabState}

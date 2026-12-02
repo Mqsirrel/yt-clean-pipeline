@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -63,6 +64,7 @@ class JobRecord:
     preset: str = "speech_sfx"
     sfx_gain: float = 1.0
     loudnorm: bool = True
+    vad_gate: bool = True
     quality: str = "fast"
     title: str = ""
     push_token: str | None = None
@@ -272,6 +274,7 @@ def _separate_with_dbs_tiger(
     preset: str,
     sfx_gain: float,
     loudnorm: bool,
+    vad_gate: bool = True,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
     import numpy as np  # type: ignore[import-not-found]
@@ -386,7 +389,7 @@ def _separate_with_dbs_tiger(
         sfx_stem = np.repeat(sfx_stem, 2, axis=0)
 
     if preset == "speech_only":
-        mixed = apply_silero_vad_gate(speech_stem, sr)
+        mixed = apply_silero_vad_gate(speech_stem, sr) if vad_gate else speech_stem
     else:
         gain = max(0.0, min(1.5, float(sfx_gain)))
         mixed = speech_stem + sfx_stem * gain
@@ -574,6 +577,7 @@ def _separate_with_roformer(
     input_path: Path,
     output_path: Path,
     loudnorm: bool,
+    vad_gate: bool = True,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
     import numpy as np  # type: ignore[import-not-found]
@@ -614,9 +618,12 @@ def _separate_with_roformer(
         elif stereo_ch_first.shape[0] > 2:
             stereo_ch_first = stereo_ch_first[:2]
 
-        if on_progress:
-            on_progress(82.0, "Removing residual music between talks (Silero VAD)...")
-        gated = apply_silero_vad_gate(stereo_ch_first, out_sr)
+        if vad_gate:
+            if on_progress:
+                on_progress(82.0, "Removing residual music between talks (Silero VAD)...")
+            gated = apply_silero_vad_gate(stereo_ch_first, out_sr)
+        else:
+            gated = stereo_ch_first
 
         if on_progress:
             on_progress(89.0, "Encoding clean AAC audio...")
@@ -634,6 +641,7 @@ def default_run_separation(
     sfx_gain: float,
     loudnorm: bool,
     quality: str,
+    vad_gate: bool = True,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
     """Run GPU separation: Mel-Band RoFormer + Silero VAD for speech_only; DBS-TIGER-DnR for speech_sfx."""
@@ -643,6 +651,7 @@ def default_run_separation(
                 input_path=input_path,
                 output_path=output_path,
                 loudnorm=loudnorm,
+                vad_gate=vad_gate,
                 on_progress=on_progress,
             )
         except ImportError:
@@ -653,6 +662,7 @@ def default_run_separation(
         preset=preset,
         sfx_gain=sfx_gain,
         loudnorm=loudnorm,
+        vad_gate=vad_gate,
         on_progress=on_progress,
     )
 
@@ -878,15 +888,28 @@ def create_tunnel_app(
                 t0 = time.monotonic()
                 assert rec.input_path is not None and rec.output_path is not None
 
+                sep_kwargs: dict[str, Any] = {
+                    "input_path": rec.input_path,
+                    "output_path": rec.output_path,
+                    "preset": rec.preset,
+                    "sfx_gain": rec.sfx_gain,
+                    "loudnorm": rec.loudnorm,
+                    "quality": rec.quality,
+                    "on_progress": notify_progress,
+                }
+                try:
+                    sig = inspect.signature(sep_runner)
+                    if "vad_gate" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        sep_kwargs["vad_gate"] = rec.vad_gate
+                except (TypeError, ValueError):
+                    pass
+
                 model_used, gpu_name = await asyncio.to_thread(
                     sep_runner,
-                    input_path=rec.input_path,
-                    output_path=rec.output_path,
-                    preset=rec.preset,
-                    sfx_gain=rec.sfx_gain,
-                    loudnorm=rec.loudnorm,
-                    quality=rec.quality,
-                    on_progress=notify_progress,
+                    **sep_kwargs,
                 )
                 rec.model_used = model_used
                 rec.gpu_name = gpu_name or _get_gpu_name()
@@ -961,6 +984,7 @@ def create_tunnel_app(
         preset: str = Form("speech_sfx"),
         sfx_gain: float = Form(1.0),
         loudnorm: bool = Form(True),
+        vad_gate: bool = Form(True),
         quality: str = Form("fast"),
         push_token: str | None = Form(None),
         push_origin: str | None = Form(None),
@@ -1005,6 +1029,7 @@ def create_tunnel_app(
             preset=norm_preset,
             sfx_gain=max(0.0, min(1.5, float(sfx_gain))),
             loudnorm=bool(loudnorm),
+            vad_gate=bool(vad_gate),
             quality=norm_quality,
             title=(title or file.filename or "Clean audio")[:120],
             push_token=push_token.strip() if push_token else None,

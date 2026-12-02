@@ -1,18 +1,36 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, ExternalLink, Loader2, Unplug, Zap } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  Unplug,
+  Zap,
+} from "lucide-react";
 import type { ColabControllerStatus } from "../lib/colabClient.ts";
 import {
   COLAB_NOTEBOOK_URL,
   checkDirectColabHealth,
   parseColabConnectInput,
 } from "../lib/colabConnect.ts";
+import { generatePairingCode, isValidPairingCode } from "../lib/colabPairing.ts";
 import type { Messages } from "../lib/i18n.ts";
+
+export interface ColabPairControls {
+  code: string;
+  onSave: (code: string) => void;
+  onReconnect: () => Promise<boolean>;
+}
 
 interface Props {
   t: Messages;
   directUrl: string;
   directToken: string;
   colabState: ColabControllerStatus;
+  colabPair: ColabPairControls;
   onSaveDirect: (url: string, token: string) => void;
   onDisconnectDirect: () => void;
   onColabStateChange: (next: ColabControllerStatus) => void;
@@ -23,6 +41,7 @@ export function ColabCloudCard({
   directUrl,
   directToken,
   colabState,
+  colabPair,
   onSaveDirect,
   onDisconnectDirect,
   onColabStateChange,
@@ -31,6 +50,9 @@ export function ColabCloudCard({
     directUrl ? (directToken ? `${directUrl}#token=${directToken}` : directUrl) : ""
   );
   const [tokenInput, setTokenInput] = useState(directToken);
+  const [pairInput, setPairInput] = useState(colabPair.code);
+  const [pairCopied, setPairCopied] = useState(false);
+  const [pairBusy, setPairBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -39,6 +61,46 @@ export function ColabCloudCard({
     setTokenInput(directToken);
     setMsg(null);
   }, [directUrl, directToken]);
+
+  useEffect(() => {
+    setPairInput(colabPair.code);
+  }, [colabPair.code]);
+
+  const handleGeneratePair = () => {
+    const code = generatePairingCode();
+    setPairInput(code);
+    colabPair.onSave(code);
+    setPairCopied(false);
+    setMsg(null);
+  };
+
+  const handleCopyPair = async () => {
+    const clean = pairInput.trim();
+    if (!clean) return;
+    try {
+      await navigator.clipboard.writeText(clean);
+      setPairCopied(true);
+      window.setTimeout(() => setPairCopied(false), 2000);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleFindPaired = async () => {
+    const clean = pairInput.trim();
+    colabPair.onSave(clean);
+    if (!isValidPairingCode(clean)) return;
+    setPairBusy(true);
+    setMsg(null);
+    try {
+      const found = await colabPair.onReconnect();
+      if (!found) {
+        setMsg({ ok: false, text: t.colabPairNotFound });
+      }
+    } finally {
+      setPairBusy(false);
+    }
+  };
 
   const isConfigured = Boolean(directUrl.trim() && directToken.trim());
   const isReady = isConfigured && colabState.status === "ready";
@@ -141,6 +203,62 @@ export function ColabCloudCard({
       <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
         {t.colabQuickHint}
       </p>
+
+      <div className="space-y-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
+            <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>{t.colabPairTitle}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleGeneratePair}
+            className="rounded-lg bg-[var(--bg-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            {t.colabPairGenerateBtn}
+          </button>
+        </div>
+        <div className="flex gap-1.5">
+          <input
+            type="text"
+            dir="ltr"
+            autoComplete="off"
+            spellCheck={false}
+            value={pairInput}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPairInput(val);
+              colabPair.onSave(val);
+            }}
+            placeholder={t.colabPairPlaceholder}
+            className="min-h-[38px] min-w-0 flex-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--ink-primary)] placeholder-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={!pairInput.trim()}
+            onClick={() => void handleCopyPair()}
+            className="inline-flex min-h-[38px] shrink-0 items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+          >
+            {pairCopied ? <Check className="h-3.5 w-3.5 text-[var(--sage-ink)]" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{pairCopied ? t.colabPairCopied : t.colabPairCopyBtn}</span>
+          </button>
+        </div>
+        <p className="text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+          {t.colabPairHint}
+        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[10px] text-[var(--ink-muted)]">{t.colabKeepAliveHint}</span>
+          <button
+            type="button"
+            disabled={pairBusy || !isValidPairingCode(pairInput)}
+            onClick={() => void handleFindPaired()}
+            className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            {pairBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+            <span>{t.colabPairFindBtn}</span>
+          </button>
+        </div>
+      </div>
 
       <div>
         <label className="mb-1 block text-xs font-medium text-[var(--ink-primary)]">

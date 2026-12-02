@@ -200,6 +200,18 @@ export const EN_MESSAGES: Messages = {
     "Run the 1-cell notebook in Google Colab, then scan the QR code on iPhone or paste the link here.",
   colabAutoConnectedToast: (gpu) => `Connected to Colab GPU (${gpu})`,
   colabReconnectBtn: "Reconnect",
+  colabPairTitle: "Auto-reconnect pairing code",
+  colabPairHint:
+    "Paste this code once into PAIR_CODE in your Colab notebook (or Colab Secrets as YTCLEAN_PAIR_CODE). Next time you press Play in Colab, YT Clean reconnects automatically with no QR scan.",
+  colabPairPlaceholder: "Generate or paste a 16+ char code",
+  colabPairGenerateBtn: "New code",
+  colabPairCopyBtn: "Copy",
+  colabPairCopied: "Copied",
+  colabPairFindBtn: "Find Colab now",
+  colabPairNotFound:
+    "No running Colab found for this code yet. Press Play in Colab first.",
+  colabKeepAliveHint:
+    "While YT Clean is open, it pings Colab every 4 min and follows tunnel restarts automatically.",
   advancedCloudTitle: "Advanced / Other Cloud",
   advancedCloudDesc: "HF ZeroGPU & Azure Wake Controller",
   libSearchPlaceholder: "Search saved files…",

@@ -211,6 +211,15 @@ export interface Messages {
   colabQuickHint: string;
   colabAutoConnectedToast: (gpu: string) => string;
   colabReconnectBtn: string;
+  colabPairTitle: string;
+  colabPairHint: string;
+  colabPairPlaceholder: string;
+  colabPairGenerateBtn: string;
+  colabPairCopyBtn: string;
+  colabPairCopied: string;
+  colabPairFindBtn: string;
+  colabPairNotFound: string;
+  colabKeepAliveHint: string;
   advancedCloudTitle: string;
   advancedCloudDesc: string;
   libSearchPlaceholder: string;

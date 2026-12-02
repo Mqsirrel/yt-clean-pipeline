@@ -23,6 +23,7 @@
     "src/lib/analyticsWorker.ts",
     "src/lib/analytics/*.ts",
     "src/lib/webPushCrypto.ts",
+    "src/lib/colabRendezvous.ts",
     "src/lib/redact.ts"
   ]
 }

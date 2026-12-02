@@ -36,13 +36,14 @@ import {
 import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 import { AdvancedCloudSection } from "./AdvancedCloudSection.tsx";
-import { ColabCloudCard } from "./ColabCloudCard.tsx";
+import { ColabCloudCard, type ColabPairControls } from "./ColabCloudCard.tsx";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   colabDirectUrl: string;
   colabDirectToken: string;
+  colabPair: ColabPairControls;
   onSaveColabDirect: (url: string, token: string) => void;
   onDisconnectColabDirect: () => void;
   colabUrl: string;
@@ -78,42 +79,12 @@ interface Props {
 }
 
 export function SettingsModal({
-  open,
-  onClose,
-  colabDirectUrl,
-  colabDirectToken,
-  onSaveColabDirect,
-  onDisconnectColabDirect,
-  colabUrl,
-  colabKey,
-  colabState,
-  onSaveColab,
-  onColabStateChange,
-  hfSpaceUrl,
-  hfToken,
-  onSaveHf,
-  cacheStatus,
-  onPrefetchModel,
-  prefetchState,
-  prefetchError,
-  storageSummary,
-  onClearLibrary,
-  themePref,
-  onChangeTheme,
-  lang,
-  onChangeLang,
-  isOnline,
-  lastError,
-  safeLowRam = false,
-  onResetSafeLowRam,
-  quotaSummary,
-  quotaLoading = false,
-  onRefreshQuota,
-  activeHfPreset = "speech_sfx_turbo",
-  telemetryEnabled,
-  onChangeTelemetry,
-  appVersion,
-  appBuildId,
+  open, onClose, colabDirectUrl, colabDirectToken, colabPair, onSaveColabDirect, onDisconnectColabDirect,
+  colabUrl, colabKey, colabState, onSaveColab, onColabStateChange, hfSpaceUrl, hfToken, onSaveHf,
+  cacheStatus, onPrefetchModel, prefetchState, prefetchError, storageSummary, onClearLibrary,
+  themePref, onChangeTheme, lang, onChangeLang, isOnline, lastError, safeLowRam = false,
+  onResetSafeLowRam, quotaSummary, quotaLoading = false, onRefreshQuota, activeHfPreset = "speech_sfx_turbo",
+  telemetryEnabled, onChangeTelemetry, appVersion, appBuildId,
 }: Props) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -585,6 +556,7 @@ export function SettingsModal({
           directUrl={colabDirectUrl}
           directToken={colabDirectToken}
           colabState={colabState}
+          colabPair={colabPair}
           onSaveDirect={onSaveColabDirect}
           onDisconnectDirect={onDisconnectColabDirect}
           onColabStateChange={onColabStateChange}
