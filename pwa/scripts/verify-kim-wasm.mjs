@@ -45,20 +45,20 @@ const refFlat = new Float32Array(refBuf.buffer, refBuf.byteOffset, refBuf.byteLe
 const chL = new Float32Array(inFlat.subarray(0, N));
 const chR = new Float32Array(inFlat.subarray(N, 2 * N));
 
-const metaPath =
-  model === "mdx"
-    ? path.join(pwaDir, "src/workers/mdxFastMeta.json")
-    : path.join(pwaDir, "src/workers/kimFastMeta.json");
-const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-const modelDir = path.join(pwaDir, "public/models", model === "mdx" ? "mdx" : "kim");
+const manifestPath = path.join(pwaDir, "models.manifest.json");
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const modelKey = model === "mdx" ? "mdx" : "kim";
+const entry = manifest.models[modelKey];
+const meta = entry.mdx;
+const modelDir = path.join(pwaDir, "public/models", entry.dir);
 
 let modelBytes;
-if (meta.parts <= 1) {
-  modelBytes = new Uint8Array(fs.readFileSync(path.join(modelDir, meta.file)));
+if (entry.parts <= 1) {
+  modelBytes = new Uint8Array(fs.readFileSync(path.join(modelDir, entry.file)));
 } else {
   const parts = [];
-  for (let i = 0; i < meta.parts; i++) {
-    parts.push(fs.readFileSync(path.join(modelDir, `${meta.file}.part${i}`)));
+  for (let i = 0; i < entry.parts; i++) {
+    parts.push(fs.readFileSync(path.join(modelDir, `${entry.file}.part${i}`)));
   }
   modelBytes = new Uint8Array(Buffer.concat(parts));
 }

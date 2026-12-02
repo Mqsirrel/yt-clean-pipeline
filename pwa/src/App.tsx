@@ -1,9 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   Bug,
   Check,
   CheckCircle2,
-  ChevronDown,
   Cloud,
   Copy,
   Cpu,
@@ -16,16 +15,16 @@ import {
   Radio,
   RotateCcw,
   Settings,
-  SlidersHorizontal,
   Sun,
   Upload,
   VolumeX,
   WifiOff,
   X,
   XCircle,
-  Zap,
 } from "lucide-react";
+import { ColabStatusBar } from "./components/ColabStatusBar.tsx";
 import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
+import { OptionsDrawer } from "./components/OptionsDrawer.tsx";
 
 const LiveWatchModal = lazy(() =>
   import("./components/LiveWatchModal.tsx").then((m) => ({ default: m.LiveWatchModal }))
@@ -41,11 +40,15 @@ import {
   getColabStatus,
   isColabTerminalError,
   normalizeControllerUrl,
-  resumeColabJob,
-  submitAndAwaitColabJob,
   wakeColab,
   type ColabControllerStatus,
 } from "./lib/colabClient.ts";
+import {
+  LS_COLAB_DIRECT_TOKEN,
+  LS_COLAB_DIRECT_URL,
+  checkDirectColabHealth,
+  extractColabDeepLinkFromLocation,
+} from "./lib/colabConnect.ts";
 import {
   createDiagRunId,
   formatAgentDiagnosticReportAsync,
@@ -64,13 +67,11 @@ import {
 } from "./lib/telemetry.ts";
 import {
   computeQuotaCapacity,
-  estimateCloudQuotaSec,
   fetchPoolQuota,
   formatGpuSecondsShort,
   formatResetCountdown,
   markTokenQuotaExhausted,
   parseHfTokens,
-  recordLocalQuotaUsage,
   type HFPresetQuota,
   type PoolQuotaSummary,
 } from "./lib/hfQuota.ts";
@@ -78,21 +79,17 @@ import {
   isQuotaError,
   isTerminalCloudError,
   normalizeSpaceUrl,
-  resumeHFSpaceJob,
-  separateOnHFSpace,
 } from "./lib/hfSpace.ts";
+import { initialJobState, jobReducer } from "./lib/jobMachine.ts";
 import {
   clearLocalCheckpoint,
   loadLocalCheckpoint,
-  readCheckpointOriginalFile,
   type LocalCheckpoint,
 } from "./lib/localCheckpoint.ts";
 import { ensurePushToken, notifyJobFinished } from "./lib/notifications.ts";
 import {
   clearPendingCloudJob,
   loadPendingCloudJob,
-  readPendingOriginalFile,
-  savePendingCloudJob,
   stageOriginalFileInOpfs,
   type PendingCloudJob,
 } from "./lib/pendingCloudJob.ts";
@@ -107,30 +104,30 @@ import {
   extractCompressedAudio,
   inspectMediaFile,
   isMobileOrIos,
-  remuxWithCleanM4a,
-  streamSeparateAndRemux,
   type MediaInspection,
-  type RemuxResult,
 } from "./lib/media.ts";
 import { checkOfflineCacheStatus, prefetchOfflineBundle } from "./lib/offlineCache.ts";
 import { offlineClient } from "./lib/offlineClient.ts";
+import { gcBootOrphanOpfsTempFiles } from "./lib/opfsClient.ts";
 import {
   clearLibrary,
   deleteLibraryItem,
-  getLibraryItem,
   listLibraryItems,
   renameLibraryItem,
-  saveLibraryItem,
-  materializeBlobForStorage,
   type OfflineLibraryItem,
 } from "./lib/offlineLibrary.ts";
+import { resumeColabPendingJob, runColabJob } from "./lib/providers/colabProvider.ts";
+import { resumeDeviceCheckpointJob, runDeviceJob } from "./lib/providers/deviceProvider.ts";
+import { persistCleanedResult } from "./lib/providers/finalize.ts";
+import { resumeHfPendingJob, runHfJob } from "./lib/providers/hfProvider.ts";
+import type { ProviderOutcome } from "./lib/providers/types.ts";
 import {
   LS_INFLIGHT_SEP,
-  LS_SAFE_LOW_RAM,
-  LS_SAFE_LOW_RAM_VER,
   SFX_GAIN_MAP,
+  clearSafeLowRamState,
   humanizeErrorMessage,
   humanizeStageDetail,
+  markSeparationGracefulExit,
   pickRecommendedOfflineModel,
   resolveProcessingPlan,
   resolveSafeLowRamBootState,
@@ -231,6 +228,13 @@ export default function App() {
     resolveActualTheme(readEnum(LS_THEME, ["light", "dark", "system"], "light"))
   );
 
+  const [colabDirectUrl, setColabDirectUrl] = useState(
+    () => localStorage.getItem(LS_COLAB_DIRECT_URL) || ""
+  );
+  const [colabDirectToken, setColabDirectToken] = useState(
+    () => localStorage.getItem(LS_COLAB_DIRECT_TOKEN) || ""
+  );
+  const [colabConnectToast, setColabConnectToast] = useState<string | null>(null);
   const [colabUrl, setColabUrl] = useState(() => localStorage.getItem(LS_COLAB_URL) || "");
   const [colabAccessKey, setColabAccessKey] = useState(
     () => localStorage.getItem(LS_COLAB_KEY) || ""
@@ -258,9 +262,10 @@ export default function App() {
     }
   };
 
+  const hasColabDirect = Boolean(colabDirectUrl.trim() && colabDirectToken.trim());
   const hasColabController = Boolean(colabUrl.trim() && colabAccessKey.trim());
   const hasCloudBoost = Boolean(hfSpaceUrl.trim() && hfToken.trim());
-  const hasAnyCloud = hasColabController || hasCloudBoost;
+  const hasAnyCloud = hasColabDirect || hasColabController || hasCloudBoost;
   const isMobile = useMemo(() => isMobileOrIos(), []);
 
   const [isOnline, setIsOnline] = useState(() =>
@@ -291,14 +296,17 @@ export default function App() {
     origUrl: string;
   } | null>(null);
 
-  const [processing, setProcessing] = useState(false);
-  const [activeTarget, setActiveTarget] = useState<"device" | "cloud" | null>(null);
-  const [progressPct, setProgressPct] = useState(0);
-  const [stageDetail, setStageDetail] = useState("");
-  const [elapsedLive, setElapsedLive] = useState(0);
-  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [cloudErrorCanRetryLocal, setCloudErrorCanRetryLocal] = useState(false);
+  const [jobState, dispatchJob] = useReducer(jobReducer, initialJobState);
+  const {
+    processing,
+    activeTarget,
+    progressPct,
+    stageDetail,
+    elapsedLive,
+    fallbackNotice,
+    errorMsg,
+    cloudErrorCanRetryLocal,
+  } = jobState;
 
   const [libraryItems, setLibraryItems] = useState<OfflineLibraryItem[]>([]);
   const [storageSummary, setStorageSummary] = useState({ count: 0, totalBytes: 0 });
@@ -406,12 +414,17 @@ export default function App() {
   }, [hasColabController, isOnline, processingPref, colabState.status, colabUrl, colabAccessKey]);
 
   useEffect(() => {
-    if (hasColabController && isOnline) {
+    if (!isOnline) return;
+    if (hasColabDirect) {
+      void checkDirectColabHealth(colabDirectUrl, colabDirectToken).then(setColabState).catch(() => {});
+      return;
+    }
+    if (hasColabController) {
       void refreshColabStatus();
-    } else if (!hasColabController) {
+    } else {
       setColabState({ status: "sleeping" });
     }
-  }, [hasColabController, isOnline, refreshColabStatus]);
+  }, [hasColabDirect, colabDirectUrl, colabDirectToken, hasColabController, isOnline, refreshColabStatus]);
 
   useEffect(() => {
     if (hasCloudBoost && isOnline) {
@@ -424,10 +437,8 @@ export default function App() {
   useEffect(() => {
     void refreshLibrary();
     void refreshCacheStatus();
-    logDiag("app_boot", {
-      safeLowRam,
-      hasPendingCloud: Boolean(pendingCloudJob),
-    });
+    void gcBootOrphanOpfsTempFiles([pendingCloudJob?.opfsFileName, pendingLocalCkpt?.origOpfsFileName, pendingLocalCkpt?.pcmOpfsFileName]);
+    logDiag("app_boot", { safeLowRam, hasPendingCloud: Boolean(pendingCloudJob) });
     if (pendingCloudJob) {
       logDiag("cloud_resume_found", { hasVideo: pendingCloudJob.hasVideo });
     }
@@ -502,14 +513,18 @@ export default function App() {
       });
   };
 
+  useEffect(() => {
+    const onPageHide = () => {
+      if (processingRef.current) {
+        markSeparationGracefulExit();
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
+
   const handleResetSafeLowRam = useCallback(() => {
-    try {
-      localStorage.removeItem(LS_SAFE_LOW_RAM);
-      localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
-      localStorage.removeItem(LS_INFLIGHT_SEP);
-    } catch {
-      // Ignore storage errors
-    }
+    clearSafeLowRamState();
     setSafeLowRam(false);
     setSafeLowRamNotice(false);
     logDiag("low_ram_reset");
@@ -577,10 +592,36 @@ export default function App() {
     if (!processing) return;
     const start = Date.now();
     const timer = setInterval(() => {
-      setElapsedLive((Date.now() - start) / 1000);
+      dispatchJob({ type: "TICK_ELAPSED", elapsedSec: (Date.now() - start) / 1000 });
     }, 250);
     return () => clearInterval(timer);
   }, [processing]);
+
+  const handleSaveColabDirect = (url: string, token: string) => {
+    const cleanUrl = url.trim().replace(/\/+$/, "");
+    const cleanToken = token.trim();
+    setColabDirectUrl(cleanUrl);
+    setColabDirectToken(cleanToken);
+    try {
+      localStorage.setItem(LS_COLAB_DIRECT_URL, cleanUrl);
+      localStorage.setItem(LS_COLAB_DIRECT_TOKEN, cleanToken);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleDisconnectColabDirect = () => {
+    setColabDirectUrl("");
+    setColabDirectToken("");
+    setColabConnectToast(null);
+    try {
+      localStorage.removeItem(LS_COLAB_DIRECT_URL);
+      localStorage.removeItem(LS_COLAB_DIRECT_TOKEN);
+    } catch {
+      // Ignore storage errors
+    }
+    setColabState({ status: "sleeping" });
+  };
 
   const handleSaveColab = (url: string, key: string) => {
     const normalized = normalizeControllerUrl(url);
@@ -619,10 +660,8 @@ export default function App() {
 
   const handleSelectFile = async (file: File) => {
     if (processing || inspectingFile || previewLoading) return;
-    setErrorMsg(null);
+    dispatchJob({ type: "CLEAR_NOTICES" });
     setSafeLowRamNotice(false);
-    setCloudErrorCanRetryLocal(false);
-    setFallbackNotice(null);
     setPreviewAudio(null);
     setLiveWatchOpen(false);
     setInspectingFile(true);
@@ -666,7 +705,7 @@ export default function App() {
         sizeBytes: file.size,
         errorMsg: msg,
       });
-      setErrorMsg(humanizeErrorMessage(err, lang));
+      dispatchJob({ type: "SET_ERROR", errorMsg: humanizeErrorMessage(err, lang) });
     } finally {
       setInspectingFile(false);
     }
@@ -674,7 +713,7 @@ export default function App() {
 
   const handleQuickPreview = async () => {
     if (!stagedClip || processing || previewLoading) return;
-    setErrorMsg(null);
+    dispatchJob({ type: "SET_ERROR", errorMsg: null });
     setSafeLowRamNotice(false);
     setPreviewLoading(true);
     setPreviewMode("clean");
@@ -691,16 +730,14 @@ export default function App() {
         preset,
         safeLowRam
       );
-      const safePreviewModel: OfflineModelId =
-        safeLowRam ? (preset === "speech_sfx" ? "mrx" : "spleeter") : previewModel;
       const previewCascadeSpleeter =
-        safePreviewModel === "kim" &&
+        previewModel === "kim" &&
         qualityPref === "high" &&
         (isOnline || Boolean(cacheStatus.spleeter));
       const sepRes = await offlineClient.separate({
         channelData: decoded.channelData,
         sampleRate: decoded.sampleRate,
-        model: safePreviewModel,
+        model: previewModel,
         preset,
         sfxGain: SFX_GAIN_MAP[sfxLevel],
         loudnorm,
@@ -715,7 +752,7 @@ export default function App() {
         origUrl: URL.createObjectURL(origBlob),
       });
     } catch (err) {
-      setErrorMsg(humanizeErrorMessage(err, lang));
+      dispatchJob({ type: "SET_ERROR", errorMsg: humanizeErrorMessage(err, lang) });
     } finally {
       setPreviewLoading(false);
     }
@@ -731,6 +768,7 @@ export default function App() {
       isOnline,
       hasCloudSpace: hasCloudBoost,
       hasColabController,
+      hasColabDirect,
       colabWarm: colabState.status === "ready",
       cacheStatus,
       lang,
@@ -745,6 +783,7 @@ export default function App() {
     isOnline,
     hasCloudBoost,
     hasColabController,
+    hasColabDirect,
     colabState.status,
     cacheStatus,
     lang,
@@ -762,6 +801,7 @@ export default function App() {
       isOnline,
       hasCloudSpace: hasCloudBoost,
       hasColabController,
+      hasColabDirect,
       colabWarm: colabState.status === "ready",
       cacheStatus,
       lang,
@@ -775,6 +815,7 @@ export default function App() {
     isOnline,
     hasCloudBoost,
     hasColabController,
+    hasColabDirect,
     colabState.status,
     cacheStatus,
     lang,
@@ -792,6 +833,7 @@ export default function App() {
       isOnline,
       hasCloudSpace: hasCloudBoost,
       hasColabController,
+      hasColabDirect,
       colabWarm: colabState.status === "ready",
       cacheStatus,
       lang,
@@ -805,6 +847,7 @@ export default function App() {
     isOnline,
     hasCloudBoost,
     hasColabController,
+    hasColabDirect,
     colabState.status,
     cacheStatus,
     lang,
@@ -823,6 +866,7 @@ export default function App() {
       isOnline,
       hasCloudSpace: hasCloudBoost,
       hasColabController,
+      hasColabDirect,
       colabWarm: colabState.status === "ready",
       cacheStatus,
       lang,
@@ -832,24 +876,17 @@ export default function App() {
 
     if (plan.target === "cloud" && !hasAnyCloud) {
       setSettingsOpen(true);
-      setErrorMsg(t.connectCloudError);
+      dispatchJob({ type: "SET_ERROR", errorMsg: t.connectCloudError });
       return;
     }
 
     if (plan.blockedOffline) {
-      setErrorMsg(t.blockedOfflineError);
+      dispatchJob({ type: "SET_ERROR", errorMsg: t.blockedOfflineError });
       return;
     }
 
-    setErrorMsg(null);
     setSafeLowRamNotice(false);
-    setCloudErrorCanRetryLocal(false);
-    setFallbackNotice(null);
-    setProcessing(true);
-    setProgressPct(5);
-    setElapsedLive(0);
-    setStageDetail("Reading audio…");
-    setActiveTarget(plan.target);
+    dispatchJob({ type: "START", target: plan.target, initialPct: 5, stageDetail: "Reading audio…" });
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -899,45 +936,33 @@ export default function App() {
       wakeLockRef.current = null;
     }
 
-    const runDevicePipeline = async (modelToUse: OfflineModelId) => {
-      setActiveTarget("device");
-      setProgressPct(10);
-      setStageDetail(
-        cacheStatus[modelToUse] ? "Reading audio…" : "Downloading engine (once)…"
-      );
-      await clearLocalCheckpoint().catch(() => {});
-      setPendingLocalCkpt(null);
-      try {
-        localStorage.setItem(LS_INFLIGHT_SEP, "1");
-      } catch {
-        // Ignore storage errors
-      }
-      const remuxed = await streamSeparateAndRemux({
+    const onProgress = (pct: number, detail: string) => {
+      dispatchJob({ type: "PROGRESS", pct, detail });
+    };
+
+    const runDevice = (modelToUse: OfflineModelId) => {
+      dispatchJob({ type: "SWITCH_TARGET", target: "device", pct: 10 });
+      return runDeviceJob({
         file,
-        baseName: title,
+        title,
         model: modelToUse,
+        isModelCached: Boolean(cacheStatus[modelToUse]),
         preset,
         sfxGain,
         loudnorm,
         dualTrack,
         cascadeSpleeter: modelToUse === "kim" && plan.cascadeSpleeter,
         safeLowRam,
-        enableCheckpoint: true,
         runId,
-        onProgress: (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        },
         signal: controller.signal,
+        onProgress,
+        onClearPendingCheckpoint: () => setPendingLocalCkpt(null),
+        onRefreshCache: () => void refreshCacheStatus(),
       });
-
-      void refreshCacheStatus();
-      return { remuxed, engineLabel: "On-device" as const };
     };
 
-    const runCloudPipeline = async () => {
-      setActiveTarget("cloud");
-      let cloudCompleted = false;
+    const runCloud = async (): Promise<ProviderOutcome> => {
+      dispatchJob({ type: "SWITCH_TARGET", target: "cloud" });
       const opfsStagePromise = info.hasVideo
         ? stageOriginalFileInOpfs(file, runId).catch(() => null)
         : Promise.resolve(null);
@@ -946,207 +971,72 @@ export default function App() {
         lang
       ).catch(() => null);
 
-      const wakePromise =
-        plan.cloudProvider === "colab"
-          ? wakeColab(colabUrl, colabAccessKey, { signal: controller.signal, runId }).then(
-              (wk) => {
-              setColabState({
-                status: "ready",
-                tunnelUrl: wk.tunnelUrl,
-                sessionToken: wk.sessionToken,
-                gpuTier: wk.gpuTier,
-                gpuName: wk.gpuName,
-                modelReady: wk.modelReady,
-                activeJobs: wk.activeJobs,
-                queueDepth: wk.queueDepth,
-                idleTimeoutSec: wk.idleTimeoutSec,
-                idleRemainingSec: wk.idleTimeoutSec,
-                usageSummary: wk.usageSummary,
-              });
-              return wk;
-            })
-          : null;
-
-      const extracted = await extractCompressedAudio(file, (pct, detail) => {
-        setProgressPct(pct);
-        setStageDetail(detail);
-      });
+      const extracted = await extractCompressedAudio(file, onProgress);
       if (controller.signal.aborted) {
         await clearPendingCloudJob(await opfsStagePromise);
         throw new Error("Cancelled");
       }
 
       const pushToken = (await pushTokenPromise) || undefined;
-
-      let cleanAudioBlob: Blob;
-      let engineLabel: "Colab GPU" | "Cloud boost";
-
       if (plan.cloudProvider === "colab") {
-        setStageDetail("Waking Colab GPU...");
-        const wakeInfo = await wakePromise!;
-        const colabRes = await submitAndAwaitColabJob({
+        return runColabJob({
           controllerUrl: colabUrl,
           accessKey: colabAccessKey,
-          wakeInfo: {
-            tunnelUrl: wakeInfo.tunnelUrl,
-            sessionToken: wakeInfo.sessionToken,
-          },
+          directTunnelUrl: colabDirectUrl,
+          directToken: colabDirectToken,
+          file,
+          title,
+          hasVideo: info.hasVideo,
+          durationSec: info.durationSec,
           audioBlob: extracted.audioBlob,
-          filename: extracted.filename,
+          audioFilename: extracted.filename,
           preset,
           sfxGain,
           loudnorm,
+          dualTrack,
           quality: qualityPref === "high" ? "studio" : "fast",
-          title,
           pushToken,
-          pushOrigin: typeof window !== "undefined" ? window.location.origin : undefined,
           runId,
-          onJobCreated: (meta) => {
-            const baseJob: PendingCloudJob = {
-              provider: "colab",
-              eventId: meta.jobId,
-              spaceUrl: normalizeControllerUrl(colabUrl),
-              jobId: meta.jobId,
-              tunnelUrl: meta.tunnelUrl,
-              sessionToken: meta.sessionToken,
-              controllerUrl: normalizeControllerUrl(colabUrl),
-              title,
-              filename: file.name,
-              mimeType: file.type || "video/mp4",
-              hasVideo: info.hasVideo,
-              durationSec: info.durationSec,
-              preset,
-              dualTrack,
-              opfsFileName: null,
-              createdAt: Date.now(),
-            };
-            savePendingCloudJob(baseJob);
-            setPendingCloudJob(baseJob);
-            logDiag("cloud_event_saved", {
-              runId,
-              provider: "colab",
-              hasVideo: info.hasVideo,
-              queuePos: meta.queuePosition,
-            });
-            void opfsStagePromise.then((opfsName) => {
-              if (opfsName && !cloudCompleted) {
-                const updated = { ...baseJob, opfsFileName: opfsName };
-                savePendingCloudJob(updated);
-                setPendingCloudJob(updated);
-              }
-            });
-          },
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
           signal: controller.signal,
+          opfsStagePromise,
+          onColabReady: (status) => setColabState(status),
+          onPendingJobChange: (job) => setPendingCloudJob(job),
+          onProgress,
         });
-        cleanAudioBlob = colabRes.cleanBlob;
-        engineLabel = "Colab GPU";
-      } else {
-        const hfRes = await separateOnHFSpace({
-          spaceUrl: hfSpaceUrl,
-          hfToken,
-          audioBlob: extracted.audioBlob,
-          filename: extracted.filename,
-          preset: plan.hfPreset,
-          sfxGain,
-          loudnorm,
-          restoreVoice: hasCloudBoost && restoreVoice,
-          pushToken,
-          durationSec: info.durationSec,
-          onEventId: (eventId, meta) => {
-            const baseJob: PendingCloudJob = {
-              provider: "hf",
-              eventId,
-              spaceUrl: meta?.spaceUrl || normalizeSpaceUrl(hfSpaceUrl),
-              title,
-              filename: file.name,
-              mimeType: file.type || "video/mp4",
-              hasVideo: info.hasVideo,
-              durationSec: info.durationSec,
-              preset,
-              dualTrack,
-              opfsFileName: null,
-              sessionHash: meta?.sessionHash,
-              tokenIndex: meta?.tokenIndex ?? 0,
-              createdAt: Date.now(),
-            };
-            savePendingCloudJob(baseJob);
-            setPendingCloudJob(baseJob);
-            logDiag("cloud_event_saved", {
-              runId,
-              provider: "hf",
-              hasVideo: info.hasVideo,
-              tokenIdx: meta?.tokenIndex ?? 0,
-            });
-            void opfsStagePromise.then((opfsName) => {
-              if (opfsName && !cloudCompleted) {
-                const updated = { ...baseJob, opfsFileName: opfsName };
-                savePendingCloudJob(updated);
-                setPendingCloudJob(updated);
-              }
-            });
-          },
-          onTokenRotate: (nextIndex, totalCount) => {
-            logDiag("fallback", {
-              runId,
-              from: "hf_token",
-              to: `hf_token_${nextIndex}`,
-              total: totalCount,
-            });
-          },
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
-          signal: controller.signal,
-        });
-
-        const tokens = parseHfTokens(hfToken);
-        const usedToken = tokens[hfRes.tokenIndexUsed ?? 0] ?? tokens[0];
-        if (usedToken) {
-          const spentSec =
-            hfRes.reservedGpuSec ??
-            estimateCloudQuotaSec(
-              info.durationSec,
-              plan.hfPreset,
-              hasCloudBoost && restoreVoice,
-              true
-            );
-          recordLocalQuotaUsage(usedToken, spentSec);
-          void refreshCloudQuota();
-        }
-        cleanAudioBlob = hfRes.cleanBlob;
-        engineLabel = "Cloud boost";
       }
 
-      const remuxed = await remuxWithCleanM4a(
+      return runHfJob({
+        spaceUrl: hfSpaceUrl,
+        hfToken,
         file,
-        cleanAudioBlob,
         title,
-        (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        },
-        { dualTrack, runId }
-      );
-      cloudCompleted = true;
-      await clearPendingCloudJob(await opfsStagePromise);
-      setPendingCloudJob(null);
-      return { remuxed, engineLabel };
+        hasVideo: info.hasVideo,
+        durationSec: info.durationSec,
+        audioBlob: extracted.audioBlob,
+        audioFilename: extracted.filename,
+        preset,
+        hfPreset: plan.hfPreset,
+        sfxGain,
+        loudnorm,
+        dualTrack,
+        restoreVoice: hasCloudBoost && restoreVoice,
+        pushToken,
+        runId,
+        signal: controller.signal,
+        opfsStagePromise,
+        onPendingJobChange: (job) => setPendingCloudJob(job),
+        onRefreshQuota: () => void refreshCloudQuota(),
+        onProgress,
+      });
     };
 
+    let canRetryLocalOnFail = false;
     try {
-      let outcome: {
-        remuxed: RemuxResult;
-        engineLabel: "On-device" | "Cloud boost" | "Colab GPU";
-      };
+      let outcome: ProviderOutcome;
 
       if (plan.target === "cloud") {
         try {
-          outcome = await runCloudPipeline();
+          outcome = await runCloud();
         } catch (cloudErr) {
           if (cloudErr instanceof Error && cloudErr.message === "Cancelled") {
             await clearPendingCloudJob();
@@ -1176,16 +1066,16 @@ export default function App() {
               to: "device",
               reason: cloudErr instanceof Error ? cloudErr.message : String(cloudErr),
             });
-            setFallbackNotice(t.fallbackNotice);
-            setProgressPct(8);
-            outcome = await runDevicePipeline(plan.fallbackOfflineModel);
+            dispatchJob({ type: "FALLBACK_NOTICE", notice: t.fallbackNotice });
+            dispatchJob({ type: "PROGRESS", pct: 8, detail: "Reading audio…" });
+            outcome = await runDevice(plan.fallbackOfflineModel);
           } else {
-            setCloudErrorCanRetryLocal(true);
+            canRetryLocalOnFail = true;
             throw cloudErr;
           }
         }
       } else {
-        outcome = await runDevicePipeline(plan.offlineModel);
+        outcome = await runDevice(plan.offlineModel);
       }
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
@@ -1230,77 +1120,31 @@ export default function App() {
         silentSkipped: runSummary?.silentSkipped ?? null,
         fallbacks: runSummary?.fallbacks ?? null,
       });
-      // OPFS-backed File blobs can become unreadable (WebKit) once the temp file is removed or
-      // when handed to <video>/share. Materialize into RAM (<= 256 MB) before persisting.
-      const matMain = await materializeBlobForStorage(
-        outcome.remuxed.blob,
-        outcome.remuxed.mimeType
-      );
-      const finalBlob = matMain.blob;
-      const materialized = matMain.materialized;
-      try {
-        const head = new Uint8Array(await finalBlob.slice(0, 12).arrayBuffer());
-        const tail = new Uint8Array(await finalBlob.slice(Math.max(0, finalBlob.size - 8)).arrayBuffer());
-        const brand = String.fromCharCode(head[4] ?? 0, head[5] ?? 0, head[6] ?? 0, head[7] ?? 0);
-        logDiag("blob_probe", {
-          runId,
-          materialized,
-          size: finalBlob.size,
-          brand,
-          headLen: head.length,
-          tailLen: tail.length,
-        });
-      } catch (probeErr) {
-        logDiag("blob_probe_failed", {
-          runId,
-          msg: probeErr instanceof Error ? probeErr.message : String(probeErr),
-        });
-      }
 
-      const newItem: OfflineLibraryItem = {
-        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
+      const playTarget = await persistCleanedResult({
+        remuxed: outcome.remuxed,
         title,
-        filename: outcome.remuxed.filename,
-        mimeType: outcome.remuxed.mimeType,
-        hasVideo: outcome.remuxed.hasVideo,
-        sizeBytes: finalBlob.size,
-        durationSec: outcome.remuxed.durationSec,
-        engine: outcome.engineLabel,
-        preset: preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
+        engineLabel: outcome.engineLabel,
+        preset,
         elapsedSec,
-        createdAt: new Date().toISOString(),
-        blob: finalBlob,
-      };
-
-      await saveLibraryItem(newItem);
-      const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (materialized && persisted && persisted.blob.size > 0) {
-        await outcome.remuxed.cleanupTemp?.();
-      }
-      try {
-        localStorage.removeItem(LS_SAFE_LOW_RAM);
-        localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
-      } catch {
-        // Ignore
-      }
+        runId,
+        probeMp4Header: true,
+      });
+      clearSafeLowRamState();
       setSafeLowRam(false);
       setSafeLowRamNotice(false);
       await refreshLibrary();
-      setProgressPct(100);
-      setStageDetail("Done!");
-      setLastProcessed({ itemId: newItem.id, originalFile: file });
+      dispatchJob({ type: "SUCCEED" });
+      setLastProcessed({ itemId: playTarget.id, originalFile: file });
       setPreviewAudio(null);
       setStagedClip(null);
-      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
+      setPlayingItem(playTarget);
       void notifyJobFinished(t.notifDoneTitle, t.notifDoneBody);
     } catch (err) {
       const runSummary = getDiagRuns().find((r) => r.runId === runId);
       if (!(err instanceof Error && err.message === "Cancelled")) {
         const msg = err instanceof Error ? err.message : String(err);
-        logDiag("job_error", {
-          runId,
-          msg,
-        });
+        logDiag("job_error", { runId, msg });
         trackTelemetry("job_failed", {
           runId,
           target: runSummary?.target ?? plan.target,
@@ -1319,7 +1163,11 @@ export default function App() {
           fallbacks: runSummary?.fallbacks ?? null,
           errorMsg: msg,
         });
-        setErrorMsg(humanizeErrorMessage(err, lang));
+        dispatchJob({
+          type: "FAIL",
+          errorMsg: humanizeErrorMessage(err, lang),
+          cloudErrorCanRetryLocal: canRetryLocalOnFail,
+        });
         setPendingLocalCkpt(loadLocalCheckpoint());
       } else {
         logDiag("job_cancelled", { runId });
@@ -1329,6 +1177,7 @@ export default function App() {
           model: runSummary?.model ?? null,
           elapsedMs: Math.round(performance.now() - t0),
         });
+        dispatchJob({ type: "CANCEL" });
       }
     } finally {
       activeRunIdRef.current = null;
@@ -1339,8 +1188,6 @@ export default function App() {
         // Ignore
       }
       abortRef.current = null;
-      setProcessing(false);
-      setActiveTarget(null);
       setPendingLocalCkpt(loadLocalCheckpoint());
       await wakeLockRef.current?.release().catch(() => {});
       wakeLockRef.current = null;
@@ -1350,19 +1197,12 @@ export default function App() {
   const handleResumeLocalCheckpoint = async () => {
     if (!pendingLocalCkpt || processing) return;
     const ckpt = pendingLocalCkpt;
-    setErrorMsg(null);
-    setSafeLowRamNotice(false);
-    setCloudErrorCanRetryLocal(false);
-    setFallbackNotice(null);
-    setProcessing(true);
     const pctInit =
       ckpt.durationSec > 0
         ? Math.min(86, Math.max(18, Math.round(18 + (ckpt.resumeFromSec / ckpt.durationSec) * 70)))
         : 25;
-    setProgressPct(pctInit);
-    setElapsedLive(0);
-    setStageDetail("Reading audio…");
-    setActiveTarget("device");
+    setSafeLowRamNotice(false);
+    dispatchJob({ type: "START", target: "device", initialPct: pctInit, stageDetail: "Reading audio…" });
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1371,72 +1211,31 @@ export default function App() {
     activeRunIdRef.current = runId;
 
     try {
-      const origFile = await readCheckpointOriginalFile(ckpt);
-      if (!origFile) {
-        await clearLocalCheckpoint(ckpt);
-        setPendingLocalCkpt(null);
-        throw new Error("Original media for resume is no longer in offline storage.");
-      }
-
-      try {
-        localStorage.setItem(LS_INFLIGHT_SEP, "1");
-      } catch {
-        // Ignore
-      }
-
-      const remuxed = await streamSeparateAndRemux({
-        file: origFile,
-        baseName: ckpt.title,
-        model: "mrx",
-        preset: ckpt.preset,
-        sfxGain: ckpt.sfxGain,
-        loudnorm: ckpt.loudnorm,
-        dualTrack: ckpt.dualTrack,
+      const { remuxed, origSizeBytes } = await resumeDeviceCheckpointJob({
+        checkpoint: ckpt,
         safeLowRam,
-        enableCheckpoint: true,
-        resumeCheckpoint: ckpt,
         runId,
-        onProgress: (pct, detail) => {
-          setProgressPct(pct);
-          setStageDetail(detail);
-        },
         signal: controller.signal,
+        onProgress: (pct, detail) => dispatchJob({ type: "PROGRESS", pct, detail }),
+        onClearPendingCheckpoint: () => setPendingLocalCkpt(null),
       });
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
-      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
-      const newItem: OfflineLibraryItem = {
-        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
+      const playTarget = await persistCleanedResult({
+        remuxed,
         title: ckpt.title,
-        filename: remuxed.filename,
-        mimeType: remuxed.mimeType,
-        hasVideo: remuxed.hasVideo,
-        sizeBytes: mat.blob.size,
-        durationSec: remuxed.durationSec,
-        engine: "On-device",
-        preset: ckpt.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
+        engineLabel: "On-device",
+        preset: ckpt.preset,
         elapsedSec,
-        createdAt: new Date().toISOString(),
-        blob: mat.blob,
-      };
-      await saveLibraryItem(newItem);
-      const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (mat.materialized && persisted && persisted.blob.size > 0) {
-        await remuxed.cleanupTemp?.();
-      }
-      try {
-        localStorage.removeItem(LS_SAFE_LOW_RAM);
-        localStorage.removeItem(LS_SAFE_LOW_RAM_VER);
-      } catch {
-        // Ignore
-      }
+        runId,
+      });
+      clearSafeLowRamState();
       setSafeLowRam(false);
       setSafeLowRamNotice(false);
       setPendingLocalCkpt(null);
       await refreshLibrary();
-      setProgressPct(100);
-      setStageDetail("Done!");
-      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
+      dispatchJob({ type: "SUCCEED" });
+      setPlayingItem(playTarget);
       logDiag("ckpt_resume_done", { runId, elapsedSec });
       const ckptSummary = getDiagRuns().find((r) => r.runId === runId);
       trackTelemetry("job_completed", {
@@ -1446,7 +1245,7 @@ export default function App() {
         backend: ckptSummary?.backend ?? "On-device",
         preset: ckpt.preset,
         mediaType: remuxed.hasVideo ? "video" : "audio",
-        sizeBytes: origFile.size,
+        sizeBytes: origSizeBytes,
         outputSizeBytes: remuxed.blob.size,
         durationSec: remuxed.durationSec,
         elapsedMs: Math.round(elapsedSec * 1000),
@@ -1457,10 +1256,7 @@ export default function App() {
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
         const msg = err instanceof Error ? err.message : String(err);
-        logDiag("ckpt_resume_error", {
-          runId,
-          msg,
-        });
+        logDiag("ckpt_resume_error", { runId, msg });
         trackTelemetry("job_failed", {
           runId,
           target: "device",
@@ -1468,9 +1264,10 @@ export default function App() {
           errorMsg: msg,
           resumed: true,
         });
-        setErrorMsg(humanizeErrorMessage(err, lang));
+        dispatchJob({ type: "FAIL", errorMsg: humanizeErrorMessage(err, lang) });
       } else {
         trackTelemetry("job_cancelled", { runId, target: "device", resumed: true });
+        dispatchJob({ type: "CANCEL" });
       }
     } finally {
       activeRunIdRef.current = null;
@@ -1481,8 +1278,6 @@ export default function App() {
         // Ignore
       }
       abortRef.current = null;
-      setProcessing(false);
-      setActiveTarget(null);
       setPendingLocalCkpt(loadLocalCheckpoint());
     }
   };
@@ -1490,15 +1285,8 @@ export default function App() {
   const handleResumeCloudJob = async () => {
     if (!pendingCloudJob || processing) return;
     const job = pendingCloudJob;
-    setErrorMsg(null);
     setSafeLowRamNotice(false);
-    setCloudErrorCanRetryLocal(false);
-    setFallbackNotice(null);
-    setProcessing(true);
-    setProgressPct(45);
-    setElapsedLive(0);
-    setStageDetail("Resuming cloud job…");
-    setActiveTarget("cloud");
+    dispatchJob({ type: "START", target: "cloud", initialPct: 45, stageDetail: "Resuming cloud job…" });
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1512,108 +1300,40 @@ export default function App() {
     });
 
     try {
-      let cleanBlob: Blob;
-      let resumeEngineLabel: "Colab GPU" | "Cloud boost";
-
-      if (job.provider === "colab" && job.jobId && job.tunnelUrl && job.sessionToken) {
-        const colabRes = await resumeColabJob({
-          jobId: job.jobId,
-          tunnelUrl: job.tunnelUrl,
-          sessionToken: job.sessionToken,
-          runId,
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
-          signal: controller.signal,
-        });
-        cleanBlob = colabRes.cleanBlob;
-        resumeEngineLabel = "Colab GPU";
-      } else {
-        const hfRes = await resumeHFSpaceJob({
-          spaceUrl: job.spaceUrl,
-          hfToken,
-          eventId: job.eventId,
-          preset: job.preset === "speech_only" ? "speech_only" : "speech_sfx",
-          tokenIndex: job.tokenIndex,
-          sessionHash: job.sessionHash,
-          durationSec: job.durationSec,
-          onProgress: (pct, detail) => {
-            setProgressPct(pct);
-            setStageDetail(detail);
-          },
-          signal: controller.signal,
-        });
-
-        const tokens = parseHfTokens(hfToken);
-        const usedToken = tokens[hfRes.tokenIndexUsed ?? job.tokenIndex ?? 0] ?? tokens[0];
-        if (usedToken) {
-          const resumePreset: HFPresetQuota =
-            job.preset === "speech_only" ? "speech_only" : "speech_sfx";
-          const spentSec =
-            hfRes.reservedGpuSec ??
-            estimateCloudQuotaSec(job.durationSec, resumePreset, false, true);
-          recordLocalQuotaUsage(usedToken, spentSec);
-          void refreshCloudQuota();
-        }
-        cleanBlob = hfRes.cleanBlob;
-        resumeEngineLabel = "Cloud boost";
-      }
-
-      const origFile = job.hasVideo ? await readPendingOriginalFile(job) : null;
-      const remuxed: RemuxResult = origFile
-        ? await remuxWithCleanM4a(
-            origFile,
-            cleanBlob,
-            job.title,
-            (pct, detail) => {
-              setProgressPct(pct);
-              setStageDetail(detail);
-            },
-            { dualTrack: job.dualTrack, runId }
-          )
-        : {
-            blob: cleanBlob,
-            filename: `${job.title} [clean].m4a`,
-            mimeType: "audio/mp4",
-            hasVideo: false,
-            durationSec: job.durationSec,
-          };
+      const onProgress = (pct: number, detail: string) =>
+        dispatchJob({ type: "PROGRESS", pct, detail });
+      const { remuxed, engineLabel } =
+        job.provider === "colab" && job.jobId && job.tunnelUrl && job.sessionToken
+          ? await resumeColabPendingJob({ job, runId, signal: controller.signal, onProgress })
+          : await resumeHfPendingJob({
+              job,
+              hfToken,
+              runId,
+              signal: controller.signal,
+              onRefreshQuota: () => void refreshCloudQuota(),
+              onProgress,
+            });
 
       const elapsedSec = Number(((performance.now() - t0) / 1000).toFixed(2));
-      const mat = await materializeBlobForStorage(remuxed.blob, remuxed.mimeType);
-      const newItem: OfflineLibraryItem = {
-        id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}`,
+      const playTarget = await persistCleanedResult({
+        remuxed,
         title: job.title,
-        filename: remuxed.filename,
-        mimeType: remuxed.mimeType,
-        hasVideo: remuxed.hasVideo,
-        sizeBytes: mat.blob.size,
-        durationSec: remuxed.durationSec,
-        engine: resumeEngineLabel,
-        preset: job.preset === "speech_sfx" ? "Voice + SFX" : "Voice only",
+        engineLabel,
+        preset: job.preset,
         elapsedSec,
-        createdAt: new Date().toISOString(),
-        blob: mat.blob,
-      };
-
-      await saveLibraryItem(newItem);
-      const persisted = await getLibraryItem(newItem.id).catch(() => null);
-      if (mat.materialized && persisted && persisted.blob.size > 0) {
-        await remuxed.cleanupTemp?.();
-      }
+        runId,
+      });
       await clearPendingCloudJob(job.opfsFileName);
       setPendingCloudJob(null);
       await refreshLibrary();
-      setProgressPct(100);
-      setStageDetail("Done!");
-      setPlayingItem(persisted && persisted.blob.size > 0 ? persisted : newItem);
+      dispatchJob({ type: "SUCCEED" });
+      setPlayingItem(playTarget);
       logDiag("cloud_resume_done", { runId, elapsedSec, remuxedVideo: remuxed.hasVideo });
       trackTelemetry("job_completed", {
         runId,
         target: "cloud",
         cloudProvider: job.provider ?? "hf",
-        backend: resumeEngineLabel,
+        backend: engineLabel,
         preset: job.preset,
         mediaType: remuxed.hasVideo ? "video" : "audio",
         outputSizeBytes: remuxed.blob.size,
@@ -1625,10 +1345,7 @@ export default function App() {
     } catch (err) {
       if (!(err instanceof Error && err.message === "Cancelled")) {
         const msg = err instanceof Error ? err.message : String(err);
-        logDiag("cloud_resume_error", {
-          runId,
-          msg,
-        });
+        logDiag("cloud_resume_error", { runId, msg });
         trackTelemetry("job_failed", {
           runId,
           target: "cloud",
@@ -1645,20 +1362,43 @@ export default function App() {
           await clearPendingCloudJob(job.opfsFileName);
           setPendingCloudJob(null);
         }
-        setErrorMsg(humanizeErrorMessage(err, lang));
+        dispatchJob({ type: "FAIL", errorMsg: humanizeErrorMessage(err, lang) });
+      } else {
+        dispatchJob({ type: "CANCEL" });
       }
     } finally {
       activeRunIdRef.current = null;
       void primeDiagnosticsEnv();
       abortRef.current = null;
-      setProcessing(false);
-      setActiveTarget(null);
     }
   };
 
   resumeCloudRef.current = handleResumeCloudJob;
 
   useEffect(() => {
+    const deepLink = extractColabDeepLinkFromLocation(window.location);
+    if (deepLink) {
+      window.history.replaceState(null, "", deepLink.cleanedUrl);
+      if (deepLink.token) {
+        setColabDirectUrl(deepLink.tunnelUrl);
+        setColabDirectToken(deepLink.token);
+        try {
+          localStorage.setItem(LS_COLAB_DIRECT_URL, deepLink.tunnelUrl);
+          localStorage.setItem(LS_COLAB_DIRECT_TOKEN, deepLink.token);
+        } catch {
+          // Ignore storage errors
+        }
+        void checkDirectColabHealth(deepLink.tunnelUrl, deepLink.token).then((st) => {
+          setColabState(st);
+          if (st.status === "ready") {
+            setColabConnectToast(t.colabAutoConnectedToast(st.gpuName || st.gpuTier || "T4"));
+          } else if (st.lastError) {
+            dispatchJob({ type: "SET_ERROR", errorMsg: st.lastError });
+          }
+        });
+      }
+    }
+
     const params = new URLSearchParams(window.location.search);
     if (params.get("resumeCloud") === "1") {
       params.delete("resumeCloud");
@@ -1891,6 +1631,20 @@ export default function App() {
             </div>
           )}
 
+          {safeLowRam && !safeLowRamNotice && !processing && (
+            <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs">
+              <span className="text-[var(--ink-secondary)]">{t.safeLowRamActiveLabel}</span>
+              <button
+                type="button"
+                onClick={handleResetSafeLowRam}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>{t.safeLowRamResetBtn}</span>
+              </button>
+            </div>
+          )}
+
           {pendingLocalCkpt && !processing && (
             <div className="mb-3 space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3.5 py-3 text-xs">
               <div className="flex items-start justify-between gap-2">
@@ -2105,44 +1859,20 @@ export default function App() {
           ) : (
             /* Pick File or Staged Clip */
             <div className="space-y-4">
-              {hasColabController && isOnline && processingPref !== "device" && (
-                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs">
-                  <div className="flex min-w-0 items-center gap-2">
-                    {colabState.status === "waking" ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-                    ) : colabState.status === "ready" ? (
-                      <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
-                    ) : (
-                      <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
-                    )}
-                    <span className="truncate font-medium text-[var(--ink-primary)]">
-                      {colabState.status === "waking"
-                        ? t.colabPillWaking
-                        : colabState.status === "ready"
-                          ? t.colabPillReady(colabState.gpuTier || colabState.gpuName || "L4")
-                          : colabState.status === "error"
-                            ? t.colabPillError
-                            : t.colabPillSleeping}
-                    </span>
-                    {colabState.status === "ready" && (colabState.queueDepth ?? 0) > 0 && (
-                      <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
-                        {t.colabPillQueue((colabState.queueDepth ?? 0) + 1)}
-                      </span>
-                    )}
-                  </div>
-                  {(colabState.status === "sleeping" || colabState.status === "error") && (
-                    <button
-                      type="button"
-                      onClick={() => prewarmColab()}
-                      className="shrink-0 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
-                    >
-                      {t.colabPrewarmBtn}
-                    </button>
-                  )}
-                </div>
-              )}
+              <ColabStatusBar
+                t={t}
+                isOnline={isOnline}
+                hasColabDirect={hasColabDirect}
+                hasColabController={hasColabController}
+                processingPref={processingPref}
+                colabState={colabState}
+                connectToast={colabConnectToast}
+                onDismissToast={() => setColabConnectToast(null)}
+                onPrewarmColab={prewarmColab}
+                onOpenSettings={() => setSettingsOpen(true)}
+              />
 
-              {!hasColabController && hasCloudBoost && isOnline && quotaSummary && quotaCapacity && (
+              {!hasColabDirect && !hasColabController && hasCloudBoost && isOnline && quotaSummary && quotaCapacity && (
                 <div className="space-y-1.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
@@ -2306,208 +2036,30 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Self-Explanatory Options Drawer */}
-              <div className="border-t border-[var(--border-hairline)] pt-3">
-                <button
-                  type="button"
-                  onClick={() => setOptionsOpen((v) => !v)}
-                  aria-expanded={optionsOpen}
-                  className="flex min-h-[36px] w-full items-center justify-between gap-2 text-start text-xs transition"
-                >
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
-                    {t.options}
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
-                    <span className="truncate">{optionsSummary}</span>
-                    <ChevronDown
-                      className={`h-4 w-4 shrink-0 transition-transform ${
-                        optionsOpen ? "rotate-180" : ""
-                      }`}
-                    />
-                  </span>
-                </button>
-
-                {optionsOpen && (
-                  <div className="mt-3 space-y-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-                    {/* Processing Location — ONLY visible when Colab or HF is configured */}
-                    {hasAnyCloud && (
-                      <div className="space-y-2">
-                        <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          {t.whereToProcess}
-                        </p>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                          {(
-                            [
-                              { id: "auto" as const, title: t.autoTitle, desc: t.autoDesc },
-                              { id: "device" as const, title: t.deviceTitle, desc: t.deviceDesc },
-                              { id: "cloud" as const, title: t.cloudTitle, desc: t.cloudDesc },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setProcessingPref(opt.id)}
-                              className={`rounded-xl border px-3 py-2 text-start transition ${
-                                processingPref === opt.id
-                                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                                  : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
-                              }`}
-                            >
-                              <p className="text-xs font-semibold text-[var(--ink-primary)]">
-                                {opt.title}
-                              </p>
-                              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                                {opt.desc}
-                              </p>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Quality & Speed (with live time estimate when a clip is staged) */}
-                    <div className="space-y-2">
-                      <p className="text-xs font-medium text-[var(--ink-primary)]">{t.quality}</p>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setQualityPref("balanced")}
-                          className={`rounded-xl border px-3 py-2 text-start transition ${
-                            qualityPref === "balanced"
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                              : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                              {t.fastTitle}
-                            </span>
-                            {fastQualityEstSec !== null && (
-                              <span className="tabular-nums text-[11px] font-medium text-[var(--accent)]">
-                                {t.estSec(fastQualityEstSec)}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                            {t.fastDesc}
-                          </p>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setQualityPref("high")}
-                          className={`rounded-xl border px-3 py-2 text-start transition ${
-                            qualityPref === "high"
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                              : "border-[var(--border-hairline)] bg-[var(--bg-card)] hover:border-[var(--border-strong)]"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-semibold text-[var(--ink-primary)]">
-                              {t.bestTitle}
-                            </span>
-                            {bestQualityEstSec !== null && (
-                              <span className="tabular-nums text-[11px] font-medium text-[var(--accent)]">
-                                {t.estSec(bestQualityEstSec)}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                            {cacheStatus.webgpu ? t.bestDesc : t.bestDescCpu}
-                          </p>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* SFX level */}
-                    {preset === "speech_sfx" && (
-                      <div className="space-y-2">
-                        <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          {t.sfxLevel}
-                        </p>
-                        <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
-                          {(
-                            [
-                              { id: "subtle" as const, label: t.sfxLow },
-                              { id: "natural" as const, label: t.sfxNormal },
-                              { id: "louder" as const, label: t.sfxHigh },
-                            ] as const
-                          ).map((lvl) => (
-                            <button
-                              key={lvl.id}
-                              type="button"
-                              onClick={() => setSfxLevel(lvl.id)}
-                              className={`min-h-[34px] rounded-lg text-xs font-medium transition ${
-                                sfxLevel === lvl.id
-                                  ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                                  : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                              }`}
-                            >
-                              {lvl.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Normalize volume */}
-                    <label className="flex cursor-pointer items-center justify-between gap-3 pt-1">
-                      <div>
-                        <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          {t.evenVolume}
-                        </p>
-                        <p className="text-[11px] text-[var(--ink-secondary)]">
-                          {t.evenVolumeDesc}
-                        </p>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={loudnorm}
-                        onChange={(e) => setLoudnorm(e.target.checked)}
-                        className="h-4 w-4 accent-[var(--accent)]"
-                      />
-                    </label>
-
-                    {/* Dual-track MP4 */}
-                    <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
-                      <div>
-                        <p className="text-xs font-medium text-[var(--ink-primary)]">
-                          {t.dualTrackLabel}
-                        </p>
-                        <p className="text-[11px] text-[var(--ink-secondary)]">
-                          {t.dualTrackDesc}
-                        </p>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={dualTrack}
-                        onChange={(e) => setDualTrack(e.target.checked)}
-                        className="h-4 w-4 accent-[var(--accent)]"
-                      />
-                    </label>
-
-                    {/* Restore voice clarity — ONLY visible when HF token + Space URL are saved */}
-                    {hasCloudBoost && (
-                      <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
-                        <div>
-                          <p className="text-xs font-medium text-[var(--ink-primary)]">
-                            {t.restoreVoiceLabel}
-                          </p>
-                          <p className="text-[11px] text-[var(--ink-secondary)]">
-                            {t.restoreVoiceDesc}
-                          </p>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={restoreVoice}
-                          onChange={(e) => setRestoreVoice(e.target.checked)}
-                          className="h-4 w-4 accent-[var(--accent)]"
-                        />
-                      </label>
-                    )}
-                  </div>
-                )}
-              </div>
+              <OptionsDrawer
+                t={t}
+                open={optionsOpen}
+                onToggle={() => setOptionsOpen((v) => !v)}
+                summary={optionsSummary}
+                hasAnyCloud={hasAnyCloud}
+                hasCloudBoost={hasCloudBoost}
+                isWebGpu={cacheStatus.webgpu}
+                processingPref={processingPref}
+                onChangeProcessingPref={setProcessingPref}
+                qualityPref={qualityPref}
+                onChangeQualityPref={setQualityPref}
+                fastEstSec={fastQualityEstSec}
+                bestEstSec={bestQualityEstSec}
+                preset={preset}
+                sfxLevel={sfxLevel}
+                onChangeSfxLevel={setSfxLevel}
+                loudnorm={loudnorm}
+                onChangeLoudnorm={setLoudnorm}
+                dualTrack={dualTrack}
+                onChangeDualTrack={setDualTrack}
+                restoreVoice={restoreVoice}
+                onChangeRestoreVoice={setRestoreVoice}
+              />
 
               {previewAudio && stagedClip && (
                 <div className="space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
@@ -2713,6 +2265,10 @@ export default function App() {
           <SettingsModal
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
+            colabDirectUrl={colabDirectUrl}
+            colabDirectToken={colabDirectToken}
+            onSaveColabDirect={handleSaveColabDirect}
+            onDisconnectColabDirect={handleDisconnectColabDirect}
             colabUrl={colabUrl}
             colabKey={colabAccessKey}
             colabState={colabState}

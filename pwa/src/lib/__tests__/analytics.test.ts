@@ -3,11 +3,14 @@ import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleAnalyticsRoutes,
+  parseRetentionDays,
+  pruneOldTelemetry,
   sanitizeTelemetryEvent,
   type AnalyticsEnv,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
 } from "../analyticsWorker.ts";
+import worker from "../../../worker.ts";
 import { collectEnvironmentSnapshot, formatAgentDiagnosticReport } from "../diagnostics.ts";
 import {
   LS_ANON_ID,
@@ -356,5 +359,39 @@ describe("Worker analytics endpoints & dashboard", () => {
     expect(cleaned?.extraJson).toBeTruthy();
     expect((cleaned?.extraJson ?? "").length).toBeLessThanOrEqual(1024);
     expect(() => JSON.parse(cleaned?.extraJson ?? "")).not.toThrow();
+  });
+
+  it("prunes old D1 telemetry rows via pruneOldTelemetry and worker scheduled() cron", async () => {
+    expect(parseRetentionDays(undefined)).toBe(90);
+    expect(parseRetentionDays("2")).toBe(7);
+    expect(parseRetentionDays("999")).toBe(365);
+    expect(parseRetentionDays("30")).toBe(30);
+
+    const { db, recorded } = createMockD1();
+    const fixedNow = Date.parse("2026-12-01T03:00:00.000Z");
+    const res = await pruneOldTelemetry(db, {
+      eventRetentionDays: 90,
+      userRetentionDays: 365,
+      nowMs: fixedNow,
+    });
+    expect(res.eventCutoffIso).toBe("2026-09-02T03:00:00.000Z");
+    expect(res.userCutoffIso).toBe("2025-12-01T03:00:00.000Z");
+    expect(recorded.some((r) => /DELETE FROM telemetry_events WHERE ts < \?/i.test(r.sql))).toBe(true);
+    expect(recorded.some((r) => /DELETE FROM telemetry_users WHERE last_seen_at < \?/i.test(r.sql))).toBe(true);
+
+    const waitUntilPromises: Promise<unknown>[] = [];
+    await worker.scheduled(
+      { cron: "0 3 * * *" },
+      {
+        ASSETS: { fetch: async () => new Response("ok") },
+        ANALYTICS_DB: db,
+        ANALYTICS_RETENTION_DAYS: "45",
+      },
+      { waitUntil: (p) => waitUntilPromises.push(p) }
+    );
+    expect(waitUntilPromises).toHaveLength(1);
+    await Promise.all(waitUntilPromises);
+    const delEventsCall = recorded.filter((r) => /DELETE FROM telemetry_events/i.test(r.sql)).at(-1);
+    expect(delEventsCall).toBeDefined();
   });
 });

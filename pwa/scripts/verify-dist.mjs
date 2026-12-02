@@ -65,32 +65,38 @@ if (!hasWorker || !hasOpfsWorker || !hasOrtWasm) {
   );
 }
 
-const mrxPart0 = join(distDir, "models", "mrx", "mrx-dq.int8.onnx.part0");
-const mrxPart1 = join(distDir, "models", "mrx", "mrx-dq.int8.onnx.part1");
-if (!existsSync(mrxPart0) || !existsSync(mrxPart1)) {
-  fail("dist/models/mrx/mrx-dq.int8.onnx.part0/1 missing. Run .venv/bin/python pwa/scripts/build-mrx-dq.py.");
-}
-
-for (const partIdx of [0, 1, 2]) {
-  const sp = join(distDir, "models", "spleeter", `spleeter-wiener.fp16.onnx.part${partIdx}`);
-  if (!existsSync(sp)) {
-    fail(`dist/models/spleeter/spleeter-wiener.fp16.onnx.part${partIdx} missing. Run .venv/bin/python pwa/scripts/build-fast-models.py.`);
-  }
-}
-
-const mdxPath = join(distDir, "models", "mdx", "mdx-9703.fp16.onnx");
-if (!existsSync(mdxPath)) {
-  fail("dist/models/mdx/mdx-9703.fp16.onnx missing. Run .venv/bin/python pwa/scripts/build-fast-models.py.");
-}
-
-const kimMeta = JSON.parse(
-  readFileSync(join(root, "src", "workers", "kimFastMeta.json"), "utf8")
+const modelsManifest = JSON.parse(
+  readFileSync(join(root, "models.manifest.json"), "utf8")
 );
-for (let partIdx = 0; partIdx < kimMeta.parts; partIdx++) {
-  const kp = join(distDir, "models", "kim", `${kimMeta.file}.part${partIdx}`);
-  if (!existsSync(kp)) {
-    fail(`dist/models/kim/${kimMeta.file}.part${partIdx} missing. Run uv run --no-sync --with musdb python pwa/scripts/build-kim-model.py.`);
+
+function verifyBundledArtifact(dir, artifact) {
+  if (!artifact?.bundled) return;
+  const cmdHint = artifact.buildCommand ? ` Run ${artifact.buildCommand}.` : "";
+  const parts = Number(artifact.parts || 1);
+  if (parts > 1) {
+    for (let partIdx = 0; partIdx < parts; partIdx++) {
+      const partPath = join(distDir, "models", dir, `${artifact.file}.part${partIdx}`);
+      if (!existsSync(partPath)) {
+        fail(`dist/models/${dir}/${artifact.file}.part${partIdx} missing.${cmdHint}`);
+      }
+    }
+  } else {
+    const filePath = join(distDir, "models", dir, artifact.file);
+    if (!existsSync(filePath)) {
+      fail(`dist/models/${dir}/${artifact.file} missing.${cmdHint}`);
+    }
   }
+}
+
+for (const entry of Object.values(modelsManifest.models || {})) {
+  verifyBundledArtifact(entry.dir, entry);
+  if (entry.fastVariant) {
+    verifyBundledArtifact(entry.dir, entry.fastVariant);
+  }
+}
+
+for (const entry of Object.values(modelsManifest.auxiliary || {})) {
+  verifyBundledArtifact(entry.dir, entry);
 }
 
 for (const rel of assets) {

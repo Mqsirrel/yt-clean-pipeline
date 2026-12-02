@@ -12,15 +12,11 @@ const DEFAULT_MAX_LINES = 600;
  * New files default to DEFAULT_MAX_LINES (600).
  */
 const RATCHET_MAX_LINES = {
-  "src/App.tsx": 2754,
-  "src/lib/media.ts": 1956,
-  "src/lib/__tests__/workerAndMedia.test.ts": 1627,
-  "src/lib/__tests__/pipeline.test.ts": 1570,
-  "src/lib/analyticsWorker.ts": 1340,
-  "src/workers/separatorCore.ts": 1267,
+  "src/App.tsx": 2426,
+  "src/workers/separatorCore.ts": 1243,
   "src/components/SettingsModal.tsx": 977,
   "src/lib/diagnostics.ts": 843,
-  "src/workers/mdxFastEngine.ts": 662,
+  "src/workers/mdxFastEngine.ts": 654,
   "src/lib/i18n.ts": 606,
 };
 

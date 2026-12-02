@@ -1,7 +1,7 @@
 """Build and verify Kim_Vocal_2 FP16 ONNX model split into <=14.5 MiB parts for Cloudflare Workers:
 - Input: data/models/audio_separator/Kim_Vocal_2.onnx
 - Output: pwa/public/models/kim/kim-vocal2.fp16.onnx.part0..N (<=14.5 MiB each)
-- Metadata: pwa/src/workers/kimFastMeta.json
+- Metadata: pwa/models.manifest.json (models.kim)
 - Uses strict sequential single-session execution and low-RAM ONNX Runtime SessionOptions
   to avoid swap/OOM pressure on 8 GB hosts.
 - Verifies BN-folding SNR >= 80 dB and FP16-vs-FP32 SNR >= 35 dB on 3 real MUSDB clips,
@@ -224,25 +224,28 @@ def main() -> int:
             (out_dir / f"{out_filename}.part{i}").write_bytes(chunk)
             part_sizes.append(len(chunk))
 
-        meta_path = pwa_dir / "src" / "workers" / "kimFastMeta.json"
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "file": out_filename,
-                    "sha256": digest,
-                    "sizeBytes": size_bytes,
-                    "parts": parts_count,
-                    "nFft": KIM_N_FFT,
-                    "hop": KIM_HOP,
-                    "dimF": KIM_DIM_F,
-                    "dimT": KIM_DIM_T,
-                    "mobileDimT": 128,
-                    "compensate": KIM_COMPENSATE,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        bfm.patch_manifest(
+            pwa_dir,
+            "kim",
+            {
+                "file": out_filename,
+                "sha256": digest,
+                "sizeBytes": size_bytes,
+                "parts": parts_count,
+            },
+        )
+        bfm.patch_manifest(
+            pwa_dir,
+            "kim",
+            {
+                "nFft": KIM_N_FFT,
+                "hop": KIM_HOP,
+                "dimF": KIM_DIM_F,
+                "dimT": KIM_DIM_T,
+                "mobileDimT": 128,
+                "compensate": KIM_COMPENSATE,
+            },
+            sub_key="mdx",
         )
         print(
             f"[build-kim] {out_filename} OK: {size_bytes/1048576:.2f} MiB, "

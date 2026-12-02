@@ -263,3 +263,7 @@ export function getFastRealFft(n: number): FastRealFft {
   }
   return cached;
 }
+
+export function clearFastFftCache(): void {
+  fftInstanceCache.clear();
+}

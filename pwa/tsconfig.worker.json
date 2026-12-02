@@ -5,6 +5,7 @@
     "module": "ESNext",
     "skipLibCheck": true,
     "moduleResolution": "bundler",
+    "resolveJsonModule": true,
     "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "moduleDetection": "force",
@@ -16,7 +17,11 @@
   },
   "include": [
     "worker.ts",
+    "models.manifest.json",
+    "src/types/rawAssets.d.ts",
+    "src/lib/modelsManifest.ts",
     "src/lib/analyticsWorker.ts",
+    "src/lib/analytics/*.ts",
     "src/lib/webPushCrypto.ts",
     "src/lib/redact.ts"
   ]

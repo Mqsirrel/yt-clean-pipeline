@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, RotateCcw, Share2, X } from "lucide-react";
 import { logDiag } from "../lib/diagnostics.ts";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
-import type { OfflineLibraryItem } from "../lib/offlineLibrary.ts";
+import { getLibraryItemBlob, type OfflineLibraryItem } from "../lib/offlineLibrary.ts";
 import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
 import { trackTelemetry } from "../lib/telemetry.ts";
 import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
@@ -38,17 +38,44 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
     return typeof window !== "undefined" ? new URL(rel, window.location.href).href : rel;
   }, [item]);
 
-  const blobCleanUrl = useMemo(() => {
-    if (!item) return "";
-    const mimeType = item.mimeType || (item.hasVideo ? "video/mp4" : "audio/mp4");
-    const typedBlob = item.blob.type ? item.blob : new Blob([item.blob], { type: mimeType });
-    return URL.createObjectURL(typedBlob);
-  }, [item]);
+  const [blobCleanUrl, setBlobCleanUrl] = useState<string>("");
+  const [origUrl, setOrigUrl] = useState<string>("");
 
-  const origUrl = useMemo(
-    () => (originalFile ? URL.createObjectURL(originalFile) : ""),
-    [originalFile]
-  );
+  useEffect(() => {
+    if (!item || cleanSrcKind === "sw") {
+      setBlobCleanUrl("");
+      return;
+    }
+    let cancelled = false;
+    let createdUrl = "";
+    void getLibraryItemBlob(item)
+      .then((blob) => {
+        if (cancelled) return;
+        const mimeType = item.mimeType || (item.hasVideo ? "video/mp4" : "audio/mp4");
+        const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+        createdUrl = URL.createObjectURL(typedBlob);
+        setBlobCleanUrl(createdUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setBlobCleanUrl("");
+      });
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [item, cleanSrcKind]);
+
+  useEffect(() => {
+    if (!originalFile) {
+      setOrigUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(originalFile);
+    setOrigUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [originalFile]);
 
   useEffect(() => {
     setMode("clean");
@@ -68,21 +95,9 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
 
   useEffect(() => {
     return () => {
-      if (blobCleanUrl) URL.revokeObjectURL(blobCleanUrl);
-    };
-  }, [blobCleanUrl]);
-
-  useEffect(() => {
-    return () => {
       if (memCleanUrl) URL.revokeObjectURL(memCleanUrl);
     };
   }, [memCleanUrl]);
-
-  useEffect(() => {
-    return () => {
-      if (origUrl) URL.revokeObjectURL(origUrl);
-    };
-  }, [origUrl]);
 
   if (!item) return null;
 
@@ -108,27 +123,30 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
     const networkState = el.networkState;
     const readyState = el.readyState;
 
+    const itemSize = item.sizeBytes || item.blob?.size || 0;
+    const itemMime = item.mimeType || item.blob?.type || "";
+
     logDiag("player_media_error", {
       code,
       mode,
       srcKind: activeSrcKind,
       hasVideo: item.hasVideo,
-      sizeMb: Number((item.blob.size / 1048576).toFixed(2)),
-      blobType: item.blob.type || "",
+      sizeMb: Number((itemSize / 1048576).toFixed(2)),
+      blobType: itemMime,
       networkState,
       readyState,
       errMessage: errMessage ? errMessage.slice(0, 80) : undefined,
     });
     trackTelemetry("player_media_error", {
       mediaType: mediaKind,
-      sizeBytes: item.blob.size,
+      sizeBytes: itemSize,
       durationSec: item.durationSec,
       errorMsg: `${mediaKind}_err_code=${code ?? "?"} mode=${mode} src=${activeSrcKind}${
         errMessage ? ` ${errMessage.slice(0, 80)}` : ""
       }`,
       mode,
       srcKind: activeSrcKind,
-      blobType: item.blob.type || "",
+      blobType: itemMime,
       networkState,
       readyState,
     });
@@ -144,14 +162,13 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
       } else if (
         cleanSrcKind === "blob" &&
         !memRequestingRef.current &&
-        item.blob.size > 0 &&
-        item.blob.size <= 80 * 1024 * 1024
+        itemSize > 0 &&
+        itemSize <= 80 * 1024 * 1024
       ) {
         memRequestingRef.current = true;
-        const mimeType =
-          item.mimeType || item.blob.type || (item.hasVideo ? "video/mp4" : "audio/mp4");
-        void item.blob
-          .arrayBuffer()
+        const mimeType = itemMime || (item.hasVideo ? "video/mp4" : "audio/mp4");
+        void getLibraryItemBlob(item)
+          .then((b) => b.arrayBuffer())
           .then((buf) => {
             const nextUrl = URL.createObjectURL(new Blob([buf], { type: mimeType }));
             logDiag("player_src_fallback", {
@@ -288,7 +305,7 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
               onClick={() => {
                 trackTelemetry("export_saved", {
                   mediaType: item.hasVideo ? "video" : "audio",
-                  outputSizeBytes: item.blob.size,
+                  outputSizeBytes: item.sizeBytes || item.blob?.size || 0,
                   durationSec: item.durationSec,
                   model: item.engine,
                   preset: item.preset,

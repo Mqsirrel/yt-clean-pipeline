@@ -37,6 +37,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 logger = logging.getLogger("colab_tunnel_server")
 
 DBS_TIGER_MODEL_ID = "JusperLee/DBS-TIGER-DnR"
+ROFORMER_MODEL_NAME = "vocals_mel_band_roformer.ckpt"
 CACHE_ROOT = Path(os.environ.get("YTCLEAN_CACHE_ROOT", "/content/yt-clean-cache"))
 JOBS_ROOT = Path(os.environ.get("YTCLEAN_JOBS_ROOT", "/tmp/ytclean_jobs"))
 JOB_RETENTION_SEC = int(os.environ.get("YTCLEAN_JOB_RETENTION_SEC", "900"))
@@ -385,7 +386,7 @@ def _separate_with_dbs_tiger(
         sfx_stem = np.repeat(sfx_stem, 2, axis=0)
 
     if preset == "speech_only":
-        mixed = speech_stem
+        mixed = apply_silero_vad_gate(speech_stem, sr)
     else:
         gain = max(0.0, min(1.5, float(sfx_gain)))
         mixed = speech_stem + sfx_stem * gain
@@ -394,6 +395,235 @@ def _separate_with_dbs_tiger(
         on_progress(87.0, "Encoding clean AAC audio...")
     _normalize_and_encode_m4a(mixed, sr, output_path, loudnorm=loudnorm)
     return DBS_TIGER_MODEL_ID, gpu_name
+
+
+def compute_vad_gain_curve(
+    probs: Any,
+    *,
+    num_samples: int,
+    sample_rate: int,
+    speech_threshold: float = 0.35,
+    release_threshold: float = 0.20,
+    pre_pad_frames: int = 3,
+    hangover_frames: int = 6,
+    min_silence_frames: int = 4,
+    floor_db: float = -42.0,
+    attack_ms: float = 15.0,
+    release_ms: float = 40.0,
+) -> Any:
+    """Build a smooth per-sample gain envelope from 32 ms Silero VAD speech probabilities."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    if num_samples <= 0 or sample_rate <= 0:
+        return np.ones(0, dtype=np.float32)
+
+    probs_arr = np.asarray(probs, dtype=np.float32).reshape(-1)
+    n = int(probs_arr.size)
+    if n == 0:
+        return np.ones(num_samples, dtype=np.float32)
+
+    active = np.zeros(n, dtype=bool)
+    in_speech = False
+    for i in range(n):
+        p = float(probs_arr[i])
+        if not in_speech:
+            if p >= speech_threshold:
+                in_speech = True
+        elif p < release_threshold:
+            in_speech = False
+        active[i] = in_speech
+
+    if min_silence_frames > 0:
+        idx = 0
+        while idx < n:
+            if active[idx]:
+                idx += 1
+                continue
+            gap_start = idx
+            while idx < n and not active[idx]:
+                idx += 1
+            if gap_start > 0 and idx < n and (idx - gap_start) < min_silence_frames:
+                active[gap_start:idx] = True
+
+    padded = active.copy()
+    for i in range(n):
+        if not active[i]:
+            continue
+        if (i == 0 or not active[i - 1]) and pre_pad_frames > 0:
+            padded[max(0, i - pre_pad_frames) : i] = True
+        if (i == n - 1 or not active[i + 1]) and hangover_frames > 0:
+            padded[i + 1 : min(n, i + 1 + hangover_frames)] = True
+
+    floor_gain = float(10.0 ** (floor_db / 20.0))
+    frame_gains = np.where(padded, 1.0, floor_gain).astype(np.float32)
+
+    samples_per_frame = (512.0 * float(sample_rate)) / 16000.0
+    frame_indices = np.minimum(
+        n - 1, (np.arange(num_samples, dtype=np.float64) / samples_per_frame).astype(np.int64)
+    )
+    target_curve = frame_gains[frame_indices]
+
+    attack_coeff = float(np.exp(-1.0 / (max(1.0, attack_ms) / 1000.0 * sample_rate)))
+    release_coeff = float(np.exp(-1.0 / (max(1.0, release_ms) / 1000.0 * sample_rate)))
+    envelope = np.empty(num_samples, dtype=np.float32)
+    cur = float(target_curve[0])
+    for i in range(num_samples):
+        tgt = float(target_curve[i])
+        coeff = attack_coeff if tgt > cur else release_coeff
+        cur = coeff * cur + (1.0 - coeff) * tgt
+        envelope[i] = cur
+    return envelope
+
+
+def apply_silero_vad_gate(
+    stereo_ch_first: Any, sample_rate: int, floor_db: float = -42.0
+) -> Any:
+    """Apply Silero VAD v5 post-separation speech gate on stereo [2, T] audio."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    if stereo_ch_first.size == 0 or sample_rate <= 0:
+        return stereo_ch_first
+
+    try:
+        import torch  # type: ignore[import-not-found]
+        from silero_vad import load_silero_vad  # type: ignore[import-not-found]
+    except Exception:
+        logger.info("silero_vad not installed; skipping post-separation VAD gate.")
+        return stereo_ch_first
+
+    with _MODEL_SYNC_LOCK:
+        vad_model = _MODEL_STATE.get("silero_vad")
+        if vad_model is None:
+            vad_model = load_silero_vad(onnx=True)
+            _MODEL_STATE["silero_vad"] = vad_model
+
+    mono = np.mean(stereo_ch_first, axis=0).astype(np.float32, copy=False)
+    num_samples = int(mono.shape[0])
+    if sample_rate == 16000:
+        mono_16k = mono
+    else:
+        out_len = max(1, int(round(num_samples * 16000.0 / float(sample_rate))))
+        ratio = float(sample_rate) / 16000.0
+        mono_16k = np.empty(out_len, dtype=np.float32)
+        for i in range(out_len):
+            s = int(i * ratio)
+            e = min(num_samples, max(s + 1, int((i + 1) * ratio)))
+            mono_16k[i] = float(np.mean(mono[s:e]))
+
+    vad_model.reset_states()
+    probs: list[float] = []
+    for start in range(0, mono_16k.shape[0], 512):
+        piece = mono_16k[start : start + 512]
+        if piece.shape[0] < 512:
+            piece = np.pad(piece, (0, 512 - piece.shape[0]))
+        with torch.no_grad():
+            p = float(vad_model(torch.from_numpy(piece), 16000).item())
+        probs.append(p)
+
+    envelope = compute_vad_gain_curve(
+        probs, num_samples=num_samples, sample_rate=sample_rate, floor_db=floor_db
+    )
+    return stereo_ch_first * envelope[None, :]
+
+
+def _load_roformer_separator(out_dir: Path) -> Any:
+    import logging as py_logging
+    import torch  # type: ignore[import-not-found]
+    from audio_separator.separator import Separator  # type: ignore[import-not-found]
+
+    _configure_cuda_fast_math(torch)
+    as_dir = CACHE_ROOT / "models" / "audio_separator"
+    as_dir.mkdir(parents=True, exist_ok=True)
+    with _MODEL_SYNC_LOCK:
+        sep = _MODEL_STATE.get("roformer_sep")
+        if sep is None:
+            sep_kwargs: dict[str, Any] = {
+                "log_level": py_logging.WARNING,
+                "model_file_dir": str(as_dir),
+                "output_dir": str(out_dir),
+                "output_format": "WAV",
+                "normalization_threshold": 0.95,
+                "sample_rate": 44100,
+                "use_autocast": torch.cuda.is_available(),
+                "mdxc_params": {
+                    "batch_size": 4,
+                    "overlap": 2,
+                    "segment_size": 256,
+                    "override_model_segment_size": False,
+                },
+            }
+            try:
+                sep = Separator(**sep_kwargs)
+            except TypeError:
+                sep_kwargs.pop("mdxc_params", None)
+                sep = Separator(**sep_kwargs)
+            sep.load_model(model_filename=ROFORMER_MODEL_NAME)
+            _MODEL_STATE["roformer_sep"] = sep
+            _MODEL_STATE["gpu_name"] = (
+                torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+            )
+        else:
+            sep.output_dir = str(out_dir)
+            if getattr(sep, "model_instance", None) is not None:
+                sep.model_instance.output_dir = str(out_dir)
+        return sep
+
+
+def _separate_with_roformer(
+    *,
+    input_path: Path,
+    output_path: Path,
+    loudnorm: bool,
+    on_progress: ProgressHook | None = None,
+) -> tuple[str, str]:
+    import numpy as np  # type: ignore[import-not-found]
+    import soundfile as sf  # type: ignore[import-not-found]
+
+    if on_progress:
+        on_progress(24.0, "Loading Mel-Band RoFormer on Colab GPU...")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ytclean_rof_", dir=str(output_path.parent)))
+    try:
+        decoded_wav = tmp_dir / "input.wav"
+        audio_np, sr = _decode_audio_f32le(input_path, sample_rate=44100)
+        sf.write(decoded_wav, audio_np, sr, format="WAV", subtype="FLOAT")
+
+        sep = _load_roformer_separator(tmp_dir)
+        gpu_name = _get_gpu_name()
+        if on_progress:
+            on_progress(38.0, "Separating vocals with Mel-Band RoFormer...")
+        files = sep.separate(str(decoded_wav))
+        vocals_file: Path | None = None
+        for f in files:
+            p = Path(f) if Path(f).is_absolute() else tmp_dir / f
+            if p.is_file() and ("(vocals)" in p.name.lower() or "_vocals_" in p.name.lower()):
+                vocals_file = p
+                break
+        if vocals_file is None:
+            for f in files:
+                p = Path(f) if Path(f).is_absolute() else tmp_dir / f
+                if p.is_file() and p != decoded_wav:
+                    vocals_file = p
+                    break
+        if vocals_file is None:
+            raise RuntimeError(f"audio-separator produced no vocals file: {files}")
+
+        vocals_data, out_sr = sf.read(vocals_file, dtype="float32", always_2d=True)
+        stereo_ch_first = vocals_data.T.astype(np.float32, copy=False)
+        if stereo_ch_first.shape[0] == 1:
+            stereo_ch_first = np.repeat(stereo_ch_first, 2, axis=0)
+        elif stereo_ch_first.shape[0] > 2:
+            stereo_ch_first = stereo_ch_first[:2]
+
+        if on_progress:
+            on_progress(82.0, "Removing residual music between talks (Silero VAD)...")
+        gated = apply_silero_vad_gate(stereo_ch_first, out_sr)
+
+        if on_progress:
+            on_progress(89.0, "Encoding clean AAC audio...")
+        _normalize_and_encode_m4a(gated, out_sr, output_path, loudnorm=loudnorm)
+        return ROFORMER_MODEL_NAME, gpu_name
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def default_run_separation(
@@ -406,13 +636,17 @@ def default_run_separation(
     quality: str,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
-    """Run GPU separation; quality='studio' uses BandIt/RoFormer only if explicitly installed."""
-    if quality == "studio":
-        # Lazy optional studio fallback; stays zero-overhead unless user picks Studio
+    """Run GPU separation: Mel-Band RoFormer + Silero VAD for speech_only; DBS-TIGER-DnR for speech_sfx."""
+    if preset == "speech_only":
         try:
-            import audio_separator  # type: ignore[import-not-found]  # noqa: F401
-        except Exception:
-            logger.info("Studio separator packages not preinstalled; using warm DBS-TIGER-DnR.")
+            return _separate_with_roformer(
+                input_path=input_path,
+                output_path=output_path,
+                loudnorm=loudnorm,
+                on_progress=on_progress,
+            )
+        except ImportError:
+            logger.info("audio_separator not installed; using warm DBS-TIGER-DnR + Silero VAD.")
     return _separate_with_dbs_tiger(
         input_path=input_path,
         output_path=output_path,
@@ -607,10 +841,11 @@ def create_tunnel_app(
             logger.warning("Background warmup skipped: %s", exc)
 
     async def _idle_watchdog_loop() -> None:
+        disable_idle = os.environ.get("YTCLEAN_DISABLE_IDLE_STOP", "").strip() == "1"
         while True:
             await asyncio.sleep(idle_check_interval_sec)
             prune_old_jobs()
-            if activity_state["idle_stop_fired"]:
+            if disable_idle or activity_state["idle_stop_fired"]:
                 continue
             if count_active_jobs() > 0:
                 touch_activity()
@@ -694,11 +929,29 @@ def create_tunnel_app(
             "ok": True,
             "gpuName": _get_gpu_name(),
             "gpuTier": os.environ.get("YTCLEAN_GPU_TIER", ""),
-            "modelReady": "dbs_tiger_model" in _MODEL_STATE,
+            "modelReady": bool("roformer_sep" in _MODEL_STATE or "dbs_tiger_model" in _MODEL_STATE),
+            "roformerReady": "roformer_sep" in _MODEL_STATE,
+            "vadReady": "silero_vad" in _MODEL_STATE,
             "activeJobs": active,
             "queueDepth": queued,
             "idleSec": idle_elapsed,
             "idleTimeoutSec": idle_sec_limit,
+        }
+
+    @app.get("/auth")
+    async def check_auth(request: Request) -> dict[str, Any]:
+        require_session_token(request)
+        touch_activity()
+        active = count_active_jobs()
+        queued = sum(1 for j in jobs.values() if j.status == "queued")
+        return {
+            "ok": True,
+            "gpuName": _get_gpu_name(),
+            "modelReady": bool("roformer_sep" in _MODEL_STATE or "dbs_tiger_model" in _MODEL_STATE),
+            "roformerReady": "roformer_sep" in _MODEL_STATE,
+            "vadReady": "silero_vad" in _MODEL_STATE,
+            "activeJobs": active,
+            "queueDepth": queued,
         }
 
     @app.post("/jobs", status_code=202)

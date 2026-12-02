@@ -4,6 +4,7 @@ interface OpfsOpenMsg {
   type: "open";
   id: string;
   fileName: string;
+  dirPath?: string[];
 }
 
 interface OpfsWriteMsg {
@@ -22,6 +23,7 @@ interface OpfsAbortMsg {
   type: "abort";
   id: string;
   fileName: string;
+  dirPath?: string[];
 }
 
 type OpfsRequest = OpfsOpenMsg | OpfsWriteMsg | OpfsCloseMsg | OpfsAbortMsg;
@@ -32,8 +34,21 @@ interface SyncHandleLike {
   close(): void;
 }
 
-let rootDir: FileSystemDirectoryHandle | null = null;
+let targetDir: FileSystemDirectoryHandle | null = null;
 let syncHandle: SyncHandleLike | null = null;
+
+async function resolveDir(
+  dirPath: string[] | undefined,
+  create: boolean
+): Promise<FileSystemDirectoryHandle> {
+  let dir = await navigator.storage.getDirectory();
+  if (dirPath && dirPath.length > 0) {
+    for (const seg of dirPath) {
+      dir = await dir.getDirectoryHandle(seg, { create });
+    }
+  }
+  return dir;
+}
 
 function reply(id: string, ok: boolean, error?: string): void {
   self.postMessage({ type: "ack", id, ok, error });
@@ -47,14 +62,15 @@ self.onmessage = async (event: MessageEvent<OpfsRequest>) => {
         reply(msg.id, false, "OPFS unavailable");
         return;
       }
-      rootDir = await navigator.storage.getDirectory();
-      const handle = (await rootDir.getFileHandle(msg.fileName, {
+      targetDir = await resolveDir(msg.dirPath, true);
+      const handle = (await targetDir.getFileHandle(msg.fileName, {
         create: true,
       })) as FileSystemFileHandle & {
         createSyncAccessHandle?: () => Promise<SyncHandleLike>;
       };
       if (typeof handle.createSyncAccessHandle !== "function") {
-        await rootDir.removeEntry(msg.fileName).catch(() => {});
+        await targetDir.removeEntry(msg.fileName).catch(() => {});
+        targetDir = null;
         reply(msg.id, false, "createSyncAccessHandle unavailable");
         return;
       }
@@ -80,6 +96,7 @@ self.onmessage = async (event: MessageEvent<OpfsRequest>) => {
         syncHandle.close();
         syncHandle = null;
       }
+      targetDir = null;
       reply(msg.id, true);
       return;
     }
@@ -91,9 +108,15 @@ self.onmessage = async (event: MessageEvent<OpfsRequest>) => {
         // Ignore close error on abort
       }
       syncHandle = null;
-      if (rootDir) {
-        await rootDir.removeEntry(msg.fileName).catch(() => {});
+      const dir =
+        targetDir ??
+        (typeof navigator.storage?.getDirectory === "function"
+          ? await resolveDir(msg.dirPath, false).catch(() => null)
+          : null);
+      if (dir) {
+        await dir.removeEntry(msg.fileName).catch(() => {});
       }
+      targetDir = null;
       reply(msg.id, true);
     }
   } catch (err) {

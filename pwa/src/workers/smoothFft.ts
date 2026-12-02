@@ -498,3 +498,7 @@ export function getSmoothRealFft(n: number): SmoothRealFft {
   }
   return cached;
 }
+
+export function clearSmoothFftCache(): void {
+  smoothFftCache.clear();
+}

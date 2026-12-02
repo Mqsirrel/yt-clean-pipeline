@@ -30,6 +30,38 @@ jobs:
         working-directory: pwa
         run: npm run check
 
+  webkit-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: pwa/package-lock.json
+
+      - name: Install PWA dependencies
+        working-directory: pwa
+        run: npm ci
+
+      - name: Install Playwright WebKit
+        working-directory: pwa
+        run: npx playwright install --with-deps webkit
+
+      - name: Build PWA
+        working-directory: pwa
+        run: npm run build
+
+      - name: Run WebKit E2E smoke test
+        working-directory: pwa
+        run: npm run test:e2e
+
   cloud-python:
     runs-on: ubuntu-latest
     steps:

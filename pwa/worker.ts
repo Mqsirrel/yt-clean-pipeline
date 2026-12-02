@@ -1,5 +1,11 @@
 import {
+  getModelUpstreamsMap,
+  getSplitModelsMap,
+} from "./src/lib/modelsManifest.ts";
+import {
   handleAnalyticsRoutes,
+  parseRetentionDays,
+  pruneOldTelemetry,
   type AnalyticsEnv,
   type D1DatabaseLike,
 } from "./src/lib/analyticsWorker.ts";
@@ -28,18 +34,9 @@ interface CfRequestInit extends RequestInit {
   };
 }
 
-const MODEL_UPSTREAMS: Record<string, string> = {
-  "/models/mrx/mrx.int8.onnx":
-    "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
-  "/models/tiger/tiger.int8.onnx":
-    "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
-};
+const MODEL_UPSTREAMS: Record<string, string> = getModelUpstreamsMap();
 
-const SPLIT_MODELS: Record<string, number> = {
-  "/models/mrx/mrx-dq.int8.onnx": 2,
-  "/models/spleeter/spleeter-wiener.fp16.onnx": 3,
-  "/models/kim/kim-vocal2.fp16.onnx": 3,
-};
+const SPLIT_MODELS: Record<string, number> = getSplitModelsMap();
 
 function applyIsolationAndCorsHeaders(
   url: URL,
@@ -343,5 +340,17 @@ export default {
       status: 200,
       headers,
     });
+  },
+
+  async scheduled(
+    _controller: { scheduledTime?: number; cron?: string },
+    env: Env,
+    ctx: { waitUntil(promise: Promise<unknown>): void }
+  ): Promise<void> {
+    if (!env.ANALYTICS_DB) return;
+    const retentionDays = parseRetentionDays(env.ANALYTICS_RETENTION_DAYS);
+    ctx.waitUntil(
+      pruneOldTelemetry(env.ANALYTICS_DB, { eventRetentionDays: retentionDays }).catch(() => {})
+    );
   },
 };

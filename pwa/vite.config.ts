@@ -106,9 +106,28 @@ function precacheManifestPlugin(): Plugin {
   };
 }
 
+/**
+ * Load standalone Worker HTML templates (e.g. src/lib/analytics/dashboard.html) as string exports
+ * during Vite/Vitest runs, matching Wrangler's Text module rule.
+ */
+function rawAnalyticsHtmlPlugin(): Plugin {
+  return {
+    name: "raw-analytics-html-plugin",
+    enforce: "pre",
+    load(id) {
+      const cleanId = id.split("?")[0];
+      if (/[/\\]src[/\\]lib[/\\]analytics[/\\][^/\\]+\.html$/i.test(cleanId)) {
+        const html = readFileSync(cleanId, "utf8");
+        return `export default ${JSON.stringify(html)};`;
+      }
+      return null;
+    },
+  };
+}
+
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || "./",
-  plugins: [react(), tailwindcss(), cloudflareOrtPlugin(), precacheManifestPlugin()],
+  plugins: [react(), tailwindcss(), cloudflareOrtPlugin(), rawAnalyticsHtmlPlugin(), precacheManifestPlugin()],
   worker: {
     format: "es",
     plugins: () => [cloudflareOrtPlugin()],

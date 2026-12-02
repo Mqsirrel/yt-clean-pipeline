@@ -92,6 +92,22 @@ async function readLocalMediaItem(id) {
   });
 }
 
+async function readOpfsLibraryFile(opfsPath) {
+  if (!opfsPath || !self.navigator?.storage?.getDirectory) return null;
+  try {
+    const parts = String(opfsPath).split("/").filter(Boolean);
+    if (parts.length === 0) return null;
+    let dir = await self.navigator.storage.getDirectory();
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i], { create: false });
+    }
+    const fileHandle = await dir.getFileHandle(parts[parts.length - 1], { create: false });
+    return await fileHandle.getFile();
+  } catch {
+    return null;
+  }
+}
+
 async function serveLocalMedia(req, id) {
   let item = null;
   try {
@@ -100,7 +116,15 @@ async function serveLocalMedia(req, id) {
     item = null;
   }
 
-  if (!item || !item.blob) {
+  let sourceBlob = null;
+  if (item?.opfsPath) {
+    sourceBlob = await readOpfsLibraryFile(item.opfsPath);
+  }
+  if (!sourceBlob && item?.blob) {
+    sourceBlob = item.blob;
+  }
+
+  if (!item || !sourceBlob) {
     return new Response("Not Found", {
       status: 404,
       headers: {
@@ -110,7 +134,7 @@ async function serveLocalMedia(req, id) {
     });
   }
 
-  const blob = item.blob;
+  const blob = sourceBlob;
   const total = blob.size;
   const contentType = item.mimeType || blob.type || (item.hasVideo ? "video/mp4" : "audio/mp4");
   const rangeHeader = req.headers.get("range");

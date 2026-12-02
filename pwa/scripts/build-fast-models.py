@@ -34,6 +34,17 @@ MDX_URL = (
 MAX_PART_BYTES = int(14.5 * 1024 * 1024)  # Strictly < 15 MiB (< 25 MiB Cloudflare limit)
 
 
+def patch_manifest(pwa_dir: Path, model_id: str, updates: dict, sub_key: str | None = None) -> None:
+    """Update a model entry (or nested sub-key such as mdx/fastVariant) in pwa/models.manifest.json."""
+    manifest_path = pwa_dir / "models.manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    target = manifest["models"][model_id]
+    if sub_key:
+        target = target[sub_key]
+    target.update(updates)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
 def ensure_cached(url: str, cache_path: Path) -> Path:
     if cache_path.is_file() and cache_path.stat().st_size > 1_000_000:
         return cache_path
@@ -252,19 +263,15 @@ def build_spleeter_wiener(pwa_dir: Path, cache_dir: Path) -> None:
             (out_dir / f"spleeter-wiener.fp16.onnx.part{i}").write_bytes(chunk)
             part_sizes.append(len(chunk))
 
-        meta_path = pwa_dir / "src" / "workers" / "spleeterFastMeta.json"
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "file": "spleeter-wiener.fp16.onnx",
-                    "sha256": digest,
-                    "sizeBytes": size_bytes,
-                    "parts": parts_count,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        patch_manifest(
+            pwa_dir,
+            "spleeter",
+            {
+                "file": "spleeter-wiener.fp16.onnx",
+                "sha256": digest,
+                "sizeBytes": size_bytes,
+                "parts": parts_count,
+            },
         )
         print(
             f"[build-fast-models] spleeter-wiener.fp16.onnx OK: "
@@ -476,25 +483,28 @@ def build_mdx_fp16(pwa_dir: Path, cache_dir: Path) -> None:
             raise RuntimeError(f"MDX FP16 size {size_bytes} exceeds MAX_PART_BYTES={MAX_PART_BYTES}")
         digest = hashlib.sha256(raw).hexdigest()
 
-        meta_path = pwa_dir / "src" / "workers" / "mdxFastMeta.json"
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "file": "mdx-9703.fp16.onnx",
-                    "sha256": digest,
-                    "sizeBytes": size_bytes,
-                    "parts": 1,
-                    "nFft": 6144,
-                    "hop": 1024,
-                    "dimF": 2048,
-                    "dimT": 256,
-                    "mobileDimT": 128,
-                    "compensate": 1.035,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        patch_manifest(
+            pwa_dir,
+            "mdx",
+            {
+                "file": "mdx-9703.fp16.onnx",
+                "sha256": digest,
+                "sizeBytes": size_bytes,
+                "parts": 1,
+            },
+        )
+        patch_manifest(
+            pwa_dir,
+            "mdx",
+            {
+                "nFft": 6144,
+                "hop": 1024,
+                "dimF": 2048,
+                "dimT": 256,
+                "mobileDimT": 128,
+                "compensate": 1.035,
+            },
+            sub_key="mdx",
         )
         print(
             f"[build-fast-models] mdx-9703.fp16.onnx OK: "

@@ -49,8 +49,9 @@ def make_low_ram_session(model_path: Path | str) -> ort.InferenceSession:
     )
 
 
-def load_stitched_model(meta_path: Path, model_dir: Path, tmp_dir: Path) -> Path:
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+def load_stitched_model(manifest_path: Path, model_id: str, model_dir: Path, tmp_dir: Path) -> Path:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    meta = manifest["models"][model_id]
     parts_count = int(meta.get("parts", 1))
     filename = meta["file"]
     if parts_count <= 1:
@@ -633,9 +634,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="eval_models_") as td_str:
         td = Path(td_str)
 
+        manifest_path = PWA_DIR / "models.manifest.json"
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+
         # Candidate A: spleeter-wiener.fp16
         spleeter_path = load_stitched_model(
-            PWA_DIR / "src" / "workers" / "spleeterFastMeta.json",
+            manifest_path,
+            "spleeter",
             PWA_DIR / "public" / "models" / "spleeter",
             td,
         )
@@ -647,9 +652,10 @@ def main() -> int:
         gc.collect()
 
         # Candidate B: mdx-9703.fp16 with old wrong n_fft=4096 (v2.0/v2.1 baseline)
-        mdx_meta = json.loads((PWA_DIR / "src" / "workers" / "mdxFastMeta.json").read_text(encoding="utf-8"))
+        mdx_meta = manifest_data["models"]["mdx"]["mdx"]
         mdx_path = load_stitched_model(
-            PWA_DIR / "src" / "workers" / "mdxFastMeta.json",
+            manifest_path,
+            "mdx",
             PWA_DIR / "public" / "models" / "mdx",
             td,
         )
@@ -687,9 +693,10 @@ def main() -> int:
         gc.collect()
 
         # Candidate C16: rebuilt kim-vocal2.fp16 T=128 + Knee Wiener (v2.2 Best default)
-        kim_meta = json.loads((PWA_DIR / "src" / "workers" / "kimFastMeta.json").read_text(encoding="utf-8"))
+        kim_meta = manifest_data["models"]["kim"]["mdx"]
         kim_path = load_stitched_model(
-            PWA_DIR / "src" / "workers" / "kimFastMeta.json",
+            manifest_path,
+            "kim",
             PWA_DIR / "public" / "models" / "kim",
             td,
         )

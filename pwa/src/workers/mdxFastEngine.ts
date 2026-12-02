@@ -52,29 +52,21 @@ const stftScratch = new Map<
   { timeFrame: Float32Array; frameRe: Float32Array; frameIm: Float32Array; timeOut: Float32Array }
 >();
 
-const enginePool = {
-  tileTensor: new Float32Array(0),
-  tileWeights: new Float32Array(0),
-  stftReL: new Float32Array(0),
-  stftImL: new Float32Array(0),
-  stftReR: new Float32Array(0),
-  stftImR: new Float32Array(0),
-  hfReL: new Float32Array(0),
-  hfImL: new Float32Array(0),
-  hfReR: new Float32Array(0),
-  hfImR: new Float32Array(0),
-  outReL: new Float32Array(0),
-  outImL: new Float32Array(0),
-  outReR: new Float32Array(0),
-  outImR: new Float32Array(0),
-  weightSum: new Float32Array(0),
-  wienerP: new Float32Array(0),
-  wienerPs: new Float32Array(0),
-  wienerPf: new Float32Array(0),
-  frameUpperMean: new Float32Array(0),
-  ola: new Float32Array(0),
-  env: new Float32Array(0),
-};
+const EMPTY_F32 = new Float32Array(0);
+const ENGINE_POOL_KEYS = [
+  "tileTensor", "tileWeights", "stftReL", "stftImL", "stftReR", "stftImR",
+  "hfReL", "hfImL", "hfReR", "hfImR", "outReL", "outImL", "outReR", "outImR",
+  "weightSum", "wienerP", "wienerPs", "wienerPf", "frameUpperMean", "ola", "env",
+] as const;
+const enginePool = Object.fromEntries(
+  ENGINE_POOL_KEYS.map((k) => [k, EMPTY_F32])
+) as Record<(typeof ENGINE_POOL_KEYS)[number], Float32Array<ArrayBuffer>>;
+
+export function clearMdxEnginePool(): void {
+  for (const k of ENGINE_POOL_KEYS) enginePool[k] = EMPTY_F32;
+  hannCache.clear();
+  stftScratch.clear();
+}
 
 function ensureScratch(
   cur: Float32Array<ArrayBuffer>,

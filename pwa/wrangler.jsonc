@@ -6,6 +6,16 @@
     "directory": "./dist",
     "binding": "ASSETS"
   },
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.html"],
+      "fallthrough": true
+    }
+  ],
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
   "d1_databases": [
     {
       "binding": "ANALYTICS_DB",

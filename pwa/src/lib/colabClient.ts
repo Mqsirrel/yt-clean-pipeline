@@ -36,6 +36,7 @@ export interface ColabWakeResponse {
 export interface ColabJobParams {
   controllerUrl: string;
   accessKey: string;
+  directMode?: boolean;
   wakeInfo?: { tunnelUrl: string; sessionToken: string };
   audioBlob: Blob;
   filename: string;
@@ -91,6 +92,16 @@ export function normalizeControllerUrl(raw: string): string {
 function authHeaders(accessKey: string): Record<string, string> {
   const clean = (accessKey || "").trim();
   return clean ? { Authorization: `Bearer ${clean}` } : {};
+}
+
+function tunnelAuthHeaders(sessionToken: string): Record<string, string> {
+  const clean = (sessionToken || "").trim();
+  return clean
+    ? {
+        Authorization: `Bearer ${clean}`,
+        "X-Session-Token": clean,
+      }
+    : {};
 }
 
 export function isColabTerminalError(err: unknown): boolean {
@@ -242,7 +253,7 @@ async function pollColabJobToCompletion(params: {
     }
     const res = await fetch(`${tunnelUrl}/jobs/${jobId}`, {
       method: "GET",
-      headers: { "X-Session-Token": sessionToken },
+      headers: tunnelAuthHeaders(sessionToken),
       signal,
     });
     if (res.status === 404 || res.status === 502 || res.status === 530) {
@@ -294,7 +305,7 @@ async function awaitColabJobAndFetchResult(params: {
   try {
     const sseRes = await fetch(`${base}/jobs/${jobId}/events`, {
       method: "GET",
-      headers: { "X-Session-Token": sessionToken },
+      headers: tunnelAuthHeaders(sessionToken),
       signal,
     });
     if (sseRes.status === 404 || sseRes.status === 401 || sseRes.status === 530) {
@@ -383,7 +394,7 @@ async function awaitColabJobAndFetchResult(params: {
   const tDl0 = performance.now();
   const resultRes = await fetch(`${base}/jobs/${jobId}/result.m4a`, {
     method: "GET",
-    headers: { "X-Session-Token": sessionToken },
+    headers: tunnelAuthHeaders(sessionToken),
     signal,
   });
   if (!resultRes.ok) {
@@ -443,7 +454,12 @@ export async function submitAndAwaitColabJob(
     signal,
   } = params;
 
-  onProgress?.(22, "Waking Colab GPU...");
+  const isDirect = Boolean(params.directMode || !normalizeControllerUrl(controllerUrl));
+  if (isDirect && (!wakeInfo?.tunnelUrl || !wakeInfo?.sessionToken)) {
+    throw new Error("Connect your Google Colab GPU link in Settings first.");
+  }
+
+  onProgress?.(22, isDirect ? "Connecting to Colab GPU..." : "Waking Colab GPU...");
   let target =
     wakeInfo?.tunnelUrl && wakeInfo?.sessionToken
       ? {
@@ -468,7 +484,7 @@ export async function submitAndAwaitColabJob(
 
     return await fetch(`${tunnelUrl.replace(/\/+$/, "")}/jobs`, {
       method: "POST",
-      headers: { "X-Session-Token": sessionToken },
+      headers: tunnelAuthHeaders(sessionToken),
       body: form,
       signal,
     });
@@ -484,7 +500,7 @@ export async function submitAndAwaitColabJob(
     networkErr = err;
   }
 
-  // If cached tunnel became stale (401/502/503/530 or unreachable), force re-wake once cleanly
+  // If cached tunnel became stale (401/502/503/530 or unreachable), force re-wake once cleanly (controller mode)
   if (
     networkErr ||
     !submitRes ||
@@ -493,6 +509,9 @@ export async function submitAndAwaitColabJob(
     submitRes.status === 503 ||
     submitRes.status === 530
   ) {
+    if (isDirect) {
+      throw new Error("Colab GPU session disconnected — re-run the Colab cell to reconnect.");
+    }
     if (runId) {
       logDiag("fallback", {
         runId,

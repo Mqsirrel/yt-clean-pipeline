@@ -16,6 +16,12 @@ const scratchCache = new Map<
 >();
 const olaCache = new Map<number, { ola: Float32Array; env: Float32Array }>();
 
+export function clearMrxEnginePool(): void {
+  olaCache.clear();
+  hannF32Cache.clear();
+  scratchCache.clear();
+}
+
 function getOlaBuffers(n: number, outLen: number): { ola: Float32Array; env: Float32Array } {
   let entry = olaCache.get(n);
   if (!entry || entry.ola.length < outLen) {

@@ -4,6 +4,7 @@ export interface MixNormalizeOptions {
   loudnorm: boolean;
   inPlace?: boolean;
   postCleanup?: boolean;
+  skipSoftBleedGate?: boolean;
   sampleRate?: number;
 }
 
@@ -217,7 +218,7 @@ export function applyStreamingGainInPlace(
   let targetGain = state.currentGain;
   if (rms > 1e-6) {
     const meanDb = 20 * Math.log10(rms);
-    if (meanDb > -70) {
+    if (meanDb > -45) {
       const gainDb = Math.max(-6, Math.min(12, -18 - meanDb));
       targetGain = Math.pow(10, gainDb / 20);
     }
@@ -285,7 +286,9 @@ export function mixAndNormalizeStems(
     if (opts.postCleanup) {
       const sr = opts.sampleRate ?? 44100;
       applySubBassHighPassInPlace(buf, sr);
-      applySoftBleedGateInPlace(buf, sr);
+      if (!opts.skipSoftBleedGate) {
+        applySoftBleedGateInPlace(buf, sr);
+      }
     }
 
     out.push(buf);
