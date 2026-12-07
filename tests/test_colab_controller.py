@@ -408,6 +408,7 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     assert "trycloudflare.com" in src
     assert "#token=" in src
     assert "silero-vad" in src
+    assert "onnxruntime" in src
     assert "audio-separator" in src
     assert "PAIR_CODE" in src
     assert "KEEP_AWAKE" in src
@@ -430,6 +431,11 @@ def test_direct_auth_vad_envelope_and_notebook(tmp_path: Path, monkeypatch: pyte
     assert m is not None
     embedded = zlib.decompress(base64.b64decode(m.group(1)))
     assert embedded == (CTRL_DIR / "colab_tunnel_server.py").read_bytes()
+
+    me = re.search(r'ENGINE_ZLIB_B64\s*=\s*"([^"]+)"', src)
+    assert me is not None
+    embedded_eng = zlib.decompress(base64.b64decode(me.group(1)))
+    assert embedded_eng == (CTRL_DIR / "gpu_separation_engine.py").read_bytes()
 
     # Verify vad_gate form parameter propagates cleanly to separation_fn
     seen_vad: list[bool] = []
@@ -586,3 +592,444 @@ def test_vectorized_vad_speed_equivalence_boot_id_and_cancel(
             assert executed == [j1]
 
     asyncio.run(verify_cancel())
+
+
+def test_audio_post_helpers_gated_rms_limiter_inhibit_and_mid_side() -> None:
+    import numpy as np
+    import colab_tunnel_server as cts
+
+    sr = 44100
+    # 75% silence + 25% -18 dBFS speech -> gated RMS tracks active speech (~-18 dBFS)
+    sparse = np.zeros((2, sr), dtype=np.float32)
+    t = np.arange(sr // 4, dtype=np.float32) / sr
+    amp = float(10.0 ** (-18.0 / 20.0) * np.sqrt(2.0))
+    sparse[:, (3 * sr) // 4 :] = amp * np.sin(2.0 * np.pi * 300.0 * t)
+    gated_rms = cts.compute_speech_gated_rms(sparse, sample_rate=sr, gate_db=-45.0)
+    assert abs(20.0 * np.log10(gated_rms) - (-18.0)) < 0.8
+
+    # Transparent limiter preserves samples <= 0.85 linearly and caps spikes <= 0.95
+    lim_in = np.array([[0.3, -0.8, 0.84, 1.4, -1.4]], dtype=np.float32)
+    lim_out = cts.apply_transparent_limiter(lim_in, ceiling=0.95, knee=0.85)
+    assert np.allclose(lim_out[0, :3], lim_in[0, :3], atol=1e-6)
+    assert float(np.max(np.abs(lim_out))) <= 0.95
+
+    # Music cross-inhibition suppresses music-correlated SFX bleed while preserving uncorrelated SFX
+    t_full = np.arange(sr // 2, dtype=np.float32) / sr
+    speech = np.zeros((2, sr // 2), dtype=np.float32)
+    music_bleed = np.tile(0.3 * np.sin(2.0 * np.pi * 250.0 * t_full), (2, 1))
+    clean_sfx = np.tile(0.3 * np.sin(2.0 * np.pi * 2800.0 * t_full), (2, 1))
+    mixed_bleed = cts.apply_music_cross_inhibit_mix(
+        speech, music_bleed, music_bleed, sfx_gain=1.0, inhibit=1.5
+    )
+    mixed_clean = cts.apply_music_cross_inhibit_mix(
+        speech, clean_sfx, music_bleed, sfx_gain=1.0, inhibit=1.5
+    )
+    assert float(np.sqrt(np.mean(mixed_bleed[:, 2048:-2048] ** 2))) < 0.12
+    assert float(np.sqrt(np.mean(mixed_clean[:, 2048:-2048] ** 2))) > 0.18
+
+    # Mid/Side clean removes <80 Hz rumble + attenuates >160 Hz Side when Mid dominates >6 dB
+    mid_voice = 0.5 * np.sin(2.0 * np.pi * 500.0 * t_full)
+    side_bleed = 0.08 * np.sin(2.0 * np.pi * 500.0 * t_full)
+    rumble = 0.3 * np.sin(2.0 * np.pi * 35.0 * t_full)
+    stereo = np.stack([mid_voice + side_bleed + rumble, mid_voice - side_bleed + rumble], axis=0).astype(
+        np.float32
+    )
+    cleaned = cts.apply_mid_side_music_clean(stereo, sample_rate=sr)
+    cleaned_side = 0.5 * (cleaned[0] - cleaned[1])
+    orig_side_rms = float(np.sqrt(np.mean(side_bleed[2048:-2048] ** 2)))
+    new_side_rms = float(np.sqrt(np.mean(cleaned_side[2048:-2048] ** 2)))
+    assert new_side_rms < orig_side_rms * 0.65
+
+    # Verify 80 Hz HPF suppresses 35 Hz rumble by >3x (-10+ dB) while preserving 500 Hz Mid voice
+    rumble_only = np.stack([rumble, rumble], axis=0).astype(np.float32)
+    cleaned_rumble = cts.apply_mid_side_music_clean(rumble_only, sample_rate=sr)
+    orig_rumble_rms = float(np.sqrt(np.mean(rumble_only[:, 2048:-2048] ** 2)))
+    assert float(np.sqrt(np.mean(cleaned_rumble[:, 2048:-2048] ** 2))) < orig_rumble_rms * 0.3
+
+
+def test_gpu_separation_engine_and_opus_endpoint() -> None:
+    import numpy as np
+    import gpu_separation_engine as gse
+    import colab_tunnel_server as cts
+
+    plan_fast = gse.resolve_cloud_preset_plan("speech_only", "balanced")
+    assert plan_fast.primary_model.startswith("mel_band_roformer")
+    assert plan_fast.ensemble_model is None
+    plan_studio = gse.resolve_cloud_preset_plan("speech_only", "studio")
+    assert plan_studio.primary_model == "bs_roformer_viperx_1297"
+    assert plan_studio.ensemble_model is not None
+
+    sr = 44100
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    mid = 0.08 * np.sin(2.0 * np.pi * 450.0 * t)
+    side = 0.25 * np.sin(2.0 * np.pi * 450.0 * t)
+    # Wide residual music bin (low M/S coherence & posterior < 0.85) triggers strong side attenuation
+    mix = np.stack([mid + side * 3.0, mid - side * 3.0], axis=0).astype(np.float32)
+    voc = np.stack([mid + side, mid - side], axis=0).astype(np.float32)
+
+    cleaned_torch = gse.apply_mid_side_music_clean_torch(mix, voc, sample_rate=sr, device="cpu")
+    orig_side_rms = float(np.sqrt(np.mean(side[4096:-4096] ** 2)))
+    new_side_rms = float(np.sqrt(np.mean((0.5 * (cleaned_torch[0] - cleaned_torch[1]))[4096:-4096] ** 2)))
+    assert new_side_rms < orig_side_rms * 0.75
+
+    fused = gse.fuse_dual_roformer_complex_torch(mix, voc, voc * 0.9, device="cpu")
+    assert fused.shape == voc.shape
+    assert np.all(np.isfinite(fused))
+
+    # MAD chunk classifier classifies near-silence in speech_only as mute and loud wide music as mute
+    assert gse.classify_chunk_music_activity(np.zeros((2, 4096), dtype=np.float32), sr, preset="speech_only") == "mute"
+
+    # Batched VAD helper matches sequential callable
+    class _FakeVad:
+        def run_batch(self, x):
+            return np.full((x.shape[0],), 0.75, dtype=np.float32)
+
+    vad_p = gse.batch_vad_probabilities(np.zeros(4096, dtype=np.float32), _FakeVad(), batch_size=2)
+    assert vad_p.shape[0] == 8
+    assert np.allclose(vad_p, 0.75)
+
+    # Colab server accepts smart_bypass/restore_voice/studio quality on POST /jobs
+    app_srv = cts.create_tunnel_app(
+        session_token="tok-v3",
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+        separation_fn=lambda **kw: ("bs_roformer_viperx_1297", "T4"),
+    )
+    client = TestClient(app_srv)
+    assert client.post(
+        "/jobs",
+        headers={"Authorization": "Bearer tok-v3"},
+        files={"file": ("t.m4a", b"DATA", "audio/mp4")},
+        data={"preset": "speech_only", "quality": "studio", "smart_bypass": "true", "restore_voice": "true"},
+    ).status_code == 202
+
+
+def test_silero_vad_onnx_fallback_and_roformer_import_scope(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import types
+    import numpy as np
+    import colab_tunnel_server as cts
+
+    seen_onnx_flags: list[bool] = []
+
+    class _FakeVadModel:
+        def reset_states(self) -> None:
+            pass
+
+        def __call__(self, chunk, sr: int):
+            class _Val:
+                def item(self) -> float:
+                    return 0.9
+
+            return _Val()
+
+    def _fake_load_silero_vad(*, onnx: bool = False):
+        seen_onnx_flags.append(onnx)
+        if onnx:
+            raise ModuleNotFoundError("No module named 'onnxruntime'")
+        return _FakeVadModel()
+
+    fake_silero_mod = types.ModuleType("silero_vad")
+    fake_silero_mod.load_silero_vad = _fake_load_silero_vad  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "silero_vad", fake_silero_mod)
+
+    cts._MODEL_STATE.pop("silero_vad", None)
+    try:
+        stereo = np.ones((2, 3200), dtype=np.float32) * 0.2
+        out = cts.apply_silero_vad_gate(stereo, 16000)
+        assert out.shape == stereo.shape
+        assert seen_onnx_flags == [True, False]
+    finally:
+        cts._MODEL_STATE.pop("silero_vad", None)
+
+    # default_run_separation must not swallow an inner ModuleNotFoundError as "audio_separator not installed"
+    fake_as_pkg = types.ModuleType("audio_separator")
+    fake_as_sep = types.ModuleType("audio_separator.separator")
+    fake_as_sep.Separator = object  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_as_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_as_sep)
+    monkeypatch.setattr(
+        cts,
+        "_separate_with_roformer",
+        lambda **kw: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'onnxruntime'")),
+    )
+    try:
+        cts.default_run_separation(
+            input_path=tmp_path / "in.wav",
+            output_path=tmp_path / "out.m4a",
+            preset="speech_only",
+            sfx_gain=1.0,
+            loudnorm=False,
+            quality="balanced",
+        )
+        raise AssertionError("Expected ModuleNotFoundError to propagate")
+    except ModuleNotFoundError as exc:
+        assert "onnxruntime" in str(exc)
+
+
+def test_colab_slicing_batched_roformer_and_aac_profile(tmp_path: Path, monkeypatch) -> None:
+    import types
+    import numpy as np
+    import torch
+    import gpu_separation_engine as gse
+    import colab_tunnel_server as cts
+
+    sr = 44100
+    # 1) Pre-GPU slicer: multi-formant speech-band stack bypasses GPU; mixed speech+music isolates music span
+    t_sp = np.arange(sr * 3, dtype=np.float32) / sr
+    freqs_sp = (280.0, 410.0, 560.0, 740.0, 950.0, 1180.0, 1420.0, 1730.0, 2100.0, 2550.0, 3050.0)
+    pure_speech_1d = (sum(np.sin(2.0 * np.pi * f * t_sp) for f in freqs_sp) * 0.03).astype(np.float32)
+    pure_speech = np.stack([pure_speech_1d, pure_speech_1d], axis=0)
+    scan_sp = gse.scan_music_slices(pure_speech, sr, preset="speech_only")
+    assert scan_sp.separate_spans == ()
+    assert np.allclose(gse.stitch_sliced_separation(pure_speech, [], scan_sp), pure_speech)
+
+    # Mix 2.5s pure speech + 1.5s wide sub-bass stereo music + 2.5s pure speech
+    t_mus = np.arange(int(sr * 1.5), dtype=np.float32) / sr
+    mus_l = 0.25 * np.sin(2.0 * np.pi * 55.0 * t_mus) + 0.1 * np.sin(2.0 * np.pi * 900.0 * t_mus)
+    mus_r = -0.25 * np.sin(2.0 * np.pi * 55.0 * t_mus) + 0.1 * np.sin(2.0 * np.pi * 900.0 * t_mus)
+    speech_seg = pure_speech[:, : int(sr * 2.5)]
+    mixed = np.concatenate([speech_seg, np.stack([mus_l, mus_r], axis=0), speech_seg], axis=1)
+    scan_mix = gse.scan_music_slices(mixed, sr, preset="speech_only")
+    assert len(scan_mix.separate_spans) == 1
+    assert scan_mix.music_bearing_sec < scan_mix.total_sec * 0.88
+    sep_slices = [mixed[:, s:e] * 0.5 for s, e in scan_mix.separate_spans]
+    stitched = gse.stitch_sliced_separation(mixed, sep_slices, scan_mix, mute_db=-52.0)
+    assert stitched.shape == mixed.shape
+    assert np.all(np.isfinite(stitched))
+
+    # 2) In-memory batched RoFormer runner executes batch_size > 1 and reconstructs signal
+    seen_batches: list[int] = []
+
+    class _IdentityRoformer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen_batches.append(int(x.shape[0]))
+            return x * 0.5
+
+    fake_cfg = types.SimpleNamespace(
+        model=types.SimpleNamespace(stft_hop_length=128),
+        audio=types.SimpleNamespace(hop_length=128),
+        inference=types.SimpleNamespace(dim_t=33),  # chunk_size = 128 * 32 = 4096
+        training=types.SimpleNamespace(instruments=["Other", "Vocals"]),
+    )
+    fake_mi = types.SimpleNamespace(
+        is_roformer=True,
+        model_run=_IdentityRoformer(),
+        model_data_cfgdict=fake_cfg,
+    )
+    test_audio = np.random.default_rng(7).normal(0.0, 0.2, size=(2, 16000)).astype(np.float32)
+    prog_calls: list[tuple[int, int]] = []
+    out_voc = gse.run_roformer_batched(
+        fake_mi,
+        test_audio,
+        batch_size=3,
+        overlap=2,
+        on_progress=lambda d, tot: prog_calls.append((d, tot)),
+    )
+    assert out_voc.shape == test_audio.shape
+    assert any(b > 1 for b in seen_batches)
+    assert prog_calls and prog_calls[-1][0] == prog_calls[-1][1]
+    assert np.allclose(out_voc, test_audio * 0.5, atol=1e-4)
+
+    # 3) Adaptive AAC bitrate/channel profile
+    mono_ch = np.stack([pure_speech_1d, pure_speech_1d], axis=0)
+    stereo_ch = np.stack([pure_speech_1d, -pure_speech_1d], axis=0)
+    assert cts.resolve_output_aac_profile(mono_ch, preset="speech_only", quality="balanced") == ("96k", True)
+    assert cts.resolve_output_aac_profile(stereo_ch, preset="speech_only", quality="balanced") == ("112k", False)
+    assert cts.resolve_output_aac_profile(mono_ch, preset="speech_only", quality="studio") == ("160k", False)
+    assert cts.resolve_output_aac_profile(stereo_ch, preset="speech_sfx", quality="balanced") == ("128k", False)
+    assert cts.resolve_output_aac_profile(stereo_ch, preset="speech_sfx", quality="high") == ("192k", False)
+
+    # 4) _separate_with_roformer bypasses GPU completely for pure speech and falls back cleanly on missing model_instance
+    encoded_calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(cts, "_decode_audio_f32le", lambda p, sample_rate=44100: (pure_speech.T, 44100))
+    monkeypatch.setattr(
+        cts,
+        "_normalize_and_encode_m4a",
+        lambda audio, sr_arg, dst, loudnorm, bitrate="192k", mono=False: encoded_calls.append((bitrate, mono)),
+    )
+    monkeypatch.setattr(
+        cts,
+        "_load_roformer_separator",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GPU separator must not load on pure speech")),
+    )
+    used_m, _gpu = cts._separate_with_roformer(
+        input_path=tmp_path / "speech.m4a",
+        output_path=tmp_path / "out.m4a",
+        loudnorm=True,
+        quality="balanced",
+        smart_bypass=True,
+    )
+    assert used_m.endswith(":mad_bypass")
+    assert encoded_calls == [("96k", True)]
+
+    # Now force GPU path without model_instance -> fallback to sep.separate()
+    sep_called: list[str] = []
+
+    class _FakeSep:
+        model_instance = None
+
+        def separate(self, wav_path: str) -> list[str]:
+            sep_called.append(wav_path)
+            return [wav_path]
+
+    monkeypatch.setattr(cts, "_decode_audio_f32le", lambda p, sample_rate=44100: (mixed.T, 44100))
+    monkeypatch.setattr(cts, "_load_roformer_separator", lambda *a, **kw: _FakeSep())
+
+    def _fake_read_vocals(files, tmp_d, dec_wav):
+        import soundfile as sf
+        data, s_r = sf.read(dec_wav, dtype="float32", always_2d=True)
+        return data.T.astype(np.float32), int(s_r)
+
+    monkeypatch.setattr(cts, "_read_vocals_stereo", _fake_read_vocals)
+    monkeypatch.setattr(cts, "apply_mid_side_music_clean_torch", lambda m, v, sample_rate=44100: v)
+    monkeypatch.setattr(cts, "apply_silero_vad_gate", lambda audio, sr_arg, floor_db=-52.0: audio)
+    encoded_calls.clear()
+    used_m2, _ = cts._separate_with_roformer(
+        input_path=tmp_path / "mix.m4a",
+        output_path=tmp_path / "out2.m4a",
+        loudnorm=True,
+        quality="balanced",
+        smart_bypass=True,
+    )
+    assert used_m2 == cts.ROFORMER_MODEL_NAME
+    assert len(sep_called) == 1
+
+
+def test_roformer_fp16_mutex_trapezoidal_vad_batch_and_notebook_fast_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    import numpy as np
+    import torch
+    import gpu_separation_engine as gse
+    import colab_tunnel_server as cts
+
+    # 1) _load_roformer_separator never passes both use_autocast=True and use_native_fp16=True on CUDA
+    captured_kwargs: list[dict] = []
+
+    class _FakeSeparator:
+        def __init__(
+            self,
+            log_level=None,
+            model_file_dir=None,
+            output_dir=None,
+            output_format="WAV",
+            output_single_stem=None,
+            normalization_threshold=0.95,
+            sample_rate=44100,
+            use_autocast=False,
+            use_soundfile=False,
+            use_native_fp16=False,
+            use_torch_compile=False,
+            mdxc_params=None,
+        ):
+            if use_autocast and use_native_fp16:
+                raise ValueError("use_autocast and use_native_fp16 are mutually exclusive")
+            captured_kwargs.append(
+                {"use_autocast": use_autocast, "use_native_fp16": use_native_fp16, "mdxc_params": mdxc_params}
+            )
+            self.model_instance = types.SimpleNamespace(output_dir=output_dir, overlap=2)
+
+        def load_model(self, model_filename: str) -> None:
+            self.loaded = model_filename
+
+    fake_sep_pkg = types.ModuleType("audio_separator")
+    fake_sep_mod = types.ModuleType("audio_separator.separator")
+    fake_sep_mod.Separator = _FakeSeparator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "audio_separator", fake_sep_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", fake_sep_mod)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _i=0: "Tesla T4")
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _i=0: types.SimpleNamespace(total_memory=15 * (1024**3), name="Tesla T4"),
+    )
+    monkeypatch.setattr(cts, "CACHE_ROOT", tmp_path / "cache")
+    cts._MODEL_STATE.pop("roformer_test_cuda", None)
+    try:
+        cts._load_roformer_separator(tmp_path, state_key="roformer_test_cuda", overlap=1.35)
+        assert len(captured_kwargs) == 1
+        assert captured_kwargs[0]["use_native_fp16"] is True
+        assert captured_kwargs[0]["use_autocast"] is False
+        assert captured_kwargs[0]["mdxc_params"]["overlap"] == 2
+    finally:
+        cts._MODEL_STATE.pop("roformer_test_cuda", None)
+
+    # 2) run_roformer_batched with overlap=1.35 trapezoidal fade + silent chunk skip
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    seen_batches: list[int] = []
+
+    class _IdentityMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen_batches.append(int(x.shape[0]))
+            return x * 0.5
+
+    cfg = types.SimpleNamespace(
+        model=types.SimpleNamespace(stft_hop_length=128),
+        audio=types.SimpleNamespace(hop_length=128),
+        inference=types.SimpleNamespace(dim_t=33),  # chunk_size = 4096
+        training=types.SimpleNamespace(instruments=["Other", "Vocals"]),
+    )
+    mi = types.SimpleNamespace(is_roformer=True, is_native_fp16=True, model_run=_IdentityMod(), model_data_cfgdict=cfg)
+    audio_trap = np.zeros((2, 24000), dtype=np.float32)
+    audio_trap[:, :12000] = np.random.default_rng(11).normal(0.0, 0.2, size=(2, 12000)).astype(np.float32)
+    out_trap = gse.run_roformer_batched(mi, audio_trap, batch_size=4, overlap=1.35)
+    assert out_trap.shape == audio_trap.shape
+    assert np.allclose(out_trap, audio_trap * 0.5, atol=1e-4)
+    assert sum(seen_batches) < 8  # trailing silent chunks skipped
+
+    # 3) run_silero_vad_batched with mock ONNX session processes strips in << n_frames calls
+    onnx_calls = 0
+
+    class _FakeOnnxSession:
+        def run(self, _out_names, feeds):
+            nonlocal onnx_calls
+            onnx_calls += 1
+            bsz = feeds["input"].shape[0]
+            return np.full((bsz, 1), 0.72, dtype=np.float32), feeds["state"]
+
+    fake_vad = types.SimpleNamespace(session=_FakeOnnxSession())
+    probs = gse.run_silero_vad_batched(np.ones(512 * 320, dtype=np.float32) * 0.1, fake_vad)
+    assert probs.shape == (320,)
+    assert onnx_calls < 100
+    assert np.allclose(probs, 0.72)
+
+    # 4) Vectorized scan_music_slices + phase-unrolled apply_mid_side_music_clean speed & accuracy
+    sr = 44100
+    t30 = np.arange(sr * 30, dtype=np.float32) / sr
+    freqs_sp = (280.0, 410.0, 560.0, 740.0, 950.0, 1180.0, 1420.0, 1730.0, 2100.0, 2550.0, 3050.0)
+    sp_stack = sum(np.sin(2.0 * np.pi * f * t30) for f in freqs_sp) * 0.03
+    stereo_30 = np.stack([sp_stack, sp_stack], axis=0).astype(np.float32)
+    t0 = time.monotonic()
+    scan30 = gse.scan_music_slices(stereo_30, sr, preset="speech_only")
+    ms30 = cts.apply_mid_side_music_clean(stereo_30, sr)
+    assert (time.monotonic() - t0) < 0.8
+    assert scan30.separate_spans == ()
+    assert ms30.shape == stereo_30.shape
+
+    # 5) Fast-boot notebook checks
+    nb_src = "".join(
+        c for cell in json.loads((CTRL_DIR / "YT_Clean_Colab_GPU.ipynb").read_text(encoding="utf-8"))["cells"]
+        if cell.get("cell_type") == "code"
+        for c in cell["source"]
+    )
+    for token in (
+        "nvidia-smi",
+        "find_spec",
+        "ThreadPoolExecutor",
+        "CACHE_ON_DRIVE = True",
+        "ENABLE_TORCH_COMPILE = True",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "uv",
+    ):
+        assert token in nb_src

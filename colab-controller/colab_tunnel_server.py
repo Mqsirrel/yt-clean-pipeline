@@ -37,8 +37,39 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 logger = logging.getLogger("colab_tunnel_server")
 
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+try:
+    from gpu_separation_engine import (
+        apply_mid_side_music_clean_torch,
+        apply_music_cross_inhibit_mix_torch,
+        classify_chunk_music_activity,
+        fuse_dual_roformer_complex_torch,
+        resolve_cloud_preset_plan,
+        run_roformer_batched,
+        run_silero_vad_batched,
+        scan_music_slices,
+        sdpa_inference_context,
+        stitch_sliced_separation,
+    )
+except Exception:  # pragma: no cover - optional fallback when loaded isolated
+    apply_mid_side_music_clean_torch = None  # type: ignore[assignment]
+    apply_music_cross_inhibit_mix_torch = None  # type: ignore[assignment]
+    classify_chunk_music_activity = None  # type: ignore[assignment]
+    fuse_dual_roformer_complex_torch = None  # type: ignore[assignment]
+    resolve_cloud_preset_plan = None  # type: ignore[assignment]
+    run_roformer_batched = None  # type: ignore[assignment]
+    run_silero_vad_batched = None  # type: ignore[assignment]
+    scan_music_slices = None  # type: ignore[assignment]
+    sdpa_inference_context = None  # type: ignore[assignment]
+    stitch_sliced_separation = None  # type: ignore[assignment]
+
 DBS_TIGER_MODEL_ID = "JusperLee/DBS-TIGER-DnR"
 ROFORMER_MODEL_NAME = "vocals_mel_band_roformer.ckpt"
+VIPERX_BS_ROFORMER_NAME = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+BLEEDLESS_ROFORMER_NAME = "mel_band_roformer_bleedless_v4.ckpt"
 CACHE_ROOT = Path(os.environ.get("YTCLEAN_CACHE_ROOT", "/content/yt-clean-cache"))
 JOBS_ROOT = Path(os.environ.get("YTCLEAN_JOBS_ROOT", "/tmp/ytclean_jobs"))
 JOB_RETENTION_SEC = int(os.environ.get("YTCLEAN_JOB_RETENTION_SEC", "900"))
@@ -67,6 +98,8 @@ class JobRecord:
     sfx_gain: float = 1.0
     loudnorm: bool = True
     vad_gate: bool = True
+    smart_bypass: bool = True
+    restore_voice: bool = False
     quality: str = "fast"
     title: str = ""
     push_token: str | None = None
@@ -166,13 +199,34 @@ def _get_gpu_name() -> str:
         return os.environ.get("YTCLEAN_GPU_TIER", "Colab GPU")
 
 
+def _ensure_dbs_tiger_installed() -> None:
+    dbs_spec = "git+https://github.com/JusperLee/Dynamic-Band-Splitting.git"
+    uv_bin = shutil.which("uv")
+    cmds = (
+        [[uv_bin, "pip", "install", "--system", "--quiet", "--no-deps", dbs_spec]]
+        if uv_bin
+        else []
+    ) + [[sys.executable, "-m", "pip", "install", "-q", "--no-deps", dbs_spec]]
+    last_err = ""
+    for cmd in cmds:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0:
+            return
+        last_err = proc.stderr[-400:]
+    raise RuntimeError(f"Failed to install Dynamic-Band-Splitting: {last_err}")
+
+
 def _load_dbs_tiger_model() -> tuple[Any, Any, Any]:
     import torch  # type: ignore[import-not-found]
-    from dbs.models import DBSTIGER  # type: ignore[import-not-found]
 
     _configure_cuda_fast_math(torch)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with _TIGER_LOCK:
+        try:
+            from dbs.models import DBSTIGER  # type: ignore[import-not-found]
+        except ImportError:
+            _ensure_dbs_tiger_installed()
+            from dbs.models import DBSTIGER  # type: ignore[import-not-found]
         if "dbs_tiger_model" not in _MODEL_STATE:
             hf_cache = CACHE_ROOT / "hf"
             hf_cache.mkdir(parents=True, exist_ok=True)
@@ -194,6 +248,8 @@ def _decode_audio_f32le(input_path: Path, sample_rate: int = 44100) -> tuple[Any
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "0",
             "-i",
             str(input_path),
             "-vn",
@@ -219,26 +275,352 @@ def _decode_audio_f32le(input_path: Path, sample_rate: int = 44100) -> tuple[Any
     return stereo, sample_rate
 
 
+def compute_speech_gated_rms(
+    audio: Any,
+    sample_rate: int = 44100,
+    gate_db: float = -45.0,
+) -> float:
+    """Measure RMS over 20 ms blocks above `gate_db`, falling back to ungated RMS."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    arr_2d = arr[None, :] if arr.ndim == 1 else arr
+    n_ch, n_samples = arr_2d.shape
+    if n_samples == 0:
+        return 0.0
+
+    block_len = max(1, int(round(max(8000, int(sample_rate)) * 0.02)))
+    n_full = n_samples // block_len
+    gate_pow = float(10.0 ** (gate_db / 10.0))
+
+    gated_sum_sq = 0.0
+    gated_count = 0
+    total_sum_sq = 0.0
+    total_count = n_ch * n_samples
+
+    if n_full > 0:
+        main = arr_2d[:, : n_full * block_len].reshape(n_ch, n_full, block_len)
+        block_pow = np.mean(main * main, axis=(0, 2), dtype=np.float64)
+        total_sum_sq += float(np.sum(block_pow)) * (n_ch * block_len)
+        mask = block_pow >= gate_pow
+        if np.any(mask):
+            gated_sum_sq += float(np.sum(block_pow[mask])) * (n_ch * block_len)
+            gated_count += int(np.sum(mask)) * (n_ch * block_len)
+
+    rem = n_samples - n_full * block_len
+    if rem > 0:
+        tail = arr_2d[:, n_full * block_len :]
+        tail_pow = float(np.mean(tail * tail, dtype=np.float64))
+        total_sum_sq += tail_pow * (n_ch * rem)
+        if tail_pow >= gate_pow:
+            gated_sum_sq += tail_pow * (n_ch * rem)
+            gated_count += n_ch * rem
+
+    if gated_count > 0:
+        return float(np.sqrt(gated_sum_sq / gated_count))
+    if total_count > 0:
+        return float(np.sqrt(total_sum_sq / total_count))
+    return 0.0
+
+
+def apply_transparent_limiter(
+    audio: Any,
+    ceiling: float = 0.95,
+    knee: float = 0.85,
+) -> Any:
+    """Leave samples below `knee` 100% linear while smoothly limiting peaks below `ceiling`."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak <= ceiling:
+        return arr
+
+    k = min(float(knee), float(ceiling) - 1e-4)
+    headroom = max(1e-6, float(ceiling) - k)
+    out = arr.copy()
+    abs_arr = np.abs(out)
+    over = abs_arr > k
+    if np.any(over):
+        compressed = k + headroom * np.tanh((abs_arr[over] - k) / headroom)
+        out[over] = np.sign(out[over]) * compressed
+    return out.astype(np.float32, copy=False)
+
+
+def _stft_channel_np(x: Any, n_fft: int, hop: int, win: Any) -> Any:
+    import numpy as np  # type: ignore[import-not-found]
+
+    n = int(x.shape[0])
+    pad = n_fft // 2
+    t_frames = 1 + n // hop
+    total_len = (t_frames - 1) * hop + n_fft
+    pad_right = max(0, total_len - (n + pad))
+    padded = np.pad(x, (pad, pad_right), mode="reflect" if n > 1 else "constant")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop][:t_frames]
+    return np.fft.rfft(frames * win, axis=-1)
+
+
+def _istft_channel_np(
+    spec: Any, n_samples: int, n_fft: int, hop: int, win: Any, win_sq: Any
+) -> Any:
+    import numpy as np  # type: ignore[import-not-found]
+
+    t_frames = int(spec.shape[0])
+    pad = n_fft // 2
+    out_len = (t_frames - 1) * hop + n_fft
+    frames_out = np.fft.irfft(spec, n=n_fft, axis=-1).astype(np.float32) * win
+    ola = np.zeros(out_len, dtype=np.float32)
+    env = np.zeros(out_len, dtype=np.float32)
+    if n_fft % hop == 0:
+        n_phases = n_fft // hop
+        for p in range(n_phases):
+            sub = frames_out[p::n_phases]
+            k = int(sub.shape[0])
+            if k == 0:
+                continue
+            start = p * hop
+            end = start + k * n_fft
+            ola_view = ola[start:end].reshape(k, n_fft)
+            ola_view += sub
+            env_view = env[start:end].reshape(k, n_fft)
+            env_view += win_sq
+    else:
+        for t in range(t_frames):
+            pos = t * hop
+            ola[pos : pos + n_fft] += frames_out[t]
+            env[pos : pos + n_fft] += win_sq
+    seg_ola = ola[pad : pad + n_samples]
+    seg_env = env[pad : pad + n_samples]
+    return np.where(seg_env > 1e-8, seg_ola / np.maximum(seg_env, 1e-8), 0.0).astype(
+        np.float32, copy=False
+    )
+
+
+def apply_music_cross_inhibit_mix(
+    speech: Any,
+    effects: Any,
+    music: Any | None,
+    sfx_gain: float = 1.0,
+    inhibit: float = 1.5,
+) -> Any:
+    """Suppress music-correlated bleed inside `effects` using `music` stem power before mixing."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    sp = np.asarray(speech, dtype=np.float32)
+    gain = max(0.0, min(1.5, float(sfx_gain)))
+    if gain <= 0.0:
+        return sp.astype(np.float32, copy=False)
+
+    fx = np.asarray(effects, dtype=np.float32)
+    if music is None or inhibit <= 0.0 or sp.shape[-1] < 64:
+        return (sp + fx * gain).astype(np.float32, copy=False)
+
+    mu = np.asarray(music, dtype=np.float32)
+    was_1d = sp.ndim == 1
+    sp_2d = sp[None, :] if was_1d else sp
+    fx_2d = fx[None, :] if fx.ndim == 1 else fx
+    mu_2d = mu[None, :] if mu.ndim == 1 else mu
+
+    n_ch, n_samples = sp_2d.shape
+    n_fft = 2048
+    hop = 512
+
+    if n_samples >= n_fft:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                dev = torch.device("cuda")
+                with torch.inference_mode():
+                    win_t = torch.hann_window(n_fft, periodic=True, device=dev, dtype=torch.float32)
+                    fx_idx = [min(ch, fx_2d.shape[0] - 1) for ch in range(n_ch)]
+                    mu_idx = [min(ch, mu_2d.shape[0] - 1) for ch in range(n_ch)]
+                    fx_t = torch.as_tensor(np.ascontiguousarray(fx_2d[fx_idx]), device=dev, dtype=torch.float32)
+                    mu_t = torch.as_tensor(np.ascontiguousarray(mu_2d[mu_idx]), device=dev, dtype=torch.float32)
+                    e_spec = torch.stft(fx_t, n_fft, hop_length=hop, window=win_t, return_complex=True)
+                    m_spec = torch.stft(mu_t, n_fft, hop_length=hop, window=win_t, return_complex=True)
+                    e_pow = e_spec.real * e_spec.real + e_spec.imag * e_spec.imag
+                    m_pow = m_spec.real * m_spec.real + m_spec.imag * m_spec.imag
+                    mask = e_pow / (e_pow + float(inhibit) * m_pow + 1e-8)
+                    cleaned_fx_t = torch.istft(e_spec * mask, n_fft, hop_length=hop, window=win_t, length=n_samples)
+                    sp_t = torch.as_tensor(np.ascontiguousarray(sp_2d), device=dev, dtype=torch.float32)
+                    mixed_np = (sp_t + cleaned_fx_t * gain).detach().cpu().numpy().astype(np.float32, copy=False)
+                    return mixed_np[0] if was_1d else mixed_np
+        except Exception:
+            pass
+
+    win = (0.5 - 0.5 * np.cos((2.0 * np.pi * np.arange(n_fft)) / n_fft)).astype(np.float32)
+    win_sq = win * win
+
+    cleaned_fx = np.empty_like(fx_2d, dtype=np.float32)
+    for ch in range(n_ch):
+        fx_ch = fx_2d[min(ch, fx_2d.shape[0] - 1)]
+        mu_ch = mu_2d[min(ch, mu_2d.shape[0] - 1)]
+        e_spec = _stft_channel_np(fx_ch, n_fft, hop, win)
+        m_spec = _stft_channel_np(mu_ch, n_fft, hop, win)
+        e_pow = e_spec.real * e_spec.real + e_spec.imag * e_spec.imag
+        m_pow = m_spec.real * m_spec.real + m_spec.imag * m_spec.imag
+        mask = e_pow / (e_pow + float(inhibit) * m_pow + 1e-8)
+        cleaned_fx[ch] = _istft_channel_np(e_spec * mask, n_samples, n_fft, hop, win, win_sq)
+
+    mixed = sp_2d + cleaned_fx * gain
+    return (mixed[0] if was_1d else mixed).astype(np.float32, copy=False)
+
+
+def apply_mid_side_music_clean(
+    stereo: Any,
+    sample_rate: int = 44100,
+    hp_hz: float = 80.0,
+    side_atten: float = 0.45,
+) -> Any:
+    """Apply 80 Hz sub-bass high-pass + >160 Hz Side attenuation when Mid dominates (> 6 dB)."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    arr = np.asarray(stereo, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] != 2 or arr.shape[1] < 64:
+        return arr.astype(np.float32, copy=False)
+
+    n_samples = int(arr.shape[1])
+    n_fft = 2048
+    hop = 512
+
+    if n_samples >= n_fft:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                dev = torch.device("cuda")
+                with torch.inference_mode():
+                    win_t = torch.hann_window(n_fft, periodic=True, device=dev, dtype=torch.float32)
+                    lr = torch.as_tensor(np.ascontiguousarray(arr), device=dev, dtype=torch.float32)
+                    mid = 0.5 * (lr[0] + lr[1])
+                    side = 0.5 * (lr[0] - lr[1])
+                    ms_spec = torch.stft(
+                        torch.stack([mid, side], dim=0), n_fft, hop_length=hop, window=win_t, return_complex=True
+                    )
+                    m_spec, s_spec = ms_spec[0], ms_spec[1]
+                    freqs = torch.fft.rfftfreq(n_fft, d=1.0 / max(8000, int(sample_rate)), device=dev)
+                    hp_mask = torch.zeros_like(freqs, dtype=torch.float32)
+                    if hp_hz > 0:
+                        hp_mask[1:] = 1.0 / torch.sqrt(1.0 + (float(hp_hz) / freqs[1:]) ** 4)
+                    else:
+                        hp_mask[:] = 1.0
+                    m_pow = m_spec.real * m_spec.real + m_spec.imag * m_spec.imag
+                    s_pow = s_spec.real * s_spec.real + s_spec.imag * s_spec.imag
+                    hf_mask = (freqs >= 160.0)[:, None]
+                    mid_dom = torch.where(
+                        hf_mask & (m_pow > 4.0 * s_pow),
+                        1.0 - float(side_atten),
+                        1.0,
+                    )
+                    cleaned_ms = torch.stack(
+                        [m_spec * hp_mask[:, None], s_spec * (hp_mask[:, None] * mid_dom)], dim=0
+                    )
+                    y_ms = torch.istft(cleaned_ms, n_fft, hop_length=hop, window=win_t, length=n_samples)
+                    out_t = torch.stack([y_ms[0] + y_ms[1], y_ms[0] - y_ms[1]], dim=0)
+                    return out_t.detach().cpu().numpy().astype(np.float32, copy=False)
+        except Exception:
+            pass
+
+    win = (0.5 - 0.5 * np.cos((2.0 * np.pi * np.arange(n_fft)) / n_fft)).astype(np.float32)
+    win_sq = win * win
+
+    mid = 0.5 * (arr[0] + arr[1])
+    side = 0.5 * (arr[0] - arr[1])
+    m_spec = _stft_channel_np(mid, n_fft, hop, win)
+    s_spec = _stft_channel_np(side, n_fft, hop, win)
+
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / max(8000, int(sample_rate)))
+    hp_mask = np.zeros_like(freqs, dtype=np.float32)
+    if hp_hz > 0:
+        hp_mask[1:] = 1.0 / np.sqrt(1.0 + (float(hp_hz) / freqs[1:]) ** 4)
+    else:
+        hp_mask[:] = 1.0
+
+    m_pow = m_spec.real * m_spec.real + m_spec.imag * m_spec.imag
+    s_pow = s_spec.real * s_spec.real + s_spec.imag * s_spec.imag
+    hf_mask = (freqs >= 160.0)[None, :]
+    mid_dom = np.where(hf_mask & (m_pow > 4.0 * s_pow), 1.0 - float(side_atten), 1.0).astype(
+        np.float32
+    )
+
+    m_clean = _istft_channel_np(m_spec * hp_mask[None, :], n_samples, n_fft, hop, win, win_sq)
+    s_clean = _istft_channel_np(
+        s_spec * (hp_mask[None, :] * mid_dom), n_samples, n_fft, hop, win, win_sq
+    )
+    out = np.empty((2, n_samples), dtype=np.float32)
+    out[0] = m_clean + s_clean
+    out[1] = m_clean - s_clean
+    return out
+
+
+def _is_mono_like_ch_first(arr: Any, atol: float = 0.015) -> bool:
+    import numpy as np  # type: ignore[import-not-found]
+
+    if arr.ndim == 1 or arr.shape[0] <= 1:
+        return True
+    if arr.shape[1] > 32 and not np.allclose(arr[0, ::16], arr[1, ::16], atol=atol):
+        return False
+    return bool(np.allclose(arr[0], arr[1], atol=atol))
+
+
+def resolve_output_aac_profile(
+    stereo_ch_first: Any, *, preset: str, quality: str = "balanced"
+) -> tuple[str, bool]:
+    """Select compact AAC bitrate & channel layout (cut cloud download size without quality loss)."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    q = (quality or "balanced").strip().lower()
+    if preset == "speech_only":
+        if q in {"high", "studio"}:
+            return ("160k", False)
+        arr = np.asarray(stereo_ch_first, dtype=np.float32)
+        return ("96k", True) if _is_mono_like_ch_first(arr) else ("112k", False)
+    if q in {"high", "studio"}:
+        return ("192k", False)
+    return ("128k", False)
+
+
 def _normalize_and_encode_m4a(
-    stereo_ch_first: Any, sample_rate: int, dst_m4a: Path, loudnorm: bool
+    stereo_ch_first: Any,
+    sample_rate: int,
+    dst_m4a: Path,
+    loudnorm: bool,
+    *,
+    bitrate: str = "192k",
+    mono: bool = False,
 ) -> None:
-    """Single-pass in-memory RMS loudness targeting (-18 dBFS) + soft peak limit + AAC pipe."""
+    """Single-pass speech-gated RMS loudness targeting (-18 dBFS) + transparent limiter + AAC pipe."""
     import numpy as np  # type: ignore[import-not-found]
 
     audio = stereo_ch_first.astype(np.float32, copy=True)
     if loudnorm and audio.size > 0:
-        rms = float(np.sqrt(np.mean(np.square(audio))))
+        rms = compute_speech_gated_rms(audio, sample_rate=sample_rate, gate_db=-45.0)
         if rms > 1e-6:
             mean_db = 20.0 * float(np.log10(rms))
             if mean_db > -70.0:
                 gain_db = max(-6.0, min(12.0, -18.0 - mean_db))
                 audio *= float(10.0 ** (gain_db / 20.0))
 
-    peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
-    if peak > 0.95:
-        audio = np.tanh(audio * (0.95 / peak)) * 0.95
+    audio = apply_transparent_limiter(audio, ceiling=0.95, knee=0.85)
 
-    interleaved = np.clip(audio.T, -1.0, 1.0).astype(np.float32, copy=False)
+    if mono and audio.ndim == 2 and audio.shape[0] >= 2:
+        mono_arr = 0.5 * (audio[0] + audio[1])
+        interleaved = np.clip(mono_arr, -1.0, 1.0).astype(np.float32, copy=False)
+        ac_str = "1"
+    elif audio.ndim == 1:
+        interleaved = np.clip(audio, -1.0, 1.0).astype(np.float32, copy=False)
+        ac_str = "1"
+    else:
+        interleaved = np.ascontiguousarray(
+            np.clip(audio[:2].T, -1.0, 1.0), dtype=np.float32
+        )
+        ac_str = "2"
+    interleaved = np.ascontiguousarray(interleaved, dtype=np.float32)
     dst_m4a.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         [
@@ -247,28 +629,58 @@ def _normalize_and_encode_m4a(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "0",
             "-f",
             "f32le",
             "-ar",
             str(sample_rate),
             "-ac",
-            "2",
+            ac_str,
             "-i",
             "pipe:0",
             "-c:a",
             "aac",
             "-b:a",
-            "192k",
+            bitrate,
             "-movflags",
             "+faststart",
             str(dst_m4a),
         ],
-        input=interleaved.tobytes(),
+        input=memoryview(interleaved),
         capture_output=True,
     )
     if proc.returncode != 0 or not dst_m4a.is_file():
         stderr = proc.stderr.decode("utf-8", errors="replace")[-400:]
         raise RuntimeError(f"ffmpeg AAC encode failed: {stderr}")
+
+
+def _transcode_m4a_to_opus(src_m4a: Path, dst_opus: Path) -> Path:
+    """Transcode clean .m4a output to compact 96 kbps Ogg/Opus for fast mobile transfer."""
+    dst_opus.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_m4a),
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-vbr",
+            "on",
+            str(dst_opus),
+        ],
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not dst_opus.is_file():
+        stderr = proc.stderr.decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError(f"ffmpeg Opus encode failed: {stderr}")
+    return dst_opus
 
 
 def _separate_with_dbs_tiger(
@@ -279,6 +691,7 @@ def _separate_with_dbs_tiger(
     sfx_gain: float,
     loudnorm: bool,
     vad_gate: bool = True,
+    smart_bypass: bool = True,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
     import numpy as np  # type: ignore[import-not-found]
@@ -286,22 +699,42 @@ def _separate_with_dbs_tiger(
     if on_progress:
         on_progress(22.0, "Decoding audio on GPU node...")
     audio_np, sr = _decode_audio_f32le(input_path, sample_rate=44100)
+    mix_ch_first = audio_np.T.astype(np.float32, copy=False)
+
+    slice_scan = None
+    use_slicing = False
+    work_ch_first = mix_ch_first
+    if smart_bypass and scan_music_slices is not None and stitch_sliced_separation is not None:
+        slice_scan = scan_music_slices(mix_ch_first, sr, preset=preset)
+        if slice_scan.total_sec >= 2.0 and len(slice_scan.separate_spans) == 0:
+            if on_progress:
+                on_progress(89.0, "Pure speech detected; encoding lossless track...")
+            stitched = stitch_sliced_separation(mix_ch_first, [], slice_scan, mute_db=-52.0)
+            bitrate, is_mono = resolve_output_aac_profile(
+                stitched, preset=preset, quality="balanced"
+            )
+            _normalize_and_encode_m4a(
+                stitched, sr, output_path, loudnorm=loudnorm, bitrate=bitrate, mono=is_mono
+            )
+            return f"{DBS_TIGER_MODEL_ID}:mad_bypass", _get_gpu_name()
+        if slice_scan.total_sec >= 2.0 and slice_scan.music_bearing_sec < slice_scan.total_sec * 0.88:
+            work_ch_first = np.concatenate(
+                [mix_ch_first[:, s:e] for s, e in slice_scan.separate_spans], axis=1
+            ).astype(np.float32, copy=False)
+            use_slicing = True
 
     if on_progress:
         on_progress(28.0, "Loading warm DBS-TIGER-DnR model...")
     model, device, torch = _load_dbs_tiger_model()
     gpu_name = _get_gpu_name()
 
-    is_mono_like = audio_np.shape[1] == 1 or bool(
-        np.allclose(audio_np[:, 0], audio_np[:, 1], atol=0.015)
-    )
+    is_mono_like = _is_mono_like_ch_first(work_ch_first)
     run_channels = 1 if is_mono_like else 2
-    audio_work = audio_np[:, :1] if is_mono_like else audio_np
+    audio_work_ch = work_ch_first[:1] if is_mono_like else work_ch_first[:2]
 
-    mix = torch.from_numpy(audio_work.T.copy()).to(device)  # [C, T]
-    length_init = mix.shape[-1]
+    length_init = int(audio_work_ch.shape[-1])
     chunk_size = int(6.0 * sr)
-    hop = int(3.5 * sr)
+    hop = int(4.2 * sr)
     fade_size = chunk_size // 10
 
     win_base = torch.ones(chunk_size, dtype=torch.float32, device=device)
@@ -320,17 +753,18 @@ def _separate_with_dbs_tiger(
 
     if device.type == "cuda":
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        batch_size = 16 if vram_gb >= 20.0 else 8
+        batch_size = 24 if vram_gb >= 20.0 else 16
     else:
         batch_size = 2
 
-    items: list[tuple[int, int, int, Any]] = []
+    # CPU-side silence filtering avoids per-chunk GPU->CPU synchronization stalls
+    active_specs: list[tuple[int, int, int]] = []
     for ch in range(run_channels):
         for start in starts:
             end = min(length_init, start + chunk_size)
             valid = end - start
-            piece = mix[ch, start:end]
-            rms_sq = float(torch.mean(piece * piece)) if valid > 0 else 0.0
+            seg_cpu = audio_work_ch[ch, start:end]
+            rms_sq = float(np.mean(seg_cpu * seg_cpu)) if valid > 0 else 0.0
             if rms_sq < 1e-8:
                 if ch == 0:
                     first = start == 0
@@ -342,27 +776,48 @@ def _separate_with_dbs_tiger(
                         win[-fade_size:] = 1.0
                     counter[start : start + valid] += win[:valid]
                 continue
-            if valid < chunk_size:
-                piece = torch.nn.functional.pad(piece, (0, chunk_size - valid))
-            items.append((ch, start, valid, piece))
+            active_specs.append((ch, start, valid))
 
+    mix = torch.from_numpy(np.ascontiguousarray(audio_work_ch)).to(device)  # [C, T]
     amp_dtype = _cuda_amp_dtype(torch)
-    total_items = max(1, len(items))
+    total_items = max(1, len(active_specs))
     if on_progress:
         on_progress(32.0, "Separating music on Colab GPU...")
 
+    oom_exc = getattr(torch.cuda, "OutOfMemoryError", RuntimeError)
+    idx = 0
+    cur_batch = max(1, batch_size)
     with (
         torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")),
         torch.inference_mode(),
     ):
-        for i in range(0, len(items), batch_size):
-            batch = items[i : i + batch_size]
-            arr = torch.stack([it[3] for it in batch], dim=0).unsqueeze(1)
-            out = model(arr)
+        while idx < len(active_specs):
+            batch = active_specs[idx : idx + cur_batch]
+            pieces = []
+            for ch, start, valid in batch:
+                piece = mix[ch, start : start + valid]
+                if valid < chunk_size:
+                    piece = torch.nn.functional.pad(piece, (0, chunk_size - valid))
+                pieces.append(piece)
+            arr_t = torch.stack(pieces, dim=0).unsqueeze(1)
+            try:
+                out = model(arr_t)
+            except oom_exc as exc:
+                is_oom = "out of memory" in str(exc).lower() or (
+                    hasattr(torch.cuda, "OutOfMemoryError")
+                    and isinstance(exc, torch.cuda.OutOfMemoryError)
+                )
+                if is_oom and cur_batch > 1:
+                    del arr_t, pieces
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    cur_batch = max(1, cur_batch // 2)
+                    continue
+                raise
             if isinstance(out, (tuple, list)):
                 out = out[0]
             out = out.float()
-            for b_idx, (ch, start, valid, _) in enumerate(batch):
+            for b_idx, (ch, start, valid) in enumerate(batch):
                 first = start == 0
                 last = start + valid >= length_init
                 win = win_base.clone() if (first or last) else win_base
@@ -376,31 +831,54 @@ def _separate_with_dbs_tiger(
                 )
                 if ch == 0:
                     counter[start : start + valid] += w_seg
+            idx += len(batch)
             if on_progress:
-                done = min(total_items, i + len(batch))
+                done = min(total_items, idx)
                 on_progress(32.0 + (done / total_items) * 53.0, "Separating music on Colab GPU...")
 
     result /= torch.clamp(counter, min=1e-8).view(1, 1, -1)
     result_np = result.cpu().numpy()
-    del mix, result, counter, items
+    del mix, result, counter, active_specs
     if device.type == "cuda":
-        torch.cuda.empty_cache()
+        total_vram = torch.cuda.get_device_properties(0).total_memory
+        if torch.cuda.memory_reserved(0) > 0.85 * total_vram:
+            torch.cuda.empty_cache()
 
+    music_stem = result_np[0]
     speech_stem = result_np[2]
     sfx_stem = result_np[1]
     if run_channels == 1:
+        music_stem = np.repeat(music_stem, 2, axis=0)
         speech_stem = np.repeat(speech_stem, 2, axis=0)
         sfx_stem = np.repeat(sfx_stem, 2, axis=0)
 
     if preset == "speech_only":
-        mixed = apply_silero_vad_gate(speech_stem, sr) if vad_gate else speech_stem
+        cleaned = apply_mid_side_music_clean(speech_stem, sr)
+        mixed = apply_silero_vad_gate(cleaned, sr, floor_db=-52.0) if vad_gate else cleaned
     else:
-        gain = max(0.0, min(1.5, float(sfx_gain)))
-        mixed = speech_stem + sfx_stem * gain
+        mixed = apply_music_cross_inhibit_mix(
+            speech_stem, sfx_stem, music_stem, sfx_gain=sfx_gain, inhibit=1.5
+        )
+
+    if use_slicing and slice_scan is not None and stitch_sliced_separation is not None:
+        slices_out: list[Any] = []
+        cursor = 0
+        for s, e in slice_scan.separate_spans:
+            seg_len = e - s
+            end_cur = min(int(mixed.shape[1]), cursor + seg_len)
+            seg = mixed[:, cursor:end_cur]
+            if seg.shape[1] < seg_len:
+                seg = np.pad(seg, ((0, 0), (0, seg_len - seg.shape[1])))
+            slices_out.append(seg)
+            cursor += seg_len
+        mixed = stitch_sliced_separation(mix_ch_first, slices_out, slice_scan, mute_db=-52.0)
 
     if on_progress:
         on_progress(87.0, "Encoding clean AAC audio...")
-    _normalize_and_encode_m4a(mixed, sr, output_path, loudnorm=loudnorm)
+    bitrate, is_mono = resolve_output_aac_profile(mixed, preset=preset, quality="balanced")
+    _normalize_and_encode_m4a(
+        mixed, sr, output_path, loudnorm=loudnorm, bitrate=bitrate, mono=is_mono
+    )
     return DBS_TIGER_MODEL_ID, gpu_name
 
 
@@ -493,13 +971,16 @@ def compute_vad_gain_curve(
 
 
 def apply_silero_vad_gate(
-    stereo_ch_first: Any, sample_rate: int, floor_db: float = -42.0
+    stereo_ch_first: Any, sample_rate: int, floor_db: float = -52.0
 ) -> Any:
     """Apply Silero VAD v5 post-separation speech gate on stereo [2, T] audio."""
     import numpy as np  # type: ignore[import-not-found]
 
     if stereo_ch_first.size == 0 or sample_rate <= 0:
         return stereo_ch_first
+
+    if float(np.max(np.abs(stereo_ch_first))) < 0.0018:
+        return stereo_ch_first * float(10.0 ** (floor_db / 20.0))
 
     try:
         import torch  # type: ignore[import-not-found]
@@ -511,7 +992,17 @@ def apply_silero_vad_gate(
     with _VAD_LOCK:
         vad_model = _MODEL_STATE.get("silero_vad")
         if vad_model is None:
-            vad_model = load_silero_vad(onnx=True)
+            try:
+                vad_model = load_silero_vad(onnx=True)
+            except Exception as exc:
+                logger.warning(
+                    "Silero VAD ONNX unavailable (%s); falling back to PyTorch JIT VAD.", exc
+                )
+                try:
+                    vad_model = load_silero_vad(onnx=False)
+                except Exception as jit_exc:
+                    logger.warning("Silero VAD unavailable (%s); skipping VAD gate.", jit_exc)
+                    return stereo_ch_first
             _MODEL_STATE["silero_vad"] = vad_model
 
     mono = np.mean(stereo_ch_first, axis=0).astype(np.float32, copy=False)
@@ -529,15 +1020,20 @@ def apply_silero_vad_gate(
         ends = np.minimum(num_samples, np.maximum(starts + 1, ((idx + 1.0) * ratio).astype(np.int64)))
         mono_16k = ((cs[ends] - cs[starts]) / (ends - starts)).astype(np.float32)
 
-    vad_model.reset_states()
-    probs: list[float] = []
-    for start in range(0, mono_16k.shape[0], 512):
-        piece = mono_16k[start : start + 512]
-        if piece.shape[0] < 512:
-            piece = np.pad(piece, (0, 512 - piece.shape[0]))
-        with torch.no_grad():
-            p = float(vad_model(torch.from_numpy(piece), 16000).item())
-        probs.append(p)
+    if run_silero_vad_batched is not None:
+        probs = run_silero_vad_batched(mono_16k, vad_model)
+    else:
+        vad_model.reset_states()
+        n_16k = int(mono_16k.shape[0])
+        rem = n_16k % 512
+        if rem != 0:
+            mono_16k = np.pad(mono_16k, (0, 512 - rem))
+        mono_t = torch.from_numpy(np.ascontiguousarray(mono_16k)).view(-1, 512)
+        probs = []
+        with torch.inference_mode():
+            for frame in mono_t:
+                p = float(vad_model(frame, 16000).item())
+                probs.append(p)
 
     envelope = compute_vad_gain_curve(
         probs, num_samples=num_samples, sample_rate=sample_rate, floor_db=floor_db
@@ -545,7 +1041,14 @@ def apply_silero_vad_gate(
     return stereo_ch_first * envelope[None, :]
 
 
-def _load_roformer_separator(out_dir: Path) -> Any:
+def _load_roformer_separator(
+    out_dir: Path,
+    model_filename: str = ROFORMER_MODEL_NAME,
+    state_key: str = "roformer_sep",
+    *,
+    overlap: float | int = 2,
+    batch_size: int | None = None,
+) -> Any:
     import logging as py_logging
     import torch  # type: ignore[import-not-found]
     from audio_separator.separator import Separator  # type: ignore[import-not-found]
@@ -553,39 +1056,103 @@ def _load_roformer_separator(out_dir: Path) -> Any:
     _configure_cuda_fast_math(torch)
     as_dir = CACHE_ROOT / "models" / "audio_separator"
     as_dir.mkdir(parents=True, exist_ok=True)
+    use_cuda = torch.cuda.is_available()
+    if batch_size is not None and batch_size > 0:
+        roformer_batch = int(batch_size)
+    elif use_cuda:
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        roformer_batch = 12 if vram_gb >= 20.0 else 8
+    else:
+        roformer_batch = 2
+
+    int_overlap = max(2, int(round(float(overlap))))
+    want_compile = use_cuda and os.environ.get("YTCLEAN_ENABLE_TORCH_COMPILE", "0") == "1"
+
     with _ROFORMER_LOCK:
-        sep = _MODEL_STATE.get("roformer_sep")
+        sep = _MODEL_STATE.get(state_key)
         if sep is None:
+            try:
+                sig_params = set(inspect.signature(Separator.__init__).parameters)
+            except (TypeError, ValueError):
+                sig_params = set()
+
+            use_native_fp16 = use_cuda and ("use_native_fp16" in sig_params)
             sep_kwargs: dict[str, Any] = {
                 "log_level": py_logging.WARNING,
                 "model_file_dir": str(as_dir),
                 "output_dir": str(out_dir),
                 "output_format": "WAV",
+                "output_single_stem": "Vocals",
                 "normalization_threshold": 0.95,
                 "sample_rate": 44100,
-                "use_autocast": torch.cuda.is_available(),
+                "use_autocast": bool(use_cuda and not use_native_fp16),
+                "use_soundfile": True,
+                "use_native_fp16": use_native_fp16,
+                "use_torch_compile": want_compile,
                 "mdxc_params": {
-                    "batch_size": 4,
-                    "overlap": 2,
+                    "batch_size": roformer_batch,
+                    "overlap": int_overlap,
                     "segment_size": 256,
                     "override_model_segment_size": False,
                 },
             }
-            try:
+            if sig_params:
+                sep_kwargs = {k: v for k, v in sep_kwargs.items() if k in sig_params}
+
+            for optional_key in (
+                "use_torch_compile",
+                "use_native_fp16",
+                "use_soundfile",
+                "output_single_stem",
+                "mdxc_params",
+            ):
+                try:
+                    sep = Separator(**sep_kwargs)
+                    break
+                except (TypeError, ValueError):
+                    sep_kwargs.pop(optional_key, None)
+            else:
                 sep = Separator(**sep_kwargs)
-            except TypeError:
-                sep_kwargs.pop("mdxc_params", None)
-                sep = Separator(**sep_kwargs)
-            sep.load_model(model_filename=ROFORMER_MODEL_NAME)
-            _MODEL_STATE["roformer_sep"] = sep
+            sep.load_model(model_filename=model_filename)
+            _MODEL_STATE[state_key] = sep
             _MODEL_STATE["gpu_name"] = (
-                torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+                torch.cuda.get_device_name(0) if use_cuda else "CPU"
             )
         else:
             sep.output_dir = str(out_dir)
             if getattr(sep, "model_instance", None) is not None:
                 sep.model_instance.output_dir = str(out_dir)
+                if hasattr(sep.model_instance, "overlap"):
+                    sep.model_instance.overlap = int_overlap
         return sep
+
+
+def _read_vocals_stereo(files: list[str], tmp_dir: Path, decoded_wav: Path) -> tuple[Any, int]:
+    import numpy as np  # type: ignore[import-not-found]
+    import soundfile as sf  # type: ignore[import-not-found]
+
+    vocals_file: Path | None = None
+    for f in files:
+        p = Path(f) if Path(f).is_absolute() else tmp_dir / f
+        if p.is_file() and ("(vocals)" in p.name.lower() or "_vocals_" in p.name.lower()):
+            vocals_file = p
+            break
+    if vocals_file is None:
+        for f in files:
+            p = Path(f) if Path(f).is_absolute() else tmp_dir / f
+            if p.is_file() and p != decoded_wav:
+                vocals_file = p
+                break
+    if vocals_file is None:
+        raise RuntimeError(f"audio-separator produced no vocals file: {files}")
+
+    vocals_data, out_sr = sf.read(vocals_file, dtype="float32", always_2d=True)
+    stereo_ch_first = vocals_data.T.astype(np.float32, copy=False)
+    if stereo_ch_first.shape[0] == 1:
+        stereo_ch_first = np.repeat(stereo_ch_first, 2, axis=0)
+    elif stereo_ch_first.shape[0] > 2:
+        stereo_ch_first = stereo_ch_first[:2]
+    return stereo_ch_first, int(out_sr)
 
 
 def _start_progress_ticker(
@@ -622,6 +1189,8 @@ def _separate_with_roformer(
     output_path: Path,
     loudnorm: bool,
     vad_gate: bool = True,
+    quality: str = "balanced",
+    smart_bypass: bool = True,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
     import numpy as np  # type: ignore[import-not-found]
@@ -629,11 +1198,76 @@ def _separate_with_roformer(
 
     if on_progress:
         on_progress(24.0, "Loading Mel-Band RoFormer on Colab GPU...")
-    tmp_dir = Path(tempfile.mkdtemp(prefix="ytclean_rof_", dir=str(output_path.parent)))
+    shm_root = Path("/dev/shm")
+    tmp_parent = output_path.parent
+    try:
+        if shm_root.is_dir() and shutil.disk_usage(shm_root).free >= 1024**3:
+            tmp_parent = shm_root
+    except OSError:
+        tmp_parent = output_path.parent
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ytclean_rof_", dir=str(tmp_parent)))
     try:
         decoded_wav = tmp_dir / "input.wav"
         audio_np, sr = _decode_audio_f32le(input_path, sample_rate=44100)
-        sf.write(decoded_wav, audio_np, sr, format="WAV", subtype="FLOAT")
+        mix_ch_first = audio_np.T.astype(np.float32, copy=False)
+        gpu_name = _get_gpu_name()
+
+        plan = (
+            resolve_cloud_preset_plan("speech_only", quality, smart_bypass=smart_bypass)
+            if resolve_cloud_preset_plan is not None
+            else None
+        )
+        plan_batch = int(plan.batch_size) if plan is not None else 8
+        plan_overlap = (
+            float(plan.overlap)
+            if plan is not None
+            else (1.35 if quality == "fast" else 3.0 if quality == "high" else 2.0)
+        )
+
+        slice_scan = None
+        use_slicing = False
+        gpu_mix = mix_ch_first
+        if smart_bypass and scan_music_slices is not None and stitch_sliced_separation is not None:
+            slice_scan = scan_music_slices(mix_ch_first, sr, preset="speech_only")
+            if slice_scan.total_sec >= 2.0 and len(slice_scan.separate_spans) == 0:
+                if on_progress:
+                    on_progress(89.0, "Pure speech detected; encoding lossless track...")
+                stitched = stitch_sliced_separation(mix_ch_first, [], slice_scan, mute_db=-52.0)
+                bitrate, is_mono = resolve_output_aac_profile(
+                    stitched, preset="speech_only", quality=quality
+                )
+                _normalize_and_encode_m4a(
+                    stitched, sr, output_path, loudnorm=loudnorm, bitrate=bitrate, mono=is_mono
+                )
+                return f"{ROFORMER_MODEL_NAME}:mad_bypass", gpu_name
+            if slice_scan.total_sec >= 2.0 and slice_scan.music_bearing_sec < slice_scan.total_sec * 0.88:
+                gpu_mix = np.concatenate(
+                    [mix_ch_first[:, s:e] for s, e in slice_scan.separate_spans], axis=1
+                ).astype(np.float32, copy=False)
+                use_slicing = True
+        elif smart_bypass and classify_chunk_music_activity is not None:
+            mad_act = classify_chunk_music_activity(mix_ch_first, sr, preset="speech_only")
+            if mad_act == "passthrough":
+                if on_progress:
+                    on_progress(89.0, "Pure speech detected; encoding lossless track...")
+                bitrate, is_mono = resolve_output_aac_profile(
+                    mix_ch_first, preset="speech_only", quality=quality
+                )
+                _normalize_and_encode_m4a(
+                    mix_ch_first, sr, output_path, loudnorm=loudnorm, bitrate=bitrate, mono=is_mono
+                )
+                return f"{ROFORMER_MODEL_NAME}:mad_bypass", gpu_name
+            if mad_act == "mute":
+                if on_progress:
+                    on_progress(89.0, "Pure music detected; muting intro/outro...")
+                muted = mix_ch_first * float(10.0 ** (-52.0 / 20.0))
+                bitrate, is_mono = resolve_output_aac_profile(
+                    muted, preset="speech_only", quality=quality
+                )
+                _normalize_and_encode_m4a(
+                    muted, sr, output_path, loudnorm=False, bitrate=bitrate, mono=is_mono
+                )
+                return f"{ROFORMER_MODEL_NAME}:mad_mute", gpu_name
 
         load_stop, load_th = _start_progress_ticker(
             on_progress,
@@ -642,60 +1276,121 @@ def _separate_with_roformer(
             label="Loading Mel-Band RoFormer on Colab GPU",
         )
         try:
-            sep = _load_roformer_separator(tmp_dir)
+            sep = _load_roformer_separator(
+                tmp_dir, overlap=plan_overlap, batch_size=plan_batch
+            )
         finally:
             load_stop.set()
             if load_th is not None:
                 load_th.join(timeout=0.5)
 
-        gpu_name = _get_gpu_name()
         if on_progress:
             on_progress(38.0, "Separating vocals with Mel-Band RoFormer...")
-        sep_stop, sep_th = _start_progress_ticker(
-            on_progress,
-            start_pct=38.0,
-            end_pct=79.0,
-            label="Separating vocals with Mel-Band RoFormer",
+
+        def _run_sep_model(sep_obj: Any, start_pct: float, end_pct: float, label: str) -> tuple[Any, int]:
+            mi = getattr(sep_obj, "model_instance", None)
+            if run_roformer_batched is not None and mi is not None:
+                try:
+                    voc = run_roformer_batched(
+                        mi,
+                        gpu_mix,
+                        batch_size=plan_batch,
+                        overlap=plan_overlap,
+                        on_progress=(
+                            lambda done, total: on_progress(
+                                round(start_pct + (done / max(1, total)) * (end_pct - start_pct), 1),
+                                f"{label} ({done}/{total})",
+                            )
+                        )
+                        if on_progress
+                        else None,
+                    )
+                    return voc, sr
+                except Exception as batch_exc:
+                    logger.info("In-memory batched RoFormer fallback to audio-separator (%s)", batch_exc)
+
+            if not decoded_wav.is_file():
+                sf.write(decoded_wav, gpu_mix.T, sr, format="WAV", subtype="FLOAT")
+            sep_stop, sep_th = _start_progress_ticker(
+                on_progress, start_pct=start_pct, end_pct=end_pct, label=label
+            )
+            try:
+                ctx = sdpa_inference_context() if sdpa_inference_context is not None else None
+                if ctx is not None:
+                    with ctx:
+                        files = sep_obj.separate(str(decoded_wav))
+                else:
+                    files = sep_obj.separate(str(decoded_wav))
+            finally:
+                sep_stop.set()
+                if sep_th is not None:
+                    sep_th.join(timeout=0.5)
+            return _read_vocals_stereo(files, tmp_dir, decoded_wav)
+
+        gpu_vocals, out_sr = _run_sep_model(
+            sep, 38.0, 76.0, "Separating vocals with Mel-Band RoFormer"
         )
-        try:
-            files = sep.separate(str(decoded_wav))
-        finally:
-            sep_stop.set()
-            if sep_th is not None:
-                sep_th.join(timeout=0.5)
-        vocals_file: Path | None = None
-        for f in files:
-            p = Path(f) if Path(f).is_absolute() else tmp_dir / f
-            if p.is_file() and ("(vocals)" in p.name.lower() or "_vocals_" in p.name.lower()):
-                vocals_file = p
-                break
-        if vocals_file is None:
-            for f in files:
-                p = Path(f) if Path(f).is_absolute() else tmp_dir / f
-                if p.is_file() and p != decoded_wav:
-                    vocals_file = p
-                    break
-        if vocals_file is None:
-            raise RuntimeError(f"audio-separator produced no vocals file: {files}")
+        used_model = ROFORMER_MODEL_NAME
 
-        vocals_data, out_sr = sf.read(vocals_file, dtype="float32", always_2d=True)
-        stereo_ch_first = vocals_data.T.astype(np.float32, copy=False)
-        if stereo_ch_first.shape[0] == 1:
-            stereo_ch_first = np.repeat(stereo_ch_first, 2, axis=0)
-        elif stereo_ch_first.shape[0] > 2:
-            stereo_ch_first = stereo_ch_first[:2]
+        if quality == "studio" and fuse_dual_roformer_complex_torch is not None:
+            try:
+                if on_progress:
+                    on_progress(72.0, "Studio Ensemble: fusing BS-RoFormer...")
+                bs_sep = _load_roformer_separator(
+                    tmp_dir,
+                    model_filename=VIPERX_BS_ROFORMER_NAME,
+                    state_key="bs_roformer_sep",
+                    overlap=plan_overlap,
+                    batch_size=max(2, plan_batch // 2),
+                )
+                bs_ch_first, _ = _run_sep_model(
+                    bs_sep, 72.0, 81.0, "Studio Ensemble: fusing BS-RoFormer"
+                )
+                gpu_vocals = fuse_dual_roformer_complex_torch(gpu_mix, gpu_vocals, bs_ch_first)
+                used_model = f"{ROFORMER_MODEL_NAME}+{VIPERX_BS_ROFORMER_NAME}"
+            except Exception as exc:
+                logger.warning(
+                    "Studio BS-RoFormer ensemble unavailable (%s); using primary RoFormer.", exc
+                )
 
+        cleaned = (
+            apply_mid_side_music_clean_torch(gpu_mix, gpu_vocals, sample_rate=out_sr)
+            if apply_mid_side_music_clean_torch is not None
+            else apply_mid_side_music_clean(gpu_vocals, out_sr)
+        )
         if vad_gate:
             if on_progress:
                 on_progress(82.0, "Removing residual music between talks (Silero VAD)...")
-            gated = apply_silero_vad_gate(stereo_ch_first, out_sr)
+            gated = apply_silero_vad_gate(cleaned, out_sr, floor_db=-52.0)
         else:
-            gated = stereo_ch_first
+            gated = cleaned
+
+        if use_slicing and slice_scan is not None and stitch_sliced_separation is not None:
+            slices_out: list[Any] = []
+            cursor = 0
+            for s, e in slice_scan.separate_spans:
+                seg_len = e - s
+                end_cur = min(int(gated.shape[1]), cursor + seg_len)
+                seg = gated[:, cursor:end_cur]
+                if seg.shape[1] < seg_len:
+                    seg = np.pad(seg, ((0, 0), (0, seg_len - seg.shape[1])))
+                slices_out.append(seg)
+                cursor += seg_len
+            final_audio = stitch_sliced_separation(
+                mix_ch_first, slices_out, slice_scan, mute_db=-52.0
+            )
+        else:
+            final_audio = gated
 
         if on_progress:
             on_progress(89.0, "Encoding clean AAC audio...")
-        _normalize_and_encode_m4a(gated, out_sr, output_path, loudnorm=loudnorm)
-        return ROFORMER_MODEL_NAME, gpu_name
+        bitrate, is_mono = resolve_output_aac_profile(
+            final_audio, preset="speech_only", quality=quality
+        )
+        _normalize_and_encode_m4a(
+            final_audio, out_sr, output_path, loudnorm=loudnorm, bitrate=bitrate, mono=is_mono
+        )
+        return used_model, gpu_name
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -709,20 +1404,32 @@ def default_run_separation(
     loudnorm: bool,
     quality: str,
     vad_gate: bool = True,
+    smart_bypass: bool = True,
+    restore_voice: bool = False,
     on_progress: ProgressHook | None = None,
 ) -> tuple[str, str]:
-    """Run GPU separation: Mel-Band RoFormer + Silero VAD for speech_only; DBS-TIGER-DnR for speech_sfx."""
+    """Run GPU separation: Mel-Band RoFormer (+Studio ensemble) for speech_only; DBS-TIGER/Bandit for speech_sfx."""
+    if resolve_cloud_preset_plan is not None:
+        _plan = resolve_cloud_preset_plan(
+            preset, quality, restore_voice=restore_voice, smart_bypass=smart_bypass
+        )
     if preset == "speech_only":
+        has_audio_separator = True
         try:
+            import audio_separator.separator  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError:
+            has_audio_separator = False
+            logger.info("audio_separator not installed; using warm DBS-TIGER-DnR + Silero VAD.")
+        if has_audio_separator:
             return _separate_with_roformer(
                 input_path=input_path,
                 output_path=output_path,
                 loudnorm=loudnorm,
                 vad_gate=vad_gate,
+                quality=quality,
+                smart_bypass=smart_bypass,
                 on_progress=on_progress,
             )
-        except ImportError:
-            logger.info("audio_separator not installed; using warm DBS-TIGER-DnR + Silero VAD.")
     return _separate_with_dbs_tiger(
         input_path=input_path,
         output_path=output_path,
@@ -730,6 +1437,7 @@ def default_run_separation(
         sfx_gain=sfx_gain,
         loudnorm=loudnorm,
         vad_gate=vad_gate,
+        smart_bypass=smart_bypass,
         on_progress=on_progress,
     )
 
@@ -910,22 +1618,51 @@ def create_tunnel_app(
         return _stamp_cors_corp_headers(resp, req_origin, origins)
 
     def _warmup_sync() -> None:
-        # Warm Silero VAD + Mel-Band RoFormer first (default speech_only mode) without blocking DBS-TIGER
-        try:
-            from silero_vad import load_silero_vad  # type: ignore[import-not-found]
+        import concurrent.futures
 
-            with _VAD_LOCK:
-                if "silero_vad" not in _MODEL_STATE:
-                    _MODEL_STATE["silero_vad"] = load_silero_vad(onnx=True)
-        except Exception as exc:
-            logger.warning("VAD warmup skipped: %s", exc)
-        try:
-            warm_dir = CACHE_ROOT / "warmup"
-            warm_dir.mkdir(parents=True, exist_ok=True)
-            _load_roformer_separator(warm_dir)
-        except Exception as exc:
-            logger.warning("RoFormer warmup skipped; falling back to DBS-TIGER: %s", exc)
-            _load_dbs_tiger_model()
+        def _warm_vad() -> None:
+            try:
+                from silero_vad import load_silero_vad  # type: ignore[import-not-found]
+
+                with _VAD_LOCK:
+                    if "silero_vad" not in _MODEL_STATE:
+                        try:
+                            _MODEL_STATE["silero_vad"] = load_silero_vad(onnx=True)
+                        except Exception:
+                            _MODEL_STATE["silero_vad"] = load_silero_vad(onnx=False)
+            except Exception as exc:
+                logger.warning("VAD warmup skipped: %s", exc)
+
+        def _warm_roformer() -> None:
+            try:
+                warm_dir = CACHE_ROOT / "warmup"
+                warm_dir.mkdir(parents=True, exist_ok=True)
+                sep = _load_roformer_separator(warm_dir)
+                if (
+                    os.environ.get("YTCLEAN_ENABLE_TORCH_COMPILE", "0") == "1"
+                    and run_roformer_batched is not None
+                ):
+                    import numpy as np  # type: ignore[import-not-found]
+                    import torch  # type: ignore[import-not-found]
+
+                    mi = getattr(sep, "model_instance", None)
+                    if torch.cuda.is_available() and mi is not None:
+                        dummy = np.ones((2, 44100), dtype=np.float32) * 1e-4
+                        run_roformer_batched(mi, dummy, batch_size=1, overlap=2.0)
+            except Exception as exc:
+                logger.warning("RoFormer warmup skipped: %s", exc)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_vad = pool.submit(_warm_vad)
+            f_rof = pool.submit(_warm_roformer)
+            f_vad.result()
+            f_rof.result()
+
+        if os.environ.get("YTCLEAN_WARMUP_TIGER", "0").strip() == "1":
+            try:
+                _load_dbs_tiger_model()
+            except Exception as exc:
+                logger.warning("DBS-TIGER warmup skipped: %s", exc)
 
     async def _warmup_background() -> None:
         if activity_state["warmup_started"]:
@@ -991,11 +1728,16 @@ def create_tunnel_app(
                 }
                 try:
                     sig = inspect.signature(sep_runner)
-                    if "vad_gate" in sig.parameters or any(
+                    has_var_kw = any(
                         p.kind == inspect.Parameter.VAR_KEYWORD
                         for p in sig.parameters.values()
-                    ):
+                    )
+                    if "vad_gate" in sig.parameters or has_var_kw:
                         sep_kwargs["vad_gate"] = rec.vad_gate
+                    if "smart_bypass" in sig.parameters or has_var_kw:
+                        sep_kwargs["smart_bypass"] = rec.smart_bypass
+                    if "restore_voice" in sig.parameters or has_var_kw:
+                        sep_kwargs["restore_voice"] = rec.restore_voice
                 except (TypeError, ValueError):
                     pass
 
@@ -1094,7 +1836,9 @@ def create_tunnel_app(
         sfx_gain: float = Form(1.0),
         loudnorm: bool = Form(True),
         vad_gate: bool = Form(True),
-        quality: str = Form("fast"),
+        smart_bypass: bool = Form(True),
+        restore_voice: bool = Form(False),
+        quality: str = Form("balanced"),
         push_token: str | None = Form(None),
         push_origin: str | None = Form(None),
         title: str | None = Form(None),
@@ -1132,13 +1876,16 @@ def create_tunnel_app(
             raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
         norm_preset = "speech_only" if preset == "speech_only" else "speech_sfx"
-        norm_quality = "studio" if quality == "studio" else "fast"
+        q_raw = (quality or "balanced").strip().lower()
+        norm_quality = q_raw if q_raw in {"fast", "balanced", "high", "studio"} else "fast"
         rec = JobRecord(
             job_id=job_id,
             preset=norm_preset,
             sfx_gain=max(0.0, min(1.5, float(sfx_gain))),
             loudnorm=bool(loudnorm),
             vad_gate=bool(vad_gate),
+            smart_bypass=bool(smart_bypass),
+            restore_voice=bool(restore_voice),
             quality=norm_quality,
             title=(title or file.filename or "Clean audio")[:120],
             push_token=push_token.strip() if push_token else None,
@@ -1267,6 +2014,32 @@ def create_tunnel_app(
             path=str(rec.output_path),
             media_type="audio/mp4",
             filename=f"{job_id}_clean.m4a",
+            headers={
+                "X-Model-Used": rec.model_used,
+                "X-Gpu-Name": rec.gpu_name or _get_gpu_name(),
+                "X-Elapsed-Sec": str(rec.elapsed_sec),
+                "Cross-Origin-Resource-Policy": "cross-origin",
+            },
+        )
+
+    @app.get("/jobs/{job_id}/result.opus")
+    async def download_job_result_opus(job_id: str, request: Request) -> FileResponse:
+        require_session_token(request)
+        touch_activity()
+        rec = jobs.get(job_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Job not found or expired.")
+        if rec.status == "error":
+            raise HTTPException(status_code=500, detail=rec.error or "Job failed.")
+        if rec.status != "done" or not rec.output_path or not rec.output_path.is_file():
+            raise HTTPException(status_code=409, detail="Job output is not ready yet.")
+        opus_path = rec.output_path.with_suffix(".opus")
+        if not opus_path.is_file():
+            await asyncio.to_thread(_transcode_m4a_to_opus, rec.output_path, opus_path)
+        return FileResponse(
+            path=str(opus_path),
+            media_type="audio/ogg",
+            filename=f"{job_id}_clean.opus",
             headers={
                 "X-Model-Used": rec.model_used,
                 "X-Gpu-Name": rec.gpu_name or _get_gpu_name(),
