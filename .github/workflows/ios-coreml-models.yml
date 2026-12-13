@@ -57,10 +57,39 @@ jobs:
             "onnx2torch>=1.5.15" \
             "coremltools>=8.1,<9.0"
 
-      - name: Convert ONNX models to Core ML FP16 (.mlpackage)
+      - name: Probe fastest Core ML precision meeting SNR >= 35 dB on mdx-9703
+        id: probe
+        run: |
+          SELECTED=""
+          for PREC in fp16-no-bn fp16-safe fp32; do
+            echo "=== Probing precision=$PREC on mdx-9703 ==="
+            rm -rf ios-app/models-probe
+            python ios-app/scripts/convert-coreml-models.py \
+              --models mdx-9703 \
+              --precision "$PREC" \
+              --cache-dir ios-app/.cache/onnx \
+              --out-dir ios-app/models-probe
+            if python ios-app/scripts/verify-coreml-models.py \
+              --models mdx-9703 \
+              --out-dir ios-app/models-probe \
+              --min-snr-db 35.0; then
+              SELECTED="$PREC"
+              break
+            fi
+          done
+          rm -rf ios-app/models-probe
+          if [ -z "$SELECTED" ]; then
+            echo "No Core ML precision passed SNR >= 35 dB for mdx-9703"
+            exit 1
+          fi
+          echo "Selected Core ML precision: $SELECTED"
+          echo "precision=$SELECTED" >> "$GITHUB_OUTPUT"
+
+      - name: Convert ONNX models to Core ML (.mlpackage)
         run: |
           python ios-app/scripts/convert-coreml-models.py \
             --models $MODELS_LIST \
+            --precision "${{ steps.probe.outputs.precision }}" \
             --cache-dir ios-app/.cache/onnx \
             --out-dir ios-app/models-out
 

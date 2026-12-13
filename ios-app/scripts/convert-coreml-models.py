@@ -21,6 +21,7 @@ DEFAULT_DIM_T = 256
 DEFAULT_SEED = 42
 MIN_ONNX_BYTES = 1_000_000
 MIN_TORCH_PARITY_SNR_DB = 60.0
+PRECISION_MODES = ("fp16", "fp16-no-bn", "fp16-safe", "fp32")
 
 
 @dataclass(frozen=True)
@@ -163,11 +164,29 @@ def make_reference_input(spec: CoreMLModelSpec, seed: int = DEFAULT_SEED) -> np.
     return (rng.standard_normal((1, 4, spec.dim_f, spec.dim_t)) * 0.25).astype(np.float32)
 
 
+def resolve_compute_precision(ct_mod, mode: str):
+    """Map precision mode string to a coremltools compute_precision setting."""
+    if mode == "fp16":
+        return ct_mod.precision.FLOAT16
+    if mode == "fp16-no-bn":
+        return ct_mod.transform.FP16ComputePrecision(
+            op_selector=lambda op: op.op_type != "batch_norm"
+        )
+    if mode == "fp16-safe":
+        return ct_mod.transform.FP16ComputePrecision(
+            op_selector=lambda op: op.op_type not in ("batch_norm", "matmul")
+        )
+    if mode == "fp32":
+        return ct_mod.precision.FLOAT32
+    raise ValueError(f"Unsupported precision mode '{mode}'. Expected one of: {', '.join(PRECISION_MODES)}")
+
+
 def convert_single_model(
     spec: CoreMLModelSpec,
     onnx_path: Path,
     out_dir: Path,
     seed: int = DEFAULT_SEED,
+    precision: str = "fp16-safe",
 ) -> Path:
     """Convert one FP32 ONNX model to Core ML .mlpackage and save reference tensors."""
     try:
@@ -207,11 +226,15 @@ def convert_single_model(
     traced = torch.jit.trace(pt_model, x_torch)
     traced.eval()
 
-    print(f"[convert-coreml] Converting {spec.id} to Core ML FP16 (.mlpackage, iOS 18)...", flush=True)
+    print(
+        f"[convert-coreml] Converting {spec.id} to Core ML ({precision}, .mlpackage, iOS 18)...",
+        flush=True,
+    )
+    compute_precision = resolve_compute_precision(ct, precision)
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
+        compute_precision=compute_precision,
         minimum_deployment_target=ct.target.iOS18,
         inputs=[ct.TensorType(name="spec", shape=(1, 4, spec.dim_f, spec.dim_t), dtype=np.float32)],
         outputs=[ct.TensorType(name="mask_spec", dtype=np.float32)],
@@ -254,6 +277,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Output directory for .mlpackage, .ref.npz, and ios-models.manifest.json.",
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Seed for deterministic reference tensor.")
+    parser.add_argument(
+        "--precision",
+        choices=PRECISION_MODES,
+        default="fp16-safe",
+        help="Core ML compute precision strategy.",
+    )
     return parser.parse_args(argv)
 
 
@@ -269,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"Expected local ONNX file not found: {onnx_path}")
         else:
             onnx_path = download_file(spec.upstream_url, args.cache_dir / spec.onnx_filename)
-        convert_single_model(spec, onnx_path, args.out_dir, seed=args.seed)
+        convert_single_model(spec, onnx_path, args.out_dir, seed=args.seed, precision=args.precision)
 
     manifest = build_manifest_dict(specs)
     manifest_path = args.out_dir / "ios-models.manifest.json"

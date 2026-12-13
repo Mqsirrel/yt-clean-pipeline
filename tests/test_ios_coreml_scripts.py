@@ -103,3 +103,31 @@ def test_verify_runtime_guard_on_non_macos(monkeypatch):
     monkeypatch.setattr(verify_mod.platform, "system", lambda: "Linux")
     with pytest.raises(RuntimeError, match="requires macOS"):
         verify_mod.ensure_macos_coreml_runtime()
+
+
+def test_resolve_compute_precision_modes():
+    class _FakeOp:
+        def __init__(self, op_type: str):
+            self.op_type = op_type
+
+    class _FakeFP16ComputePrecision:
+        def __init__(self, op_selector):
+            self.op_selector = op_selector
+
+    class _FakeCt:
+        class precision:
+            FLOAT16 = "fp16"
+            FLOAT32 = "fp32"
+
+        class transform:
+            FP16ComputePrecision = _FakeFP16ComputePrecision
+
+    assert convert_mod.resolve_compute_precision(_FakeCt, "fp16") == "fp16"
+    assert convert_mod.resolve_compute_precision(_FakeCt, "fp32") == "fp32"
+    no_bn = convert_mod.resolve_compute_precision(_FakeCt, "fp16-no-bn")
+    assert no_bn.op_selector(_FakeOp("conv")) is True
+    assert no_bn.op_selector(_FakeOp("batch_norm")) is False
+    safe = convert_mod.resolve_compute_precision(_FakeCt, "fp16-safe")
+    assert safe.op_selector(_FakeOp("conv")) is True
+    assert safe.op_selector(_FakeOp("batch_norm")) is False
+    assert safe.op_selector(_FakeOp("matmul")) is False
