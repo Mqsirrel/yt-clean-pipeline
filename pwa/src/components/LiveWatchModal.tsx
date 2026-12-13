@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, Loader2, Radio, X } from "lucide-react";
 import { MESSAGES, type Language } from "../lib/i18n.ts";
 import { LiveCleanEngine, type LiveCleanStatus } from "../lib/liveCleanEngine.ts";
+import { resolveStudioHeroImage } from "./StudioHeroBand.tsx";
 
 interface Props {
   open: boolean;
@@ -13,6 +14,8 @@ interface Props {
   sfxGain: number;
   loudnorm: boolean;
   lang: Language;
+  resolvedTheme?: "light" | "dark";
+  snowEnabled?: boolean;
   onClose: () => void;
   onSaveCleanCopy: () => void;
 }
@@ -27,6 +30,8 @@ export function LiveWatchModal({
   sfxGain,
   loudnorm,
   lang,
+  resolvedTheme = "light",
+  snowEnabled = false,
   onClose,
   onSaveCleanCopy,
 }: Props) {
@@ -92,12 +97,15 @@ export function LiveWatchModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title || t.liveModalTitle}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
       className="fixed inset-0 z-50 flex items-end justify-center bg-[#1A1915]/55 p-0 backdrop-blur-xs sm:items-center sm:p-4"
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
+      <div className="yt-studio-card w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
           <div className="min-w-0 pe-3">
             <h3 className="font-serif-editorial truncate text-lg font-semibold text-[var(--ink-primary)]">
@@ -168,7 +176,19 @@ export function LiveWatchModal({
               className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
             />
           ) : (
-            <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4">
+            <div className="relative overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4">
+              <img
+                src={resolveStudioHeroImage(resolvedTheme, snowEnabled)}
+                alt=""
+                width={1600}
+                height={900}
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{ background: "var(--hero-scrim)" }}
+              />
               <audio
                 ref={(el) => {
                   mediaRef.current = el;
@@ -176,7 +196,7 @@ export function LiveWatchModal({
                 src={fileUrl}
                 controls
                 muted={mode === "clean"}
-                className="w-full"
+                className="relative z-10 w-full"
               />
             </div>
           )}

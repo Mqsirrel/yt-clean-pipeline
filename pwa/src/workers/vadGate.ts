@@ -12,6 +12,7 @@ export interface VadGateOptions {
   hangoverFrames?: number;
   minSilenceFrames?: number;
   floorDb?: number;
+  adaptiveFloor?: boolean;
   attackMs?: number;
   releaseMs?: number;
 }
@@ -21,7 +22,7 @@ const DEFAULT_RELEASE_THRESHOLD = 0.2;
 const DEFAULT_PRE_PAD_FRAMES = 3; // ~96 ms lookahead
 const DEFAULT_HANGOVER_FRAMES = 6; // ~192 ms hangover/breath protection
 const DEFAULT_MIN_SILENCE_FRAMES = 4; // ~128 ms micro-pause bridge
-const DEFAULT_FLOOR_DB = -42; // -40 to -45 dB non-speech attenuation
+const DEFAULT_FLOOR_DB = -52; // -52 dB non-speech attenuation
 const DEFAULT_ATTACK_MS = 15;
 const DEFAULT_RELEASE_MS = 40;
 
@@ -238,17 +239,25 @@ export function applyVadGainEnvelopeInPlace(
   const maxFrame = frameGains.length - 1;
 
   let currentGain = frameGains[0];
-  for (let i = 0; i < totalSamples; i++) {
-    const frameIdx = Math.min(maxFrame, Math.floor(i / samplesPerFrame));
-    const target = frameGains[frameIdx];
+  let start = 0;
+  for (let f = 0; f <= maxFrame && start < totalSamples; f++) {
+    const end =
+      f === maxFrame
+        ? totalSamples
+        : Math.min(totalSamples, Math.ceil((f + 1) * samplesPerFrame));
+    const target = frameGains[f];
     const coeff = target > currentGain ? attackCoeff : releaseCoeff;
-    currentGain = coeff * currentGain + (1 - coeff) * target;
-    for (let ch = 0; ch < numChannels; ch++) {
-      const arr = channels[ch];
-      if (i < arr.length) {
-        arr[i] *= currentGain;
+    const oneMinusCoeff = 1 - coeff;
+    for (let i = start; i < end; i++) {
+      currentGain = coeff * currentGain + oneMinusCoeff * target;
+      for (let ch = 0; ch < numChannels; ch++) {
+        const arr = channels[ch];
+        if (i < arr.length) {
+          arr[i] *= currentGain;
+        }
       }
     }
+    start = end;
   }
 }
 
@@ -261,13 +270,59 @@ export async function runSileroVadGateInPlace(
   session: OrtSession,
   opts: VadGateOptions = {}
 ): Promise<{ speechRatio: number; frames: number }> {
+  const numChannels = channels.length;
+  const totalSamples = channels[0]?.length ?? 0;
+  if (numChannels === 0 || totalSamples === 0 || sampleRate <= 0) {
+    return { speechRatio: 0, frames: 0 };
+  }
+
+  let peakAbs = 0;
+  for (let ch = 0; ch < numChannels; ch++) {
+    const arr = channels[ch];
+    for (let i = 0; i < arr.length; i++) {
+      const a = arr[i] < 0 ? -arr[i] : arr[i];
+      if (a > peakAbs) {
+        peakAbs = a;
+        if (peakAbs >= 0.0018) break;
+      }
+    }
+    if (peakAbs >= 0.0018) break;
+  }
+
+  if (peakAbs < 0.0018) {
+    const floorDb = opts.floorDb ?? DEFAULT_FLOOR_DB;
+    const floorGain = Math.pow(10, floorDb / 20);
+    for (let ch = 0; ch < numChannels; ch++) {
+      const arr = channels[ch];
+      for (let i = 0; i < arr.length; i++) {
+        arr[i] *= floorGain;
+      }
+    }
+    const est16kLen = Math.max(1, Math.round((totalSamples * VAD_SAMPLE_RATE) / sampleRate));
+    return {
+      speechRatio: 0,
+      frames: Math.ceil(est16kLen / VAD_WINDOW_SAMPLES),
+    };
+  }
+
   const mono16k = downsampleTo16kMono(channels, sampleRate);
   if (mono16k.length === 0) {
     return { speechRatio: 0, frames: 0 };
   }
   const probs = await computeVadSpeechProbs(mono16k, session);
-  const frameGains = buildSpeechGainMask(probs, opts);
-  applyVadGainEnvelopeInPlace(channels, frameGains, sampleRate, opts);
+  let effectiveOpts = opts;
+  if (opts.floorDb === undefined && (opts.adaptiveFloor ?? true) && probs.length > 0) {
+    // Scale comfort floor smoothly between -40 dB (during continuous bleed) and -52 dB (clean pauses)
+    let nonSpeechCount = 0;
+    for (let i = 0; i < probs.length; i++) {
+      if (probs[i] < DEFAULT_RELEASE_THRESHOLD) nonSpeechCount += 1;
+    }
+    const pauseFrac = nonSpeechCount / probs.length;
+    const adaptedFloorDb = -42 - 10 * Math.min(1, pauseFrac);
+    effectiveOpts = { ...opts, floorDb: adaptedFloorDb };
+  }
+  const frameGains = buildSpeechGainMask(probs, effectiveOpts);
+  applyVadGainEnvelopeInPlace(channels, frameGains, sampleRate, effectiveOpts);
 
   let speechFrames = 0;
   for (let i = 0; i < frameGains.length; i++) {

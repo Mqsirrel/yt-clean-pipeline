@@ -1,3 +1,5 @@
+import { applyLookaheadTruePeakLimiterInPlace, computeKWeightedLufs } from "./mastering.ts";
+
 export interface MixNormalizeOptions {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
@@ -189,6 +191,88 @@ export interface StreamingGainState {
 }
 
 /**
+ * Measure speech-gated RMS over 20 ms blocks above `gateDb` so long silences
+ * never cause sparse dialogue to over-amplify into limiter clipping.
+ */
+export function computeSpeechGatedRms(
+  channels: Float32Array[],
+  sampleRate = 44100,
+  gateDb = -45
+): number {
+  const numChannels = channels.length;
+  const len = channels[0]?.length ?? 0;
+  if (numChannels === 0 || len === 0) return 0;
+
+  const blockLen = Math.max(1, Math.round(Math.max(8000, sampleRate) * 0.02));
+  const gatePower = Math.pow(10, gateDb / 10);
+  let gatedSumSq = 0;
+  let gatedSamples = 0;
+  let totalSumSq = 0;
+  let totalSamples = 0;
+
+  for (let start = 0; start < len; start += blockLen) {
+    const end = Math.min(len, start + blockLen);
+    let blockSumSq = 0;
+    let blockSamples = 0;
+    for (let ch = 0; ch < numChannels; ch++) {
+      const arr = channels[ch];
+      const chEnd = Math.min(end, arr.length);
+      for (let i = start; i < chEnd; i++) {
+        const v = arr[i];
+        blockSumSq += v * v;
+      }
+      if (chEnd > start) {
+        blockSamples += chEnd - start;
+      }
+    }
+    if (blockSamples === 0) continue;
+    totalSumSq += blockSumSq;
+    totalSamples += blockSamples;
+    if (blockSumSq / blockSamples >= gatePower) {
+      gatedSumSq += blockSumSq;
+      gatedSamples += blockSamples;
+    }
+  }
+
+  if (gatedSamples > 0) return Math.sqrt(gatedSumSq / gatedSamples);
+  if (totalSamples > 0) return Math.sqrt(totalSumSq / totalSamples);
+  return 0;
+}
+
+/**
+ * Transparent soft-knee peak limiter: leaves samples below `knee` 100% linear
+ * and smoothly compresses transients above `knee` below `ceiling`.
+ */
+export function applySoftPeakLimiterInPlace(
+  channels: Float32Array[],
+  ceiling = 0.96,
+  knee = 0.85
+): void {
+  let peak = 0;
+  for (const buf of channels) {
+    for (let i = 0; i < buf.length; i++) {
+      const a = buf[i] < 0 ? -buf[i] : buf[i];
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak <= ceiling) return;
+
+  const k = Math.min(knee, ceiling - 1e-4);
+  const headroom = Math.max(1e-6, ceiling - k);
+  const invHeadroom = 1 / headroom;
+  for (const buf of channels) {
+    for (let i = 0; i < buf.length; i++) {
+      const v = buf[i];
+      const abs = v < 0 ? -v : v;
+      if (abs > k) {
+        const limited = k + headroom * Math.tanh((abs - k) * invHeadroom);
+        buf[i] = v < 0 ? -limited : limited;
+      }
+    }
+  }
+}
+
+/**
  * Smooth, bounded per-window loudness leveler for long streaming exports so peak RAM stays
  * flat without requiring a full-file second pass.
  */
@@ -202,33 +286,19 @@ export function applyStreamingGainInPlace(
   const len = channels[0]?.length ?? 0;
   if (!enabled || numChannels === 0 || len === 0) return;
 
-  let sumSq = 0;
-  let totalSamples = 0;
-  for (let ch = 0; ch < numChannels; ch++) {
-    const arr = channels[ch];
-    for (let i = 0; i < arr.length; i++) {
-      const v = arr[i];
-      sumSq += v * v;
-    }
-    totalSamples += arr.length;
-  }
-  if (totalSamples === 0) return;
-
-  const rms = Math.sqrt(sumSq / totalSamples);
+  const lufs = len >= 4410 ? computeKWeightedLufs(channels, sampleRate, -45) : -Infinity;
+  const rms = computeSpeechGatedRms(channels, sampleRate, -45);
   let targetGain = state.currentGain;
-  if (rms > 1e-6) {
-    const meanDb = 20 * Math.log10(rms);
-    if (meanDb > -45) {
-      const gainDb = Math.max(-6, Math.min(12, -18 - meanDb));
-      targetGain = Math.pow(10, gainDb / 20);
-    }
+  const levelDb = Number.isFinite(lufs) && lufs > -60 ? lufs : rms > 1e-6 ? 20 * Math.log10(rms) : -Infinity;
+  if (levelDb > -45) {
+    const gainDb = Math.max(-6, Math.min(12, -18 - levelDb));
+    targetGain = Math.pow(10, gainDb / 20);
   }
 
   const startGain = state.currentGain;
   const endGain = startGain * 0.35 + targetGain * 0.65;
   const rampFrames = Math.max(1, Math.min(len, Math.round(sampleRate * 0.2)));
 
-  let peak = 0;
   for (let ch = 0; ch < numChannels; ch++) {
     const arr = channels[ch];
     for (let i = 0; i < arr.length; i++) {
@@ -236,24 +306,30 @@ export function applyStreamingGainInPlace(
         i < rampFrames
           ? startGain + (endGain - startGain) * ((i + 1) / rampFrames)
           : endGain;
-      const v = arr[i] * g;
-      arr[i] = v;
-      const abs = v < 0 ? -v : v;
-      if (abs > peak) peak = abs;
+      arr[i] *= g;
     }
   }
 
-  if (peak > 0.96) {
-    const limScale = 0.95 / peak;
-    for (let ch = 0; ch < numChannels; ch++) {
-      const arr = channels[ch];
-      for (let i = 0; i < arr.length; i++) {
-        arr[i] = Math.tanh(arr[i] * limScale) * 0.96;
+  applyLookaheadTruePeakLimiterInPlace(channels, sampleRate, 0.96, 8, 60);
+  state.currentGain = endGain;
+}
+
+/**
+ * Replace any non-finite (`NaN` / `±Infinity`) samples in-place with `0` so
+ * corrupted model or DSP output cannot poison subsequent limiters, encoders, or OPFS blobs.
+ * Returns the count of replaced non-finite samples.
+ */
+export function sanitizeFinitePcmInPlace(channels: Float32Array[]): number {
+  let bad = 0;
+  for (const buf of channels) {
+    for (let i = 0; i < buf.length; i++) {
+      if (!Number.isFinite(buf[i])) {
+        buf[i] = 0;
+        bad++;
       }
     }
   }
-
-  state.currentGain = endGain;
+  return bad;
 }
 
 /** Combine dialogue and optional SFX stems with soft limiting, optional cleanup, and loudness norm. */
@@ -266,6 +342,7 @@ export function mixAndNormalizeStems(
   if (numChannels === 0) return [];
 
   const gain = opts.preset === "speech_sfx" ? Math.max(0, Math.min(1.5, opts.sfxGain)) : 0;
+  const sr = opts.sampleRate ?? 44100;
   const out: Float32Array[] = [];
 
   for (let ch = 0; ch < numChannels; ch++) {
@@ -284,7 +361,6 @@ export function mixAndNormalizeStems(
     }
 
     if (opts.postCleanup) {
-      const sr = opts.sampleRate ?? 44100;
       applySubBassHighPassInPlace(buf, sr);
       if (!opts.skipSoftBleedGate) {
         applySoftBleedGateInPlace(buf, sr);
@@ -294,60 +370,29 @@ export function mixAndNormalizeStems(
     out.push(buf);
   }
 
-  let sumSq = 0;
-  let totalSamples = 0;
-  let peak = 0;
-  for (const buf of out) {
-    for (let i = 0; i < buf.length; i++) {
-      const v = buf[i];
-      const abs = v < 0 ? -v : v;
-      if (abs > peak) peak = abs;
-      sumSq += v * v;
-    }
-    totalSamples += buf.length;
-  }
+  sanitizeFinitePcmInPlace(out);
+  applyLookaheadTruePeakLimiterInPlace(out, sr, 0.98, 8, 60);
 
-  if (peak > 0.98) {
-    const scale = 0.95 / peak;
-    sumSq = 0;
-    peak = 0;
-    for (const buf of out) {
-      for (let i = 0; i < buf.length; i++) {
-        const v = Math.tanh(buf[i] * scale) * 0.98;
-        buf[i] = v;
-        const abs = v < 0 ? -v : v;
-        if (abs > peak) peak = abs;
-        sumSq += v * v;
-      }
-    }
-  }
-
-  if (opts.loudnorm && totalSamples > 0) {
-    const rms = Math.sqrt(sumSq / totalSamples);
-    if (rms > 1e-6) {
-      const meanDb = 20 * Math.log10(rms);
-      if (meanDb > -70) {
-        const gainDb = Math.max(-6, Math.min(12, -18 - meanDb));
-        const lin = Math.pow(10, gainDb / 20);
-        if (Math.abs(lin - 1) > 1e-3) {
-          let newPeak = 0;
-          for (const buf of out) {
-            for (let i = 0; i < buf.length; i++) {
-              const v = buf[i] * lin;
-              buf[i] = v;
-              const abs = v < 0 ? -v : v;
-              if (abs > newPeak) newPeak = abs;
-            }
-          }
-          if (newPeak > 0.96) {
-            const limScale = 0.95 / newPeak;
-            for (const buf of out) {
-              for (let i = 0; i < buf.length; i++) {
-                buf[i] = Math.tanh(buf[i] * limScale) * 0.96;
-              }
-            }
+  if (opts.loudnorm) {
+    const outLen = out[0]?.length ?? 0;
+    const lufs = outLen >= 4410 ? computeKWeightedLufs(out, sr, -45) : -Infinity;
+    const rms = computeSpeechGatedRms(out, sr, -45);
+    const meanDb =
+      Number.isFinite(lufs) && lufs > -65
+        ? lufs
+        : rms > 1e-6
+          ? 20 * Math.log10(rms)
+          : -Infinity;
+    if (meanDb > -70) {
+      const gainDb = Math.max(-6, Math.min(12, -18 - meanDb));
+      const lin = Math.pow(10, gainDb / 20);
+      if (Math.abs(lin - 1) > 1e-3) {
+        for (const buf of out) {
+          for (let i = 0; i < buf.length; i++) {
+            buf[i] *= lin;
           }
         }
+        applyLookaheadTruePeakLimiterInPlace(out, sr, 0.96, 8, 60);
       }
     }
   }

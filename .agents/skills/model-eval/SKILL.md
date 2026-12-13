@@ -10,25 +10,22 @@ Models live in `pwa/public/models/` (gitignored) and must stay `<= 24 MiB` per p
 - **Spleeter + MDX-9703**: `.venv/bin/python pwa/scripts/build-fast-models.py`
 - **Kim Vocal 2**: `uv run --no-sync --with musdb python pwa/scripts/build-kim-model.py`
 - **MRX-DQ INT8**: `.venv/bin/python pwa/scripts/build-mrx-dq.py`
+- **v3 Local Models (Voc_FT, Inst_HQ_5, etc.)**: `.venv/bin/python pwa/scripts/build-v3-local-models.py`
 
-## 2. Sync Points When Model Files or Part Counts Change
-Update all of the following if a filename, SHA-256, or `.partN` count changes:
-1. `pwa/src/workers/*FastMeta.json` (or `mrxDqMeta.json`)
-2. `SPLIT_MODELS` in `pwa/worker.ts`
-3. Required model part checks in `pwa/scripts/verify-dist.mjs`
-4. `pwa/src/workers/separatorCore.ts` & `pwa/src/lib/smartRouter.ts`
+## 2. Single Source of Truth Sync Points
+Update `pwa/models.manifest.json` whenever a filename, SHA-256, or `.partN` count changes; `pwa/src/lib/modelsManifest.ts` automatically feeds `SPLIT_MODELS` / `MODEL_UPSTREAMS` in `pwa/worker.ts` and `pwa/scripts/verify-dist.mjs`. Also verify routing rules in `pwa/src/lib/smartRouter.ts` and `pwa/src/workers/separatorCore.ts` if adding a new model ID.
 
 ## 3. Verify Runtime & Quality
 1. **WASM parity / runtime check**:
    ```bash
    node pwa/scripts/verify-kim-wasm.mjs
    ```
-2. **Objective SDR / SIR / SAR / SI-SDR benchmark**:
+2. **Objective SDR / SIR / SAR / SI-SDR benchmark + baseline regression check**:
    ```bash
-   .venv/bin/python pwa/scripts/eval-separation.py
+   uv run --no-sync --with musdb --with fast_bss_eval --with soundfile --with datasets python pwa/scripts/eval-suite-v3.py --quick --baseline benchmarks/v3_eval_2026-12-07.json --max-sdr-drop 0.5
    ```
-   Compare results against the latest `benchmarks/local_separation_*.json` baseline before updating defaults.
+   (Legacy v1 benchmark: `.venv/bin/python pwa/scripts/eval-separation.py` against `benchmarks/local_separation_*.json`.)
 3. **PWA gate**:
    ```bash
-   cd pwa && npm run check && npm run build && npm run verify:dist
+   cd pwa && npm run check && npm run check:knip && npm run build && npm run verify:dist
    ```

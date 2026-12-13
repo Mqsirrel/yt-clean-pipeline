@@ -20,6 +20,7 @@ import {
   formatPresetDisplay,
   formatRelativeTime,
 } from "../lib/smartRouter.ts";
+import { LibraryEmptyState } from "./LibraryEmptyState.tsx";
 
 type SortMode = "newest" | "largest" | "longest";
 
@@ -124,11 +125,7 @@ export function OfflineLibrary({ items, lang, onPlay, onDelete, onRename }: Prop
   }, [items, query, sortBy]);
 
   if (items.length === 0) {
-    return (
-      <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-6 text-center shadow-[var(--shadow-card)]">
-        <p className="text-sm text-[var(--ink-secondary)]">{t.noSavedVideos}</p>
-      </div>
-    );
+    return <LibraryEmptyState title={t.noSavedVideos} hint={t.emptyLibraryHint} />;
   }
 
   const canNativeShare = typeof navigator !== "undefined" && "share" in navigator;
@@ -202,7 +199,7 @@ export function OfflineLibrary({ items, lang, onPlay, onDelete, onRename }: Prop
         return (
           <div
             key={item.id}
-            className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4 shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)]"
+            className="yt-studio-card yt-card-tactile rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-4"
           >
             <div className="flex items-start justify-between gap-3">
               {isEditing ? (
@@ -243,7 +240,10 @@ export function OfflineLibrary({ items, lang, onPlay, onDelete, onRename }: Prop
                   onClick={() => onPlay(item)}
                   className="flex min-w-0 flex-1 items-start gap-3 text-start"
                 >
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                  <div
+                    style={{ boxShadow: "var(--ceramic-bevel)" }}
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  >
                     {item.hasVideo ? <Film className="h-5 w-5" /> : <Music className="h-5 w-5" />}
                   </div>
                   <div className="min-w-0">

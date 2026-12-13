@@ -250,7 +250,13 @@ self.addEventListener("fetch", (event) => {
         .catch(() =>
           caches
             .match(req)
-            .then((cached) => cached || (isHtml ? caches.match("./index.html") : Response.error()))
+            .then(
+              (cached) =>
+                cached ||
+                (isHtml
+                  ? caches.match(url.pathname.includes("showcase") ? "./showcase.html" : "./index.html")
+                  : Response.error())
+            )
         )
     );
     return;

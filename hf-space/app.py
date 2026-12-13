@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import gc
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +42,16 @@ except ImportError:  # Allows importing and unit-testing locally without ZeroGPU
 
 import gradio as gr
 import numpy as np
+
+try:
+    from music_slicer import scan_music_slices, stitch_sliced_separation
+except ImportError:  # pragma: no cover - fallback when imported by path outside hf-space dir
+    import sys as _sys
+
+    _HF_DIR = str(Path(__file__).resolve().parent)
+    if _HF_DIR not in _sys.path:
+        _sys.path.insert(0, _HF_DIR)
+    from music_slicer import scan_music_slices, stitch_sliced_separation
 
 
 CACHE_ROOT = Path(os.environ.get("YTCLEAN_HF_CACHE", "/tmp/ytclean_cache"))
@@ -254,13 +264,88 @@ def select_preset_spec(preset: str) -> dict[str, str]:
     return {"mode": "bandit", "model": BANDIT_MODEL_NAME}
 
 
-def mix_stems(speech: np.ndarray, effects: np.ndarray, sfx_gain: float = 1.0) -> np.ndarray:
-    """Combine speech and SFX stems with gain and soft-tanh peak protection."""
+def _stft_channel_np(x: np.ndarray, n_fft: int, hop: int, win: np.ndarray) -> np.ndarray:
+    n = int(x.shape[0])
+    pad = n_fft // 2
+    t_frames = 1 + n // hop
+    total_len = (t_frames - 1) * hop + n_fft
+    pad_right = max(0, total_len - (n + pad))
+    padded = np.pad(x, (pad, pad_right), mode="reflect" if n > 1 else "constant")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, n_fft)[::hop][:t_frames]
+    return np.fft.rfft(frames * win, axis=-1)
+
+
+def _istft_channel_np(
+    spec: np.ndarray, n_samples: int, n_fft: int, hop: int, win: np.ndarray, win_sq: np.ndarray
+) -> np.ndarray:
+    t_frames = int(spec.shape[0])
+    pad = n_fft // 2
+    out_len = (t_frames - 1) * hop + n_fft
+    frames_out = np.fft.irfft(spec, n=n_fft, axis=-1).astype(np.float32) * win
+    ola = np.zeros(out_len, dtype=np.float32)
+    env = np.zeros(out_len, dtype=np.float32)
+    for t in range(t_frames):
+        pos = t * hop
+        ola[pos : pos + n_fft] += frames_out[t]
+        env[pos : pos + n_fft] += win_sq
+    seg_ola = ola[pad : pad + n_samples]
+    seg_env = env[pad : pad + n_samples]
+    return np.where(seg_env > 1e-8, seg_ola / np.maximum(seg_env, 1e-8), 0.0).astype(
+        np.float32, copy=False
+    )
+
+
+def mix_stems(
+    speech: np.ndarray,
+    effects: np.ndarray,
+    sfx_gain: float = 1.0,
+    music: np.ndarray | None = None,
+    music_inhibit: float = 0.0,
+) -> np.ndarray:
+    """Combine speech and SFX stems with optional music cross-inhibition and soft-knee limiting."""
+    sp = speech.astype(np.float32, copy=False)
     gain = max(0.0, min(1.5, float(sfx_gain)))
-    mixed = speech.astype(np.float32, copy=False) + effects.astype(np.float32, copy=False) * gain
+    if gain <= 0.0:
+        mixed = sp.copy()
+    elif music is not None and music_inhibit > 0.0 and sp.shape[-1] >= 64:
+        fx = effects.astype(np.float32, copy=False)
+        mu = music.astype(np.float32, copy=False)
+        was_1d = sp.ndim == 1
+        sp_2d = sp[None, :] if was_1d else sp
+        fx_2d = fx[None, :] if fx.ndim == 1 else fx
+        mu_2d = mu[None, :] if mu.ndim == 1 else mu
+        n_ch, n_samples = sp_2d.shape
+        n_fft = 2048
+        hop = 512
+        win = (0.5 - 0.5 * np.cos((2.0 * np.pi * np.arange(n_fft)) / n_fft)).astype(np.float32)
+        win_sq = win * win
+        cleaned_fx = np.empty_like(fx_2d, dtype=np.float32)
+        for ch in range(n_ch):
+            fx_ch = fx_2d[min(ch, fx_2d.shape[0] - 1)]
+            mu_ch = mu_2d[min(ch, mu_2d.shape[0] - 1)]
+            e_spec = _stft_channel_np(fx_ch, n_fft, hop, win)
+            m_spec = _stft_channel_np(mu_ch, n_fft, hop, win)
+            e_pow = e_spec.real * e_spec.real + e_spec.imag * e_spec.imag
+            m_pow = m_spec.real * m_spec.real + m_spec.imag * m_spec.imag
+            mask = e_pow / (e_pow + float(music_inhibit) * m_pow + 1e-8)
+            cleaned_fx[ch] = _istft_channel_np(e_spec * mask, n_samples, n_fft, hop, win, win_sq)
+        mixed_2d = sp_2d + cleaned_fx * gain
+        mixed = mixed_2d[0] if was_1d else mixed_2d
+    else:
+        mixed = sp + effects.astype(np.float32, copy=False) * gain
+
     peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
     if peak > 0.98:
-        mixed = np.tanh(mixed * (0.95 / peak)) * 0.98
+        knee = 0.85
+        headroom = 0.98 - knee
+        out = mixed.astype(np.float32, copy=True)
+        abs_arr = np.abs(out)
+        over = abs_arr > knee
+        if np.any(over):
+            out[over] = np.sign(out[over]) * (
+                knee + headroom * np.tanh((abs_arr[over] - knee) / headroom)
+            )
+        return out.astype(np.float32, copy=False)
     return mixed.astype(np.float32, copy=False)
 
 
@@ -404,10 +489,8 @@ def _setup_msst_imports(msst_root: Path) -> None:
             mod.__path__ = [str(path)]  # type: ignore[attr-defined]
             sys.modules[mod_name] = mod
 
-    import sys as _sys
-
-    if str(msst_root) not in _sys.path:
-        _sys.path.insert(0, str(msst_root))
+    if str(msst_root) not in sys.path:
+        sys.path.insert(0, str(msst_root))
 
 
 def _restore_voice_stem(
@@ -607,7 +690,13 @@ def _run_bandit_gpu(
             speech_stem, voice_restored = _restore_voice_stem(
                 speech_stem, sr, work_dir=out_flac.parent
             )
-        mixed = mix_stems(speech_stem, stems["effects"], sfx_gain=sfx_gain)
+        mixed = mix_stems(
+            speech_stem,
+            stems["effects"],
+            sfx_gain=sfx_gain,
+            music=stems.get("music"),
+            music_inhibit=1.5,
+        )
         sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
         gc.collect()
         return BANDIT_MODEL_NAME, voice_restored
@@ -721,9 +810,11 @@ def _run_dbs_tiger_gpu(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
+        music_stem = result_np[0]
         speech_stem = result_np[2]
         effects_stem = result_np[1]
         if run_channels == 1:
+            music_stem = np.repeat(music_stem, 2, axis=0)
             speech_stem = np.repeat(speech_stem, 2, axis=0)
             effects_stem = np.repeat(effects_stem, 2, axis=0)
         voice_restored = False
@@ -731,7 +822,13 @@ def _run_dbs_tiger_gpu(
             speech_stem, voice_restored = _restore_voice_stem(
                 speech_stem, sr, work_dir=out_flac.parent
             )
-        mixed = mix_stems(speech_stem, effects_stem, sfx_gain=sfx_gain)
+        mixed = mix_stems(
+            speech_stem,
+            effects_stem,
+            sfx_gain=sfx_gain,
+            music=music_stem,
+            music_inhibit=1.5,
+        )
         sf.write(out_flac, mixed.T, sr, format="FLAC", subtype="PCM_24")
         gc.collect()
         return "DBS-TIGER-DnR", voice_restored
@@ -751,6 +848,11 @@ def _run_roformer_gpu(
         from audio_separator.separator import Separator
 
         _configure_cuda_fast_math(torch)
+        if torch.cuda.is_available():
+            vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            roformer_batch = 16 if vram_gb >= 20.0 else 8
+        else:
+            roformer_batch = 2
         tmp_out = Path(tempfile.mkdtemp(prefix="as_tmp_", dir=str(out_flac.parent)))
         try:
             if "roformer_sep" not in _MODEL_STATE:
@@ -763,7 +865,7 @@ def _run_roformer_gpu(
                     "sample_rate": 44100,
                     "use_autocast": torch.cuda.is_available(),
                     "mdxc_params": {
-                        "batch_size": 4,
+                        "batch_size": roformer_batch,
                         "overlap": 2,
                         "segment_size": 256,
                         "override_model_segment_size": False,
@@ -873,6 +975,7 @@ def separate(
     loudnorm: bool = True,
     restore_voice: bool = False,
     push_token: str = "",
+    smart_bypass: bool = True,
 ) -> tuple[str, str]:
     """Separate music from speech/SFX and return (clean.m4a path, metadata JSON)."""
     if not audio_file or not Path(audio_file).is_file():
@@ -884,33 +987,97 @@ def separate(
     input_flac = work_dir / "input_44k.flac"
     clean_flac = work_dir / "clean.flac"
     clean_m4a = work_dir / "clean.m4a"
+    gpu_in_flac = work_dir / "gpu_in_44k.flac"
+    gpu_out_flac = work_dir / "gpu_out.flac"
 
     decode_to_flac_44k(Path(audio_file), input_flac)
-    _prepare_preset_assets_on_cpu(preset, restore_voice=bool(restore_voice))
-    reserved_gpu_sec = estimate_gpu_duration(
-        str(input_flac), str(clean_flac), preset, float(sfx_gain), bool(restore_voice)
-    )
-    try:
-        if restore_voice:
-            res = _separate_on_gpu(
-                str(input_flac), str(clean_flac), preset, float(sfx_gain), True
-            )
-        else:
-            res = _separate_on_gpu(
-                str(input_flac), str(clean_flac), preset, float(sfx_gain)
-            )
-    except gr.Error:
-        raise
-    except Exception as exc:
-        raise gr.Error(f"ZeroGPU separation error: {exc}") from exc
-    if len(res) == 3:
-        model_used, gpu_name, voice_restored = res
-    else:
-        model_used, gpu_name = res  # Backward-compatible unpack for 2-tuple stubs
+
+    # CPU Pre-GPU Music Slicing: only lease ZeroGPU seconds for spans actually containing music.
+    slice_scan = None
+    orig_audio_ch = None
+    orig_sr = 44100
+    gpu_target_in = input_flac
+    gpu_target_out = clean_flac
+    bypassed_all_cpu = False
+
+    if smart_bypass and input_flac.is_file():
+        try:
+            import soundfile as sf
+
+            arr, orig_sr = sf.read(str(input_flac), dtype="float32", always_2d=True)
+            orig_audio_ch = arr.T.astype(np.float32, copy=False)
+            norm_preset = "speech_only" if preset == "speech_only" else "speech_sfx"
+            slice_scan = scan_music_slices(orig_audio_ch, orig_sr, preset=norm_preset)
+            if slice_scan.total_sec < 2.0:
+                slice_scan = None
+            elif len(slice_scan.separate_spans) == 0:
+                stitched = stitch_sliced_separation(orig_audio_ch, [], slice_scan, mute_db=-52.0)
+                sf.write(str(clean_flac), stitched.T, orig_sr, format="FLAC", subtype="PCM_24")
+                bypassed_all_cpu = True
+            elif slice_scan.music_bearing_sec < slice_scan.total_sec * 0.85:
+                concat_segs = [orig_audio_ch[:, s:e] for s, e in slice_scan.separate_spans]
+                gpu_concat = np.concatenate(concat_segs, axis=1)
+                sf.write(str(gpu_in_flac), gpu_concat.T, orig_sr, format="FLAC", subtype="PCM_24")
+                gpu_target_in = gpu_in_flac
+                gpu_target_out = gpu_out_flac
+        except Exception:
+            slice_scan = None
+            gpu_target_in = input_flac
+            gpu_target_out = clean_flac
+
+    if bypassed_all_cpu:
+        spec = select_preset_spec(preset)
+        model_used = f"{spec['model']}:mad_cpu_bypass"
+        gpu_name = "CPU (MAD bypass)"
         voice_restored = False
+        reserved_gpu_sec = 0
+    else:
+        _prepare_preset_assets_on_cpu(preset, restore_voice=bool(restore_voice))
+        reserved_gpu_sec = estimate_gpu_duration(
+            str(gpu_target_in), str(gpu_target_out), preset, float(sfx_gain), bool(restore_voice)
+        )
+        try:
+            if restore_voice:
+                res = _separate_on_gpu(
+                    str(gpu_target_in), str(gpu_target_out), preset, float(sfx_gain), True
+                )
+            else:
+                res = _separate_on_gpu(
+                    str(gpu_target_in), str(gpu_target_out), preset, float(sfx_gain)
+                )
+        except gr.Error:
+            raise
+        except Exception as exc:
+            raise gr.Error(f"ZeroGPU separation error: {exc}") from exc
+        if len(res) == 3:
+            model_used, gpu_name, voice_restored = res
+        else:
+            model_used, gpu_name = res  # Backward-compatible unpack for 2-tuple stubs
+            voice_restored = False
+
+        if gpu_target_out == gpu_out_flac and slice_scan is not None and orig_audio_ch is not None:
+            import soundfile as sf
+
+            sep_arr, _sep_sr = sf.read(str(gpu_out_flac), dtype="float32", always_2d=True)
+            sep_ch = sep_arr.T.astype(np.float32, copy=False)
+            slices_out: list[np.ndarray] = []
+            cursor = 0
+            for s, e in slice_scan.separate_spans:
+                seg_len = e - s
+                end_cur = min(sep_ch.shape[1], cursor + seg_len)
+                chunk = sep_ch[:, cursor:end_cur]
+                if chunk.shape[1] < seg_len:
+                    chunk = np.pad(chunk, ((0, 0), (0, seg_len - chunk.shape[1])))
+                slices_out.append(chunk)
+                cursor += seg_len
+            stitched = stitch_sliced_separation(orig_audio_ch, slices_out, slice_scan, mute_db=-52.0)
+            sf.write(str(clean_flac), stitched.T, orig_sr, format="FLAC", subtype="PCM_24")
+
     encode_m4a_192k(clean_flac, clean_m4a, loudnorm=bool(loudnorm))
     input_flac.unlink(missing_ok=True)
     clean_flac.unlink(missing_ok=True)
+    gpu_in_flac.unlink(missing_ok=True)
+    gpu_out_flac.unlink(missing_ok=True)
 
     push_notified = _notify_push_relay(push_token)
     meta = {

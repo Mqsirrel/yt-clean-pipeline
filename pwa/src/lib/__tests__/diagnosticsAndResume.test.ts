@@ -21,7 +21,10 @@ import {
   clearLocalCheckpoint,
   loadLocalCheckpoint,
   saveLocalCheckpoint,
+  type LocalCheckpoint,
 } from "../localCheckpoint.ts";
+import { resolveResumeCheckpointModel } from "../providers/deviceProvider.ts";
+import { createVisibilityPauseTracker } from "../media/streamHelpers.ts";
 import {
   b64uEncode,
   encryptWebPushPayload,
@@ -423,5 +426,102 @@ describe("diagnostics, pendingCloudJob, localCheckpoint & webPushCrypto", () => 
     expect(encrypted.length).toBeGreaterThan(21 + 65 + 16);
     expect(encrypted[20]).toBe(65);
     expect(encrypted[21]).toBe(0x04);
+  });
+
+  it("resolveResumeCheckpointModel preserves speech_only safety without defaulting to slow MRX", () => {
+    const baseCkpt: LocalCheckpoint = {
+      id: "lc_test",
+      title: "Lecture",
+      filename: "lecture.mp4",
+      mimeType: "video/mp4",
+      hasVideo: true,
+      durationSec: 189,
+      sampleRate: 44100,
+      outChannels: 2,
+      preset: "speech_only",
+      model: "vocft",
+      sfxGain: 0,
+      loudnorm: true,
+      dualTrack: false,
+      origOpfsFileName: "orig.mp4",
+      pcmOpfsFileName: "ckpt.pcm",
+      emittedFrames: 44100,
+      resumeFromSec: 1,
+      createdAt: 1700000000000,
+    };
+    expect(resolveResumeCheckpointModel(baseCkpt, true, true)).toBe("mdx");
+    expect(resolveResumeCheckpointModel(baseCkpt, true, false)).toBe("spleeter");
+    expect(resolveResumeCheckpointModel({ ...baseCkpt, model: "mdx" }, false, true)).toBe("mdx");
+    expect(resolveResumeCheckpointModel({ ...baseCkpt, model: "vocft" }, false, false)).toBe("spleeter");
+    expect(resolveResumeCheckpointModel({ ...baseCkpt, model: undefined }, false, true)).toBe("mdx");
+    expect(resolveResumeCheckpointModel({ ...baseCkpt, preset: "speech_sfx" }, true, true)).toBe("mrx");
+  });
+
+  it("closes live_watch_start runs on live_watch_stop and excludes hidden visibility from pause tracker", () => {
+    (globalThis as { localStorage?: Storage }).localStorage = createMemoryStorage();
+    clearDiagLogs();
+    const runId = createDiagRunId();
+    logDiag("live_watch_start", { runId, target: "device", model: "spleeter", durationSec: 120 });
+    expect(getDiagRuns().find((r) => r.runId === runId)?.status).toBe("running");
+    logDiag("live_watch_stop", { runId });
+    expect(getDiagRuns().find((r) => r.runId === runId)?.status).toBe("done");
+
+    const listeners = new Map<string, () => void>();
+    const fakeDoc = {
+      visibilityState: "visible",
+      addEventListener: (evt: string, fn: () => void) => listeners.set(evt, fn),
+      removeEventListener: (evt: string) => listeners.delete(evt),
+    };
+    (globalThis as { document?: unknown }).document = fakeDoc;
+    let nowMs = 1000;
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+    try {
+      const tracker = createVisibilityPauseTracker();
+      expect(tracker.getHiddenMs()).toBe(0);
+      nowMs = 1500;
+      fakeDoc.visibilityState = "hidden";
+      listeners.get("visibilitychange")?.();
+      nowMs = 6500;
+      expect(tracker.getHiddenMs()).toBe(5000);
+      fakeDoc.visibilityState = "visible";
+      listeners.get("visibilitychange")?.();
+      nowMs = 7500;
+      expect(tracker.getHiddenMs()).toBe(5000);
+      tracker.dispose();
+      expect(listeners.size).toBe(0);
+    } finally {
+      perfSpy.mockRestore();
+      delete (globalThis as { document?: unknown }).document;
+    }
+  });
+
+  it("formats deterministic Agent Diagnostic Report v2 golden header and timeline", async () => {
+    (globalThis as { localStorage?: Storage }).localStorage = createMemoryStorage();
+    clearDiagLogs();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-02T03:04:05.000Z"));
+      logDiag("job_start", { runId: "r_golden", target: "device", model: "vocft", durationSec: 12 });
+      vi.setSystemTime(new Date("2026-01-02T03:04:07.500Z"));
+      logDiag("job_done", { runId: "r_golden", totalMs: 2500 });
+
+      const report = await formatAgentDiagnosticReportAsync({ lastError: "hf_secret_123 failed" });
+      const lines = report.trimEnd().split("\n");
+      expect(lines[0]).toMatch(
+        /^# YT Clean Diagnostics \(Agent Report v2\) \| v=.* \| generated=2026-01-02T03:04:07\.500Z \| build=/
+      );
+      expect(lines[1]).toMatch(
+        /^env: pwa=(true|false) cores=.* coi=(true|false) webgpu=(true|false) opfs=(true|false) .* safeLowRam=(true|false) online=(true|false)$/
+      );
+      expect(lines[2]).toMatch(/^storage: swControlled=(true|false) swCache=/);
+      expect(report).toContain("lastError: hf_[REDACTED] failed");
+      expect(report).toContain("## Runs (1)");
+      expect(report).toContain('"runId":"r_golden"');
+      expect(report).toContain("## Timeline (2 events)");
+      expect(report).toContain("+0.00s [r_golden] job_start");
+      expect(report).toContain("+2.50s [r_golden] job_done");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

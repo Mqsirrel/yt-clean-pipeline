@@ -1,6 +1,17 @@
 import manifestJson from "../../models.manifest.json";
 
-export type OfflineModelId = "spleeter" | "mdx" | "kim" | "mrx" | "tiger";
+export type ManifestModelId =
+  | "spleeter"
+  | "mdx"
+  | "kim"
+  | "mrx"
+  | "tiger"
+  | "vocft"
+  | "insthq5"
+  | "scnet"
+  | "roformer";
+
+export type OfflineModelId = ManifestModelId | "dual_prior";
 
 export type ModelVariant =
   | "spleeter-wiener"
@@ -8,7 +19,12 @@ export type ModelVariant =
   | "kim-vocal2"
   | "mrx-dq"
   | "mrx-legacy"
-  | "tiger";
+  | "tiger"
+  | "voc-ft"
+  | "inst-hq5"
+  | "scnet-int8"
+  | "mel-roformer-fp16"
+  | "dual-prior";
 
 export interface MdxModelParams {
   nFft: number;
@@ -81,20 +97,91 @@ export interface AuxiliaryModelEntry {
 
 export interface ModelsManifest {
   version: number;
-  models: Record<OfflineModelId, ModelManifestEntry>;
+  models: Record<ManifestModelId, ModelManifestEntry>;
   auxiliary?: {
     sileroVad: AuxiliaryModelEntry;
+    musicDetector?: AuxiliaryModelEntry;
+    gtcrnRestorer?: AuxiliaryModelEntry;
   };
 }
 
-export const MODEL_IDS = ["spleeter", "mdx", "kim", "mrx", "tiger"] as const;
-
-export const MODELS_MANIFEST: ModelsManifest = manifestJson as ModelsManifest;
+export const MODEL_IDS = [
+  "spleeter",
+  "mdx",
+  "kim",
+  "mrx",
+  "tiger",
+  "vocft",
+  "insthq5",
+  "scnet",
+  "roformer",
+] as const;
 
 /**
- * Retrieve the manifest entry for a given offline separation model.
+ * Runtime structural invariant guard for models.manifest.json so malformed or
+ * incomplete manifest edits fail immediately with an explicit message.
+ */
+export function assertValidManifest(raw: unknown): ModelsManifest {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("models.manifest.json must be a JSON object.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.version !== 1) {
+    throw new Error(`Unsupported models.manifest.json version: ${String(obj.version)}`);
+  }
+  const models = obj.models as Record<string, unknown> | undefined;
+  if (!models || typeof models !== "object") {
+    throw new Error("models.manifest.json missing `models` map.");
+  }
+  for (const id of MODEL_IDS) {
+    const entry = models[id] as Partial<ModelManifestEntry> | undefined;
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`models.manifest.json missing entry for "${id}".`);
+    }
+    if (entry.id !== id || typeof entry.dir !== "string" || typeof entry.file !== "string") {
+      throw new Error(`models.manifest.json invalid identity fields for "${id}".`);
+    }
+    if (
+      !Number.isInteger(entry.parts) ||
+      (entry.parts ?? -1) < 0 ||
+      (entry.bundled && (entry.parts ?? 0) < 1)
+    ) {
+      throw new Error(`models.manifest.json invalid parts count for "${id}".`);
+    }
+    if (
+      typeof entry.windowSec?.standard !== "number" ||
+      typeof entry.overlapSec?.standard !== "number" ||
+      typeof entry.rtfEstimate?.webgpu?.slope !== "number" ||
+      typeof entry.rtfEstimate?.wasm?.slope !== "number"
+    ) {
+      throw new Error(`models.manifest.json invalid timing/RTF curves for "${id}".`);
+    }
+  }
+  return raw as ModelsManifest;
+}
+
+export const MODELS_MANIFEST: ModelsManifest = assertValidManifest(manifestJson);
+
+/**
+ * Retrieve the manifest entry for a given offline separation model (including composite Dual-Prior).
  */
 export function getModelEntry(id: OfflineModelId): ModelManifestEntry {
+  if (id === "dual_prior") {
+    const voc = MODELS_MANIFEST.models.vocft;
+    const inst = MODELS_MANIFEST.models.insthq5;
+    return {
+      ...voc,
+      id: "dual_prior",
+      variant: "dual-prior",
+      displayLabel: "Dual-Prior Consensus (Voc_FT + Inst_HQ_5)",
+      sizeBytes: (voc.sizeBytes ?? 0) + (inst.sizeBytes ?? 0),
+      parts: (voc.parts || 1) + (inst.parts || 1),
+      rtfEstimate: {
+        webgpu: { slope: 0.28, overhead: 3, min: 5 },
+        wasm: { slope: 0.28, overhead: 3, min: 5 },
+      },
+    };
+  }
   return MODELS_MANIFEST.models[id];
 }
 
@@ -126,6 +213,10 @@ export function getModelUpstreamsMap(): Record<string, string> {
       out[`/models/${entry.dir}/${entry.file}`] = entry.upstreamUrl;
     }
   }
+  out["/models/roformer/mel-roformer.engine.json"] =
+    "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.engine.json";
+  out["/models/roformer/mel-roformer.engine.bin"] =
+    "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.engine.bin";
   return out;
 }
 
@@ -133,7 +224,7 @@ export function getModelUpstreamsMap(): Record<string, string> {
  * Return the same-origin HTTP route path for a model's primary weights file.
  */
 export function getSameOriginModelRoute(model: OfflineModelId): string {
-  const entry = MODELS_MANIFEST.models[model];
+  const entry = getModelEntry(model);
   return `/models/${entry.dir}/${entry.file}`;
 }
 
@@ -155,7 +246,7 @@ export function estimateModelDurationSec(
   webgpu: boolean,
   safeLowRam: boolean
 ): number {
-  const entry = MODELS_MANIFEST.models[model];
+  const entry = getModelEntry(model);
   const useWebGpuCurve = webgpu && (model === "tiger" || !safeLowRam);
   const cfg = useWebGpuCurve ? entry.rtfEstimate.webgpu : entry.rtfEstimate.wasm;
   return Math.max(cfg.min, Math.round(durationSec * cfg.slope + cfg.overhead));
@@ -177,4 +268,34 @@ export function getSileroVadEntry(): AuxiliaryModelEntry {
 export function getSameOriginVadRoute(): string {
   const entry = getSileroVadEntry();
   return `/models/${entry.dir}/${entry.file}`;
+}
+
+/**
+ * Retrieve the auxiliary Music Activity Detector manifest entry if registered.
+ */
+export function getMusicDetectorEntry(): AuxiliaryModelEntry | null {
+  return MODELS_MANIFEST.auxiliary?.musicDetector ?? null;
+}
+
+/**
+ * Return the same-origin HTTP route path for the bundled Music Activity Detector ONNX weights.
+ */
+export function getSameOriginMadRoute(): string | null {
+  const entry = getMusicDetectorEntry();
+  return entry ? `/models/${entry.dir}/${entry.file}` : null;
+}
+
+/**
+ * Retrieve the auxiliary GTCRN residual restorer manifest entry if registered.
+ */
+export function getGtcrnRestorerEntry(): AuxiliaryModelEntry | null {
+  return MODELS_MANIFEST.auxiliary?.gtcrnRestorer ?? null;
+}
+
+/**
+ * Return the same-origin HTTP route path for the bundled GTCRN ONNX weights.
+ */
+export function getSameOriginGtcrnRoute(): string | null {
+  const entry = getGtcrnRestorerEntry();
+  return entry ? `/models/${entry.dir}/${entry.file}` : null;
 }

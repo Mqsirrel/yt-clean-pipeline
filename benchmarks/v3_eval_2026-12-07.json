@@ -1,0 +1,428 @@
+{
+  "generatedAt": "2026-12-07T20:25:29.909922+00:00",
+  "quick": false,
+  "datasetSizes": {
+    "musdb": 10,
+    "speech_minus6db": 10,
+    "speech_0db": 10,
+    "speech_6db": 10,
+    "speech_quiet_bed": 10,
+    "pure_speech": 10,
+    "dnr_3stem": 10
+  },
+  "results": {
+    "mdx9703_baseline": {
+      "musdb": {
+        "sdr": 9.76,
+        "sir": 21.3,
+        "sar": 10.26,
+        "si_sdr": 9.42
+      },
+      "speech_minus6db": {
+        "sdr": 16.68,
+        "sir": 26.19,
+        "sar": 17.24,
+        "si_sdr": 16.54
+      },
+      "speech_0db": {
+        "sdr": 13.53,
+        "sir": 25.59,
+        "sar": 13.9,
+        "si_sdr": 13.38
+      },
+      "speech_6db": {
+        "sdr": 10.15,
+        "sir": 25.35,
+        "sar": 10.39,
+        "si_sdr": 9.73
+      },
+      "speech_quiet_bed": {
+        "sdr": 20.73,
+        "sir": 26.0,
+        "sar": 22.62,
+        "si_sdr": 20.66
+      },
+      "pure_speech": {
+        "sdr": 30.61,
+        "sir": NaN,
+        "sar": 30.61,
+        "si_sdr": 30.61
+      },
+      "speech_all": {
+        "sdr": 13.27,
+        "sir": 25.66,
+        "sar": 13.65,
+        "si_sdr": 13.1
+      },
+      "elapsed_sec": 163.93,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.432
+    },
+    "scnet_v3_wiener": {
+      "musdb": {
+        "sdr": 9.64,
+        "sir": 22.05,
+        "sar": 9.9,
+        "si_sdr": 9.06
+      },
+      "speech_minus6db": {
+        "sdr": 17.24,
+        "sir": 29.37,
+        "sar": 17.59,
+        "si_sdr": 17.09
+      },
+      "speech_0db": {
+        "sdr": 13.62,
+        "sir": 26.82,
+        "sar": 13.85,
+        "si_sdr": 13.3
+      },
+      "speech_6db": {
+        "sdr": 9.98,
+        "sir": 26.16,
+        "sar": 10.04,
+        "si_sdr": 9.24
+      },
+      "speech_quiet_bed": {
+        "sdr": 22.76,
+        "sir": 32.28,
+        "sar": 23.06,
+        "si_sdr": 22.54
+      },
+      "pure_speech": {
+        "sdr": 34.5,
+        "sir": NaN,
+        "sar": 34.5,
+        "si_sdr": 34.5
+      },
+      "speech_all": {
+        "sdr": 13.62,
+        "sir": 27.67,
+        "sar": 13.85,
+        "si_sdr": 13.3
+      },
+      "bleed_reduction_x": {
+        "musdb": 1.19,
+        "speech_minus6db": 2.08,
+        "speech_0db": 1.33,
+        "speech_6db": 1.21,
+        "speech_quiet_bed": 4.25,
+        "speech_all": 1.59
+      },
+      "elapsed_sec": 310.69,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.819
+    },
+    "mrx_baseline": {
+      "speech_0db": {
+        "sdr": 10.21,
+        "sir": 16.43,
+        "sar": 11.44,
+        "si_sdr": 10.02
+      },
+      "dnr_3stem": {
+        "sdr": 10.25,
+        "sir": 15.58,
+        "sar": 11.73,
+        "si_sdr": 10.09
+      },
+      "elapsed_sec": 38.78,
+      "audio_sec": 124.46,
+      "cpu_rtf": 0.312
+    },
+    "mrx_v3_wiener": {
+      "speech_0db": {
+        "sdr": 10.41,
+        "sir": 17.9,
+        "sar": 11.25,
+        "si_sdr": 10.2
+      },
+      "dnr_3stem": {
+        "sdr": 10.44,
+        "sir": 16.85,
+        "sar": 11.5,
+        "si_sdr": 10.22
+      },
+      "elapsed_sec": 41.55,
+      "audio_sec": 124.46,
+      "cpu_rtf": 0.334
+    },
+    "voc_ft": {
+      "musdb": {
+        "sdr": 10.54,
+        "sir": 22.36,
+        "sar": 10.91,
+        "si_sdr": 10.17
+      },
+      "speech_minus6db": {
+        "sdr": 17.54,
+        "sir": 29.14,
+        "sar": 17.79,
+        "si_sdr": 17.38
+      },
+      "speech_0db": {
+        "sdr": 14.09,
+        "sir": 27.58,
+        "sar": 14.3,
+        "si_sdr": 13.83
+      },
+      "speech_6db": {
+        "sdr": 10.18,
+        "sir": 27.18,
+        "sar": 10.31,
+        "si_sdr": 9.6
+      },
+      "speech_quiet_bed": {
+        "sdr": 22.18,
+        "sir": 29.43,
+        "sar": 22.63,
+        "si_sdr": 22.12
+      },
+      "pure_speech": {
+        "sdr": 30.36,
+        "sir": NaN,
+        "sar": 30.36,
+        "si_sdr": 30.36
+      },
+      "speech_all": {
+        "sdr": 14.09,
+        "sir": 28.05,
+        "sar": 14.3,
+        "si_sdr": 13.83
+      },
+      "bleed_reduction_x": {
+        "musdb": 1.28,
+        "speech_minus6db": 1.97,
+        "speech_0db": 1.58,
+        "speech_6db": 1.52,
+        "speech_quiet_bed": 2.2,
+        "speech_all": 1.73
+      },
+      "elapsed_sec": 470.72,
+      "audio_sec": 379.15,
+      "cpu_rtf": 1.242
+    },
+    "voc_ft_gtcrn": {
+      "musdb": {
+        "sdr": 9.73,
+        "sir": 22.4,
+        "sar": 10.05,
+        "si_sdr": 9.14
+      },
+      "speech_minus6db": {
+        "sdr": 17.52,
+        "sir": 29.35,
+        "sar": 17.76,
+        "si_sdr": 17.37
+      },
+      "speech_0db": {
+        "sdr": 13.99,
+        "sir": 27.63,
+        "sar": 14.2,
+        "si_sdr": 13.73
+      },
+      "speech_6db": {
+        "sdr": 10.17,
+        "sir": 27.18,
+        "sar": 10.31,
+        "si_sdr": 9.58
+      },
+      "speech_quiet_bed": {
+        "sdr": 21.7,
+        "sir": 29.51,
+        "sar": 22.33,
+        "si_sdr": 21.48
+      },
+      "pure_speech": {
+        "sdr": 28.6,
+        "sir": NaN,
+        "sar": 28.6,
+        "si_sdr": 28.6
+      },
+      "speech_all": {
+        "sdr": 13.99,
+        "sir": 28.22,
+        "sar": 14.2,
+        "si_sdr": 13.73
+      },
+      "bleed_reduction_x": {
+        "musdb": 1.29,
+        "speech_minus6db": 2.07,
+        "speech_0db": 1.6,
+        "speech_6db": 1.52,
+        "speech_quiet_bed": 2.24,
+        "speech_all": 1.8
+      },
+      "elapsed_sec": 84.65,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.223
+    },
+    "mad_bypass_vocft": {
+      "musdb": {
+        "sdr": 10.54,
+        "sir": 22.36,
+        "sar": 10.91,
+        "si_sdr": 10.17
+      },
+      "speech_minus6db": {
+        "sdr": 17.54,
+        "sir": 29.14,
+        "sar": 17.79,
+        "si_sdr": 17.38
+      },
+      "speech_0db": {
+        "sdr": 14.09,
+        "sir": 27.58,
+        "sar": 14.3,
+        "si_sdr": 13.83
+      },
+      "speech_6db": {
+        "sdr": 10.18,
+        "sir": 27.18,
+        "sar": 10.31,
+        "si_sdr": 9.6
+      },
+      "speech_quiet_bed": {
+        "sdr": 22.18,
+        "sir": 29.43,
+        "sar": 22.63,
+        "si_sdr": 22.12
+      },
+      "pure_speech": {
+        "sdr": 155.11,
+        "sir": NaN,
+        "sar": 155.11,
+        "si_sdr": 155.11
+      },
+      "speech_all": {
+        "sdr": 14.09,
+        "sir": 28.05,
+        "sar": 14.3,
+        "si_sdr": 13.83
+      },
+      "bleed_reduction_x": {
+        "musdb": 1.28,
+        "speech_minus6db": 1.97,
+        "speech_0db": 1.58,
+        "speech_6db": 1.52,
+        "speech_quiet_bed": 2.2,
+        "speech_all": 1.73
+      },
+      "elapsed_sec": 28.25,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.075,
+      "quiet_bed_false_bypass_rate": 0.0,
+      "pure_speech_passthrough_rate": 0.8
+    },
+    "dual_prior": {
+      "musdb": {
+        "sdr": 9.63,
+        "sir": 23.84,
+        "sar": 9.75,
+        "si_sdr": 8.84
+      },
+      "speech_minus6db": {
+        "sdr": 17.12,
+        "sir": 31.48,
+        "sar": 17.29,
+        "si_sdr": 16.92
+      },
+      "speech_0db": {
+        "sdr": 13.31,
+        "sir": 29.69,
+        "sar": 13.37,
+        "si_sdr": 12.89
+      },
+      "speech_6db": {
+        "sdr": 9.44,
+        "sir": 29.29,
+        "sar": 9.52,
+        "si_sdr": 8.4
+      },
+      "speech_quiet_bed": {
+        "sdr": 22.26,
+        "sir": 31.45,
+        "sar": 22.71,
+        "si_sdr": 22.11
+      },
+      "pure_speech": {
+        "sdr": 32.22,
+        "sir": NaN,
+        "sar": 32.22,
+        "si_sdr": 32.22
+      },
+      "speech_all": {
+        "sdr": 13.31,
+        "sir": 29.81,
+        "sar": 13.37,
+        "si_sdr": 12.89
+      },
+      "bleed_reduction_x": {
+        "musdb": 1.79,
+        "speech_minus6db": 3.38,
+        "speech_0db": 2.57,
+        "speech_6db": 2.48,
+        "speech_quiet_bed": 3.51,
+        "speech_all": 2.6
+      },
+      "elapsed_sec": 197.53,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.521
+    },
+    "dual_prior_full_v3": {
+      "musdb": {
+        "sdr": 7.81,
+        "sir": 25.71,
+        "sar": 7.85,
+        "si_sdr": 6.72
+      },
+      "speech_minus6db": {
+        "sdr": 16.69,
+        "sir": 31.15,
+        "sar": 16.86,
+        "si_sdr": 16.48
+      },
+      "speech_0db": {
+        "sdr": 13.23,
+        "sir": 29.03,
+        "sar": 13.3,
+        "si_sdr": 12.79
+      },
+      "speech_6db": {
+        "sdr": 9.26,
+        "sir": 28.89,
+        "sar": 9.33,
+        "si_sdr": 8.36
+      },
+      "speech_quiet_bed": {
+        "sdr": 21.44,
+        "sir": 31.24,
+        "sar": 21.92,
+        "si_sdr": 21.31
+      },
+      "pure_speech": {
+        "sdr": 155.11,
+        "sir": NaN,
+        "sar": 155.11,
+        "si_sdr": 155.11
+      },
+      "speech_all": {
+        "sdr": 13.23,
+        "sir": 29.8,
+        "sar": 13.3,
+        "si_sdr": 12.79
+      },
+      "bleed_reduction_x": {
+        "musdb": 2.76,
+        "speech_minus6db": 3.13,
+        "speech_0db": 2.21,
+        "speech_6db": 2.26,
+        "speech_quiet_bed": 3.34,
+        "speech_all": 2.59
+      },
+      "elapsed_sec": 105.12,
+      "audio_sec": 379.15,
+      "cpu_rtf": 0.277
+    }
+  }
+}

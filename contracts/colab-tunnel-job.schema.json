@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Colab Tunnel Server Health and Job Payloads",
+  "definitions": {
+    "health": {
+      "type": "object",
+      "required": ["ok", "bootId", "pid", "gpuName", "modelReady", "activeJobs", "queueDepth", "idleSec", "idleTimeoutSec"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "bootId": { "type": "string" },
+        "pid": { "type": "integer" },
+        "gpuName": { "type": "string" },
+        "gpuTier": { "type": "string" },
+        "modelReady": { "type": "boolean" },
+        "roformerReady": { "type": "boolean" },
+        "vadReady": { "type": "boolean" },
+        "activeJobs": { "type": "integer", "minimum": 0 },
+        "activeJobAgeSec": { "type": "integer", "minimum": 0 },
+        "queueDepth": { "type": "integer", "minimum": 0 },
+        "idleSec": { "type": "integer", "minimum": 0 },
+        "idleTimeoutSec": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "jobCreate": {
+      "type": "object",
+      "required": ["jobId", "status", "queuePosition", "gpuName"],
+      "properties": {
+        "jobId": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "running", "done", "error"] },
+        "queuePosition": { "type": "integer", "minimum": 0 },
+        "gpuName": { "type": "string" }
+      }
+    },
+    "jobStatus": {
+      "type": "object",
+      "required": ["jobId", "status", "pct", "detail", "queuePosition", "elapsedSec", "modelUsed", "gpuName", "error"],
+      "properties": {
+        "jobId": { "type": "string" },
+        "status": { "type": "string", "enum": ["queued", "running", "done", "error"] },
+        "pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "detail": { "type": "string" },
+        "queuePosition": { "type": "integer", "minimum": 0 },
+        "elapsedSec": { "type": "number", "minimum": 0 },
+        "modelUsed": { "type": "string" },
+        "gpuName": { "type": "string" },
+        "error": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

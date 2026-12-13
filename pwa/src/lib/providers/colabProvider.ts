@@ -32,8 +32,11 @@ export interface RunColabJobParams {
   sfxGain: number;
   loudnorm: boolean;
   vadGate?: boolean;
+  smartBypass?: boolean;
+  restoreVoice?: boolean;
+  preferOpus?: boolean;
   dualTrack: boolean;
-  quality: "fast" | "studio";
+  quality: "fast" | "balanced" | "high" | "studio";
   pushToken?: string;
   runId: string;
   signal: AbortSignal;
@@ -104,6 +107,9 @@ export async function runColabJob(params: RunColabJobParams): Promise<ProviderOu
       sfxGain: params.sfxGain,
       loudnorm: params.loudnorm,
       vadGate: params.vadGate ?? true,
+      smartBypass: params.smartBypass ?? true,
+      restoreVoice: params.restoreVoice ?? false,
+      preferOpus: params.preferOpus ?? false,
       quality: params.quality,
       title: params.title,
       pushToken: params.pushToken,

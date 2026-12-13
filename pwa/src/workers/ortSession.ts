@@ -41,6 +41,8 @@ export interface OrtSession {
 export interface WebGpuSessionOptions {
   preferredLayout?: "NCHW" | "NHWC";
   validationMode?: "disabled" | "wgpuOnly" | "basic" | "full";
+  enableGraphCapture?: boolean;
+  freeDimensionOverrides?: Record<string, number>;
 }
 
 export interface CreateOrtSessionOptions {
@@ -245,9 +247,15 @@ export async function createOrtSession(
     }
   }
 
+  const {
+    enableGraphCapture,
+    freeDimensionOverrides,
+    ...epWebgpuOpts
+  } = opts.webgpuOptions ?? {};
+
   const executionProviders =
     opts.backend === "webgpu" && opts.webgpuOptions
-      ? [{ name: "webgpu", ...opts.webgpuOptions }]
+      ? [{ name: "webgpu", ...epWebgpuOpts }]
       : [opts.backend];
 
   const sessionOpts: Record<string, unknown> = {
@@ -256,11 +264,24 @@ export async function createOrtSession(
     // Keep INT8 models quantized in-place: even "basic" runs ConstantFolding which
     // pre-dequantizes weights to Float32 (+480 MB instant WASM spike on iOS).
     graphOptimizationLevel: "disabled",
+    ...(freeDimensionOverrides ? { freeDimensionOverrides } : {}),
+    ...(opts.backend === "webgpu" && enableGraphCapture ? { enableGraphCapture: true } : {}),
     ...opts.sessionOptions,
     executionProviders,
   };
 
-  const rawSession = await ort.InferenceSession.create(modelBytes, sessionOpts);
+  let rawSession: Awaited<ReturnType<RawOrtModule["InferenceSession"]["create"]>>;
+  try {
+    rawSession = await ort.InferenceSession.create(modelBytes, sessionOpts);
+  } catch (err) {
+    if (sessionOpts.enableGraphCapture) {
+      const retryOpts = { ...sessionOpts };
+      delete retryOpts.enableGraphCapture;
+      rawSession = await ort.InferenceSession.create(modelBytes, retryOpts);
+    } else {
+      throw err;
+    }
+  }
   return wrapRawOrtSession(
     ort as unknown as Pick<typeof OrtTypes, "Tensor"> & Pick<RawOrtModule, "Tensor">,
     rawSession,

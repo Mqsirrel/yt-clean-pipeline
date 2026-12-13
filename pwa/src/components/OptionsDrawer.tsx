@@ -32,6 +32,13 @@ interface Props {
   onChangeDualTrack: (next: boolean) => void;
   restoreVoice: boolean;
   onChangeRestoreVoice: (next: boolean) => void;
+  smartBypass?: boolean;
+  onChangeSmartBypass?: (next: boolean) => void;
+  voicePolish?: boolean;
+  onChangeVoicePolish?: (next: boolean) => void;
+  showDesktopRoformer?: boolean;
+  desktopRoformer?: boolean;
+  onChangeDesktopRoformer?: (next: boolean) => void;
 }
 
 export function OptionsDrawer({
@@ -59,6 +66,13 @@ export function OptionsDrawer({
   onChangeDualTrack,
   restoreVoice,
   onChangeRestoreVoice,
+  smartBypass = true,
+  onChangeSmartBypass,
+  voicePolish = false,
+  onChangeVoicePolish,
+  showDesktopRoformer = false,
+  desktopRoformer = false,
+  onChangeDesktopRoformer,
 }: Props) {
   return (
     <div className="border-t border-[var(--border-hairline)] pt-3">
@@ -81,7 +95,7 @@ export function OptionsDrawer({
       </button>
 
       {open && (
-        <div className="mt-3 space-y-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+        <div className="yt-well mt-3 space-y-4 rounded-2xl border border-[var(--border-hairline)] p-4">
           {hasAnyCloud && (
             <div className="space-y-2">
               <p className="text-xs font-medium text-[var(--ink-primary)]">{t.whereToProcess}</p>
@@ -236,6 +250,51 @@ export function OptionsDrawer({
                 type="checkbox"
                 checked={restoreVoice}
                 onChange={(e) => onChangeRestoreVoice(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </label>
+          )}
+
+          {onChangeSmartBypass && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+              <div>
+                <p className="text-xs font-medium text-[var(--ink-primary)]">{t.smartBypassLabel}</p>
+                <p className="text-[11px] text-[var(--ink-secondary)]">{t.smartBypassDesc}</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={smartBypass}
+                onChange={(e) => onChangeSmartBypass(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </label>
+          )}
+
+          {preset === "speech_only" && onChangeVoicePolish && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+              <div>
+                <p className="text-xs font-medium text-[var(--ink-primary)]">{t.voicePolishLabel}</p>
+                <p className="text-[11px] text-[var(--ink-secondary)]">{t.voicePolishDesc}</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={voicePolish}
+                onChange={(e) => onChangeVoicePolish(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </label>
+          )}
+
+          {showDesktopRoformer && preset === "speech_only" && onChangeDesktopRoformer && (
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-3">
+              <div>
+                <p className="text-xs font-medium text-[var(--ink-primary)]">{t.desktopRoformerLabel}</p>
+                <p className="text-[11px] text-[var(--ink-secondary)]">{t.desktopRoformerDesc}</p>
+              </div>
+              <input
+                type="checkbox"
+                checked={desktopRoformer}
+                onChange={(e) => onChangeDesktopRoformer(e.target.checked)}
                 className="h-4 w-4 accent-[var(--accent)]"
               />
             </label>

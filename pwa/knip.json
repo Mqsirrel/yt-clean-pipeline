@@ -1,0 +1,36 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/main.tsx",
+    "src/showcase/main.ts",
+    "worker.ts",
+    "src/workers/separator.worker.ts",
+    "src/workers/opfsWriter.worker.ts",
+    "e2e/*.ts",
+    "e2e/*.mjs",
+    "scripts/*.mjs"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx}",
+    "e2e/**/*.{ts,mjs}",
+    "scripts/**/*.mjs"
+  ],
+  "ignoreExportsUsedInFile": true,
+  "ignoreDependencies": [
+    "tailwindcss",
+    "onnxruntime-common"
+  ],
+  "ignoreBinaries": [
+    "ffmpeg"
+  ],
+  "ignoreIssues": {
+    "src/lib/media.ts": ["exports", "types"],
+    "src/lib/media/types.ts": ["exports"],
+    "src/lib/media/streamHelpers.ts": ["exports"],
+    "src/lib/analyticsWorker.ts": ["exports", "types"],
+    "src/lib/offlineCache.ts": ["exports"],
+    "src/lib/offlineLibrary.ts": ["exports"],
+    "src/workers/separatorCore.ts": ["exports"],
+    "src/workers/smoothFft.ts": ["exports"]
+  }
+}

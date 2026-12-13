@@ -18,20 +18,13 @@ import {
 import { createDiagRunId, logDiag } from "../diagnostics.ts";
 import {
   clearLocalCheckpoint,
-  createLocalCheckpointWriter,
-  LOCAL_CKPT_MIN_DURATION_SEC,
-  replayCheckpointPcmToSource,
+  initAndReplayCheckpoint,
+  prepareStreamCheckpointContext,
   type LocalCheckpointWriter,
-} from "../localCheckpoint.ts";
-import { offlineClient } from "../offlineClient.ts";
-import { stageOriginalFileInOpfs } from "../pendingCloudJob.ts";
-import { isMobileOrIos } from "../platform.ts";
-import { inspectMediaFile } from "./inspect.ts";
-import { runFullDecodeFallback } from "./remux.ts";
-import {
   appendDecodedBufferToPending,
   cloneChannelTail,
   createStreamWriteQueue,
+  createVisibilityPauseTracker,
   getStreamModelUsedLabel,
   isSilentAudioWindow,
   persistStreamCheckpointMeta,
@@ -40,6 +33,10 @@ import {
   setupStreamOutputTracks,
   takePendingFrames,
 } from "./streamHelpers.ts";
+import { offlineClient } from "../offlineClient.ts";
+import { isMobileOrIos } from "../platform.ts";
+import { inspectMediaFile } from "./inspect.ts";
+import { runFullDecodeFallback } from "./remux.ts";
 import {
   createLowRamMp4Target,
   feedPcmInSlices,
@@ -73,6 +70,8 @@ export async function streamSeparateAndRemux(
     sfxGain,
     loudnorm,
     vadGate = true,
+    smartBypass = true,
+    voicePolish = false,
     dualTrack = false,
     denoiseTta = false,
     cascadeSpleeter = false,
@@ -116,6 +115,7 @@ export async function streamSeparateAndRemux(
 
   const runId = params.runId ?? createDiagRunId();
   const tStream0 = performance.now();
+  const visTracker = createVisibilityPauseTracker();
   const isMobile = isMobileOrIos();
   const effectiveLowRam = Boolean(safeLowRam || isMobile);
 
@@ -130,6 +130,7 @@ export async function streamSeparateAndRemux(
   });
 
   if (!canStreamMediabunny || !audioTrack || !chosenCodec) {
+    visTracker.dispose();
     input.dispose();
     if (info.hasVideo && !chosenCodec) {
       logDiag("webcodecs_missing", { runId, hasVideo: true });
@@ -206,37 +207,22 @@ export async function streamSeparateAndRemux(
       totalExpectedFrames > 0 &&
       totalExpectedFrames <= windowFrames + overlapFrames;
 
-    const useCheckpoint = Boolean(
-      (enableCheckpoint || resumeCheckpoint) &&
-        info.durationSec > LOCAL_CKPT_MIN_DURATION_SEC
-    );
-    const ckptId =
-      resumeCheckpoint?.id ??
-      `lc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const pcmOpfsFileName =
-      resumeCheckpoint?.pcmOpfsFileName ?? `ytclean_ckpt_${ckptId}.pcm`;
-    let origOpfsFileName: string | null = resumeCheckpoint?.origOpfsFileName ?? null;
-    const skipLargeOrigStage =
-      !resumeCheckpoint &&
-      (model === "spleeter" || model === "mdx") &&
-      file.size > 80 * 1024 * 1024;
-    let origStageStarted = Boolean(origOpfsFileName) || !useCheckpoint || skipLargeOrigStage;
-    let origStagePromise: Promise<string | null> = Promise.resolve(origOpfsFileName);
-    const ensureOrigStagingStarted = () => {
-      if (origStageStarted) return;
-      origStageStarted = true;
-      origStagePromise = stageOriginalFileInOpfs(file, runId)
-        .then((name) => {
-          if (name) origOpfsFileName = name;
-          return name;
-        })
-        .catch(() => null);
-    };
-    if (useCheckpoint && resumeCheckpoint && !origOpfsFileName) {
-      ensureOrigStagingStarted();
-    }
+    const {
+      useCheckpoint,
+      ckptId,
+      pcmOpfsFileName,
+      getOrigOpfsFileName,
+      getOrigStagePromise,
+      ensureOrigStagingStarted,
+    } = prepareStreamCheckpointContext({
+      file,
+      model,
+      durationSec: info.durationSec,
+      enableCheckpoint,
+      resumeCheckpoint,
+      runId,
+    });
 
-    let ckptWriter: LocalCheckpointWriter | null = null;
     const sink = new AudioBufferSink(audioTrack);
     const pendingChunks: Float32Array[][] = Array.from({ length: outChannels }, () => []);
     let pendingFrames = 0;
@@ -252,36 +238,42 @@ export async function streamSeparateAndRemux(
 
     if (resumeCheckpoint && emittedFrames > 0) {
       onProgress?.(11, "Reading audio…");
-      await replayCheckpointPcmToSource(
-        resumeCheckpoint.pcmOpfsFileName,
-        outChannels,
-        emittedFrames,
-        TARGET_SEPARATION_SAMPLE_RATE,
-        async (channels, sliceEndSec) => {
-          applyStreamingGainInPlace(channels, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
-          await feedPcmInSlices(cleanAudioSource, channels, TARGET_SEPARATION_SAMPLE_RATE);
-          await Promise.all([
-            vPumper?.pumpUpTo(sliceEndSec + 2),
-            origAPumper?.pumpUpTo(sliceEndSec + 2),
-          ]);
-        }
-      );
-      processedInputFrames = Math.round(resumeFromSec * TARGET_SEPARATION_SAMPLE_RATE);
-      logDiag("ckpt_replayed", {
-        runId,
-        emittedFrames,
-        resumeFromSec: Number(resumeFromSec.toFixed(1)),
-      });
     }
-
-    if (useCheckpoint) {
-      ckptWriter = await createLocalCheckpointWriter(pcmOpfsFileName, outChannels, emittedFrames);
-    }
+    const ckptWriter: LocalCheckpointWriter | null = await initAndReplayCheckpoint({
+      useCheckpoint,
+      resumeCheckpoint,
+      pcmOpfsFileName,
+      outChannels,
+      emittedFrames,
+      resumeFromSec,
+      sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
+      onReplaySlice: async (channels, sliceEndSec) => {
+        applyStreamingGainInPlace(channels, gainState, loudnorm, TARGET_SEPARATION_SAMPLE_RATE);
+        await feedPcmInSlices(cleanAudioSource, channels, TARGET_SEPARATION_SAMPLE_RATE);
+        await Promise.all([
+          vPumper?.pumpUpTo(sliceEndSec + 2),
+          origAPumper?.pumpUpTo(sliceEndSec + 2),
+        ]);
+      },
+      onReplayed: (infoReplay) => {
+        processedInputFrames = Math.round(
+          infoReplay.resumeFromSec * TARGET_SEPARATION_SAMPLE_RATE
+        );
+        logDiag("ckpt_replayed", {
+          runId,
+          emittedFrames: infoReplay.emittedFrames,
+          resumeFromSec: Number(infoReplay.resumeFromSec.toFixed(1)),
+        });
+      },
+    });
 
     let decodeMs = 0;
     let totalChunkMs = 0;
     let modelLoadMs = 0;
     let silentSkippedChunks = 0;
+    let bypassedChunks = 0;
+    let mutedChunks = 0;
+    let prevHadMusic = false;
     let lastModelVariant: string | undefined;
     const writeQueue = createStreamWriteQueue();
 
@@ -295,11 +287,11 @@ export async function streamSeparateAndRemux(
         hasVideo: info.hasVideo,
         durationSec: info.durationSec,
         outChannels,
-        preset,
+        preset, model,
         sfxGain,
         loudnorm,
         dualTrack,
-        origOpfsFileName,
+        origOpfsFileName: getOrigOpfsFileName(),
         pcmOpfsFileName,
         emittedFrames,
         resumeFromSec,
@@ -337,6 +329,7 @@ export async function streamSeparateAndRemux(
       if (silentWin) silentSkippedChunks += 1;
 
       const tChunk0 = performance.now();
+      const hiddenBeforeChunk = visTracker.getHiddenMs();
       const sepRes = silentWin
         ? {
             channelData: sliceData.map((arr) => new Float32Array(arr.length)),
@@ -352,6 +345,9 @@ export async function streamSeparateAndRemux(
             loudnorm: isShortClip && isLast && !tailState.clean ? loudnorm : false,
             postCleanup: true,
             vadGate,
+            smartBypass,
+            voicePolish,
+            prevHadMusic,
             denoiseTta,
             cascadeSpleeter,
             lowRam: effectiveLowRam,
@@ -376,8 +372,18 @@ export async function streamSeparateAndRemux(
             signal,
           });
       chunkCount += 1;
+      const chunkAction = "chunkAction" in sepRes ? sepRes.chunkAction : undefined;
+      if (chunkAction === "passthrough") {
+        bypassedChunks += 1;
+        prevHadMusic = false;
+      } else if (chunkAction === "mute") {
+        mutedChunks += 1;
+        prevHadMusic = true;
+      } else if (!silentWin) {
+        prevHadMusic = true;
+      }
       if (chunkCount >= 2 && !isLast) ensureOrigStagingStarted();
-      const rawChunkMs = performance.now() - tChunk0;
+      const rawChunkMs = Math.max(0, performance.now() - tChunk0 - Math.max(0, visTracker.getHiddenMs() - hiddenBeforeChunk));
       totalChunkMs += rawChunkMs;
       const chunkMs = Math.round(rawChunkMs);
       if (thisChunkIdx === 0) {
@@ -521,30 +527,23 @@ export async function streamSeparateAndRemux(
       const { muxMs, muxWaitMs } = writeQueue.getStats();
 
       const totalMs = Math.round(performance.now() - tStream0);
+      const activeMs = Math.max(1, totalMs - Math.round(visTracker.getHiddenMs()));
       const audioDur = info.durationSec || emittedFrames / TARGET_SEPARATION_SAMPLE_RATE;
       logDiag("stream_done", {
-        runId,
-        model,
-        modelVariant: lastModelVariant,
-        backend: finalBackendUsed,
-        channels: outChannels,
-        chunks: chunkCount,
-        silentSkipped: silentSkippedChunks,
-        mode: lowRamTarget.mode,
-        totalMs,
-        modelLoadMs: Math.round(modelLoadMs),
-        decodeMs: Math.round(decodeMs),
+        runId, model, modelVariant: lastModelVariant, backend: finalBackendUsed,
+        channels: outChannels, chunks: chunkCount, silentSkipped: silentSkippedChunks,
+        bypassedChunks, mutedChunks, mode: lowRamTarget.mode, totalMs,
+        modelLoadMs: Math.round(modelLoadMs), decodeMs: Math.round(decodeMs),
         inferMs: Math.max(0, Math.round(totalChunkMs - modelLoadMs)),
-        muxMs: Math.round(muxMs),
-        muxWaitMs: Math.round(muxWaitMs),
-        realTimeFactor: audioDur > 0 ? Number((totalMs / 1000 / audioDur).toFixed(2)) : null,
+        muxMs: Math.round(muxMs), muxWaitMs: Math.round(muxWaitMs),
+        realTimeFactor: audioDur > 0 ? Number((activeMs / 1000 / audioDur).toFixed(2)) : null,
       });
 
       await ckptWriter?.close();
       if (useCheckpoint) {
         await clearLocalCheckpoint({
           pcmOpfsFileName,
-          origOpfsFileName: origOpfsFileName ?? (await origStagePromise),
+          origOpfsFileName: getOrigOpfsFileName() ?? (await getOrigStagePromise()),
         });
       }
 
@@ -571,7 +570,7 @@ export async function streamSeparateAndRemux(
         if (useCheckpoint) {
           await clearLocalCheckpoint({
             pcmOpfsFileName,
-            origOpfsFileName: origOpfsFileName ?? (await origStagePromise),
+            origOpfsFileName: getOrigOpfsFileName() ?? (await getOrigStagePromise()),
           });
         }
       } else {
@@ -591,6 +590,7 @@ export async function streamSeparateAndRemux(
     await lowRamTarget.cleanup();
     throw err;
   } finally {
+    visTracker.dispose();
     input.dispose();
     await offlineClient.releaseSession().catch(() => {});
   }

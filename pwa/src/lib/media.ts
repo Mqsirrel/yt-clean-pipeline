@@ -14,6 +14,7 @@ export {
   type StreamSeparateRemuxResult,
 } from "./media/types.ts";
 export {
+  compactAudioForCloudUpload,
   decodeAudioToPcm,
   extractCompressedAudio,
   inspectMediaFile,

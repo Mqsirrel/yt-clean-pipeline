@@ -4,8 +4,8 @@ import {
   type LocalCheckpoint,
 } from "../localCheckpoint.ts";
 import { streamSeparateAndRemux } from "../media.ts";
+import { getModelEntry, type OfflineModelId } from "../modelsManifest.ts";
 import { LS_INFLIGHT_SEP } from "../smartRouter.ts";
-import type { OfflineModelId } from "../../workers/separator.worker.ts";
 import type { ProgressFn, ProviderOutcome } from "./types.ts";
 
 export interface RunDeviceJobParams {
@@ -17,6 +17,8 @@ export interface RunDeviceJobParams {
   sfxGain: number;
   loudnorm: boolean;
   vadGate?: boolean;
+  smartBypass?: boolean;
+  voicePolish?: boolean;
   dualTrack: boolean;
   cascadeSpleeter: boolean;
   safeLowRam: boolean;
@@ -51,6 +53,8 @@ export async function runDeviceJob(params: RunDeviceJobParams): Promise<Provider
     sfxGain: params.sfxGain,
     loudnorm: params.loudnorm,
     vadGate: params.vadGate,
+    smartBypass: params.smartBypass,
+    voicePolish: params.voicePolish,
     dualTrack: params.dualTrack,
     cascadeSpleeter: params.cascadeSpleeter,
     safeLowRam: params.safeLowRam,
@@ -67,10 +71,29 @@ export async function runDeviceJob(params: RunDeviceJobParams): Promise<Provider
 export interface ResumeDeviceCheckpointParams {
   checkpoint: LocalCheckpoint;
   safeLowRam: boolean;
+  hasWebGpu?: boolean;
   runId: string;
   signal: AbortSignal;
   onProgress: ProgressFn;
   onClearPendingCheckpoint: () => void;
+}
+
+/**
+ * Pick a safe model for resuming an interrupted on-device job without falling back to slow MRX on speech_only.
+ */
+export function resolveResumeCheckpointModel(
+  ckpt: LocalCheckpoint,
+  safeLowRam: boolean,
+  hasWebGpu: boolean
+): OfflineModelId {
+  if (ckpt.preset === "speech_sfx") return "mrx";
+  if (safeLowRam) return hasWebGpu ? "mdx" : "spleeter";
+  if (ckpt.model) {
+    const entry = getModelEntry(ckpt.model);
+    if (!entry.webGpuOnly || hasWebGpu) return ckpt.model;
+    return "spleeter";
+  }
+  return hasWebGpu ? "mdx" : "spleeter";
 }
 
 /**
@@ -96,7 +119,7 @@ export async function resumeDeviceCheckpointJob(
   const remuxed = await streamSeparateAndRemux({
     file: origFile,
     baseName: ckpt.title,
-    model: "mrx",
+    model: resolveResumeCheckpointModel(ckpt, params.safeLowRam, Boolean(params.hasWebGpu)),
     preset: ckpt.preset,
     sfxGain: ckpt.sfxGain,
     loudnorm: ckpt.loudnorm,

@@ -6,9 +6,13 @@ import {
   MODEL_IDS,
   MODELS_MANIFEST,
   estimateModelDurationSec,
+  getGtcrnRestorerEntry,
   getModelEntry,
   getModelUpstreamsMap,
+  getMusicDetectorEntry,
   getSameOriginFastMrxRoute,
+  getSameOriginGtcrnRoute,
+  getSameOriginMadRoute,
   getSameOriginModelRoute,
   getSameOriginVadRoute,
   getSileroVadEntry,
@@ -19,8 +23,18 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const pwaRoot = join(__dirname, "../../..");
 
 describe("models.manifest.json & modelsManifest helpers", () => {
-  it("exposes all 5 models with valid SHA-256 and build commands for bundled artifacts", () => {
-    expect(MODEL_IDS).toEqual(["spleeter", "mdx", "kim", "mrx", "tiger"]);
+  it("exposes all v3 models with valid SHA-256 and build commands for bundled artifacts", () => {
+    expect(MODEL_IDS).toEqual([
+      "spleeter",
+      "mdx",
+      "kim",
+      "mrx",
+      "tiger",
+      "vocft",
+      "insthq5",
+      "scnet",
+      "roformer",
+    ]);
     expect(MODELS_MANIFEST.version).toBe(1);
 
     for (const id of MODEL_IDS) {
@@ -40,6 +54,9 @@ describe("models.manifest.json & modelsManifest helpers", () => {
         expect(entry.fastVariant.buildCommand).toBeTruthy();
       }
     }
+    const dp = getModelEntry("dual_prior");
+    expect(dp.id).toBe("dual_prior");
+    expect(dp.sizeBytes).toBeGreaterThan(25_000_000);
   });
 
   it("builds exact SPLIT_MODELS and MODEL_UPSTREAMS maps for worker.ts", () => {
@@ -47,15 +64,42 @@ describe("models.manifest.json & modelsManifest helpers", () => {
       "/models/spleeter/spleeter-wiener.fp16.onnx": 3,
       "/models/kim/kim-vocal2.fp16.onnx": 3,
       "/models/mrx/mrx-dq.int8.onnx": 2,
+      "/models/vocft/voc-ft.fp16.onnx": 2,
+      "/models/insthq5/inst-hq5.fp16.onnx": 2,
     });
     expect(getModelUpstreamsMap()).toEqual({
       "/models/mrx/mrx.int8.onnx":
         "https://huggingface.co/audiojs/mrx/resolve/dedc823a0bea2ed085d19e8b7f32589d35169ee8/mrx.int8.onnx",
       "/models/tiger/tiger.int8.onnx":
         "https://huggingface.co/audiojs/tiger-dnr/resolve/1c959ab7ff8794dc5663b104ba301687ab95d2ab/tiger.int8.onnx",
+      "/models/roformer/mel-roformer.fp16.onnx":
+        "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.fp16.onnx",
+      "/models/roformer/mel-roformer.engine.json":
+        "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.engine.json",
+      "/models/roformer/mel-roformer.engine.bin":
+        "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.engine.bin",
     });
     expect(getSameOriginModelRoute("mdx")).toBe("/models/mdx/mdx-9703.fp16.onnx");
+    expect(getSameOriginModelRoute("vocft")).toBe("/models/vocft/voc-ft.fp16.onnx");
+    expect(getSameOriginModelRoute("scnet")).toBe("/models/scnet/scnet.int8.onnx");
     expect(getSameOriginFastMrxRoute()).toBe("/models/mrx/mrx-dq.int8.onnx");
+  });
+
+  it("checks bundled auxiliary models (Silero VAD, YAMNet MAD, GTCRN Restorer)", () => {
+    const vad = getSileroVadEntry();
+    expect(vad.bundled).toBe(true);
+    expect(vad.sizeBytes).toBeLessThan(24 * 1024 * 1024);
+    expect(getSameOriginVadRoute()).toBe("/models/vad/silero_vad.onnx");
+
+    const mad = getMusicDetectorEntry();
+    expect(mad?.bundled).toBe(true);
+    expect(mad?.sizeBytes).toBeLessThan(24 * 1024 * 1024);
+    expect(getSameOriginMadRoute()).toBe("/models/mad/music_detector.int8.onnx");
+
+    const gtcrn = getGtcrnRestorerEntry();
+    expect(gtcrn?.bundled).toBe(true);
+    expect(gtcrn?.sizeBytes).toBeLessThan(1_000_000);
+    expect(getSameOriginGtcrnRoute()).toBe("/models/restorer/gtcrn.onnx");
   });
 
   it("estimates processing duration consistently across WebGPU, WASM, and low-RAM modes", () => {

@@ -65,6 +65,8 @@ export interface StreamSeparateRemuxParams {
   sfxGain: number;
   loudnorm: boolean;
   vadGate?: boolean;
+  smartBypass?: boolean;
+  voicePolish?: boolean;
   dualTrack?: boolean;
   denoiseTta?: boolean;
   cascadeSpleeter?: boolean;

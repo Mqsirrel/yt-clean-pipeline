@@ -14,6 +14,8 @@ const MIME_MAP = {
   ".css": "text/css; charset=utf-8",
   ".wasm": "application/wasm",
   ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
   ".json": "application/json; charset=utf-8",
   ".webmanifest": "application/manifest+json",
   ".onnx": "application/octet-stream",
@@ -42,6 +44,8 @@ const server = createServer((req, res) => {
     pathname.startsWith("/ort/") ||
     pathname.startsWith("/assets/") ||
     pathname.startsWith("/models/") ||
+    pathname.startsWith("/icons/") ||
+    pathname.startsWith("/images/") ||
     pathname === "/sw.js" ||
     pathname === "/manifest.webmanifest" ||
     pathname === "/icon.svg" ||

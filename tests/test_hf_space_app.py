@@ -388,3 +388,97 @@ def test_notify_push_relay_and_separate_push_token(tmp_path: Path) -> None:
     meta = json.loads(meta_json)
     assert meta["push_notified"] is True
 
+
+def test_mix_stems_music_cross_inhibition_and_transparent_limiter() -> None:
+    app = _load_hf_app()
+    sr = 44100
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    speech = np.zeros((2, sr // 2), dtype=np.float32)
+    music = np.tile(0.3 * np.sin(2.0 * np.pi * 250.0 * t), (2, 1))
+    sfx_bleed = music.copy()
+    sfx_pure = np.tile(0.3 * np.sin(2.0 * np.pi * 3200.0 * t), (2, 1))
+
+    out_bleed = app.mix_stems(speech, sfx_bleed, sfx_gain=1.0, music=music, music_inhibit=1.5)
+    out_pure = app.mix_stems(speech, sfx_pure, sfx_gain=1.0, music=music, music_inhibit=1.5)
+    assert float(np.sqrt(np.mean(out_bleed[:, 2048:-2048] ** 2))) < 0.12
+    assert float(np.sqrt(np.mean(out_pure[:, 2048:-2048] ** 2))) > 0.18
+
+    # Soft-knee limiter preserves signals below 0.85 linearly while clamping peaks <= 0.98
+    hot = app.mix_stems(
+        np.array([[0.3, -0.8, 1.4, -1.4]], dtype=np.float32),
+        np.zeros((1, 4), dtype=np.float32),
+        sfx_gain=0.0,
+    )
+    assert np.allclose(hot[0, :2], [0.3, -0.8], atol=1e-6)
+    assert float(np.max(np.abs(hot))) <= 0.98
+
+
+def test_hf_cpu_pre_gpu_music_slicer_reduces_quota_and_bypasses_pure_speech(tmp_path: Path) -> None:
+    import soundfile as sf
+    app = _load_hf_app()
+    import music_slicer
+
+    sr = 44100
+    n_total = sr * 8
+    t = np.arange(n_total, dtype=np.float32) / sr
+    # 0..5.2s: multi-formant speech-band stack (10+ partials inside 250-3200 Hz -> sp_ratio~1.0, peak_to_mean<<35, zero side),
+    # 5.5..8.0s: wide sub-bass + tonal stereo music bed
+    freqs_sp = (280.0, 410.0, 560.0, 740.0, 950.0, 1180.0, 1420.0, 1730.0, 2100.0, 2550.0, 3050.0)
+    speech_like = sum(np.sin(2.0 * np.pi * f * t) for f in freqs_sp).astype(np.float32) * 0.03
+    chL = speech_like.copy()
+    chR = speech_like.copy()
+    sub = 0.35 * np.sin(2.0 * np.pi * 55.0 * t)
+    mus_side = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    s0 = int(5.5 * sr)
+    chL[s0:] += sub[s0:] + mus_side[s0:]
+    chR[s0:] += sub[s0:] - mus_side[s0:]
+    audio_ch = np.stack([chL, chR], axis=0)
+
+    scan = music_slicer.scan_music_slices(audio_ch, sr, preset="speech_only")
+    assert abs(scan.total_sec - 8.0) < 0.05
+    assert len(scan.separate_spans) >= 1
+    assert scan.music_bearing_sec < scan.total_sec
+
+    slices = [audio_ch[:, s:e] * 0.5 for s, e in scan.separate_spans]
+    stitched = music_slicer.stitch_sliced_separation(audio_ch, slices, scan)
+    assert stitched.shape == audio_ch.shape
+    # Pure speech start must remain lossless (untouched)
+    assert np.allclose(stitched[:, : int(0.4 * sr)], audio_ch[:, : int(0.4 * sr)], atol=1e-5)
+
+    # End-to-end HF separate() bypasses @spaces.GPU completely for pure silence >= 2.5s
+    app = _load_hf_app()
+    pure_sil = np.zeros((int(2.5 * sr), 2), dtype=np.float32)
+    wav_path = tmp_path / "pure_speech_like.wav"
+    sf.write(wav_path, pure_sil, sr)
+    with patch.object(app, "_separate_on_gpu", side_effect=AssertionError("GPU should not be called")):
+        m4a_out, meta_json = app.separate(str(wav_path), preset="speech_only", loudnorm=False, smart_bypass=True)
+    meta = json.loads(meta_json)
+    assert meta["reserved_gpu_sec"] == 0
+    assert "mad_cpu_bypass" in meta["model_used"]
+    assert Path(m4a_out).is_file()
+
+
+def test_hf_presets_match_pwa_union_and_eval_regression_gate() -> None:
+    app = _load_hf_app()
+    hf_ts = (Path(__file__).resolve().parent.parent / "pwa" / "src" / "lib" / "hfSpace.ts").read_text(
+        encoding="utf-8"
+    )
+    for preset in ("speech_sfx", "speech_sfx_turbo", "speech_only"):
+        assert f'"{preset}"' in hf_ts
+        spec = app.select_preset_spec(preset)
+        assert "mode" in spec
+
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "pwa" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from eval_regression import check_baseline_regression
+
+    baseline = {"voc_ft_v3": {"speech_0db": {"sdr": 14.5}, "musdb": {"sdr": 10.2}}}
+    ok = {"voc_ft_v3": {"speech_0db": {"sdr": 14.2}, "musdb": {"sdr": 10.3}}}
+    bad = {"voc_ft_v3": {"speech_0db": {"sdr": 13.7}, "musdb": {"sdr": 10.2}}}
+    assert check_baseline_regression(ok, baseline, max_sdr_drop=0.5) == []
+    failures = check_baseline_regression(bad, baseline, max_sdr_drop=0.5)
+    assert len(failures) == 1
+    assert "voc_ft_v3.speech_0db" in failures[0]
+
+

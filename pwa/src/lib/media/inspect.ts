@@ -9,8 +9,9 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
+  QUALITY_MEDIUM,
 } from "mediabunny";
-import { resampleLinear } from "../audioMath.ts";
+import { resamplePolyphase } from "../resampler.ts";
 import {
   LONG_MONO_THRESHOLD_SEC,
   MAX_CLOUD_AUDIO_UPLOAD_BYTES,
@@ -178,6 +179,7 @@ export async function extractCompressedAudio(
       output,
       tracks: "primary",
       video: { discard: true },
+      audio: { quality: QUALITY_MEDIUM },
       showWarnings: false,
     });
     if (!conversion.isValid) {
@@ -212,6 +214,60 @@ export async function extractCompressedAudio(
       hasVideo: true,
       durationSec: info.durationSec,
     };
+  } finally {
+    input.dispose();
+  }
+}
+
+/**
+ * Compress large uncompressed audio files (> 15 MB WAV/FLAC) into compact 128 kbps AAC
+ * prior to Cloud GPU upload, cutting upload time by 4x-8x with graceful original fallback.
+ */
+export async function compactAudioForCloudUpload(
+  file: File,
+  onProgress?: (pct: number, message: string) => void
+): Promise<{ audioBlob: Blob; filename: string }> {
+  if (file.size <= 15 * 1024 * 1024) {
+    return { audioBlob: file, filename: file.name };
+  }
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith(".wav") && !lower.endsWith(".flac") && !file.type.includes("wav")) {
+    return { audioBlob: file, filename: file.name };
+  }
+  const input = new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(file),
+  });
+  try {
+    const target = new BufferTarget();
+    const output = new Output({
+      format: new Mp4OutputFormat({ fastStart: false }),
+      target,
+    });
+    const conversion = await Conversion.init({
+      input,
+      output,
+      tracks: "primary",
+      video: { discard: true },
+      audio: { quality: QUALITY_MEDIUM },
+      showWarnings: false,
+    });
+    if (!conversion.isValid) {
+      return { audioBlob: file, filename: file.name };
+    }
+    conversion.onProgress = (p) => {
+      onProgress?.(6 + Math.round(p * 12), "Compressing audio for fast cloud upload…");
+    };
+    await conversion.execute();
+    if (target.buffer && target.buffer.byteLength > 0 && target.buffer.byteLength < file.size) {
+      return {
+        audioBlob: new Blob([target.buffer], { type: "audio/mp4" }),
+        filename: "compact_upload.m4a",
+      };
+    }
+    return { audioBlob: file, filename: file.name };
+  } catch {
+    return { audioBlob: file, filename: file.name };
   } finally {
     input.dispose();
   }
@@ -278,14 +334,14 @@ export async function decodeAudioToPcm(
               mono[i] += src[i] * scale;
             }
           }
-          const resampled = resampleLinear(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+          const resampled = resamplePolyphase(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
           chunksPerChannel[0].push(resampled);
           totalFrames += resampled.length;
         } else {
           let addedFrames = 0;
           for (let ch = 0; ch < outChannels; ch++) {
             const copy = new Float32Array(buf.getChannelData(Math.min(ch, bufCh - 1)));
-            const resampled = resampleLinear(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+            const resampled = resamplePolyphase(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
             chunksPerChannel[ch].push(resampled);
             if (ch === 0) addedFrames = resampled.length;
           }
@@ -368,13 +424,13 @@ export async function decodeAudioToPcm(
           mono[i] += src[startSample + i] * scale;
         }
       }
-      channelData.push(resampleLinear(mono, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
+      channelData.push(resamplePolyphase(mono, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
     } else {
       for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
         const sliced = new Float32Array(
           decoded.getChannelData(ch).subarray(startSample, startSample + sliceLen)
         );
-        channelData.push(resampleLinear(sliced, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
+        channelData.push(resamplePolyphase(sliced, decoded.sampleRate, TARGET_SEPARATION_SAMPLE_RATE));
       }
     }
     return {

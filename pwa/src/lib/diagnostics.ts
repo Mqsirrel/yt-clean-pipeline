@@ -302,6 +302,7 @@ function updateRunSummaries(
     case "job_done":
     case "cloud_resume_done":
     case "ckpt_resume_done":
+    case "live_watch_stop":
       run.status = "done";
       if (num("elapsedSec") !== undefined && run.totalMs === undefined) {
         run.totalMs = Math.round(num("elapsedSec")! * 1000);
@@ -324,8 +325,7 @@ function updateRunSummaries(
     case "job_cancelled":
       run.status = "cancelled";
       break;
-    default:
-      break;
+    default: break;
   }
 
   writeRawJsonArray(LS_DIAG_RUNS, runs, MAX_DIAG_RUNS, MAX_RUNS_STORAGE_BYTES);

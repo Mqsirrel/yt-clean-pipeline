@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   applySoftBleedGateInPlace,
+  applySoftPeakLimiterInPlace,
   applyStreamingGainInPlace,
   applySubBassHighPassInPlace,
+  computeSpeechGatedRms,
   crossfadeWindowInto,
   encodeWavBlob,
   mixAndNormalizeStems,
@@ -132,4 +134,40 @@ describe("streaming audioMath", () => {
     }
   });
 
+  it("avoids boosting sparse speech into clipping and keeps peaks below knee 100% linear", () => {
+    const sr = 44100;
+    const total = sr; // 1.0s: 75% silence + 25% speech at ~-18 dBFS RMS
+    const sparse = new Float32Array(total);
+    const speechStart = Math.round(sr * 0.75);
+    const amp = Math.pow(10, -18 / 20) * Math.SQRT2; // sine RMS = -18 dBFS
+    for (let i = speechStart; i < total; i++) {
+      sparse[i] = amp * Math.sin((2 * Math.PI * 300 * i) / sr);
+    }
+
+    const gatedRms = computeSpeechGatedRms([sparse], sr, -45);
+    expect(20 * Math.log10(gatedRms)).toBeCloseTo(-18, 0);
+
+    const normed = mixAndNormalizeStems([sparse], null, {
+      preset: "speech_only",
+      sfxGain: 0,
+      loudnorm: true,
+      sampleRate: sr,
+    });
+    // Should stay ~0 dB gain (peak remains near ~0.18 instead of clipping)
+    let peak = 0;
+    for (const v of normed[0]) {
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+    expect(peak).toBeLessThan(0.25);
+
+    // Limiter keeps samples <= 0.85 exact while capping spikes > 0.96
+    const sig = new Float32Array([0.4, -0.7, 0.84, 1.5, -1.5]);
+    applySoftPeakLimiterInPlace([sig], 0.96, 0.85);
+    expect(sig[0]).toBeCloseTo(0.4, 6);
+    expect(sig[1]).toBeCloseTo(-0.7, 6);
+    expect(sig[2]).toBeCloseTo(0.84, 6);
+    expect(Math.abs(sig[3])).toBeLessThan(0.96);
+    expect(Math.abs(sig[4])).toBeLessThan(0.96);
+  });
 });

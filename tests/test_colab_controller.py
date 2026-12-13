@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import subprocess
 import sys
@@ -1033,3 +1032,111 @@ def test_roformer_fp16_mutex_trapezoidal_vad_batch_and_notebook_fast_boot(
         "uv",
     ):
         assert token in nb_src
+
+
+def _assert_matches_json_schema(payload: dict, schema: dict) -> None:
+    for req in schema.get("required", []):
+        assert req in payload, f"Missing required contract key: {req}"
+    for key, spec in schema.get("properties", {}).items():
+        if key not in payload:
+            continue
+        val = payload[key]
+        allowed = spec.get("type")
+        types_list = allowed if isinstance(allowed, list) else ([allowed] if allowed else [])
+        if types_list:
+            if val is None:
+                actual = "null"
+            elif isinstance(val, bool):
+                actual = "boolean"
+            elif isinstance(val, int):
+                actual = "integer"
+            elif isinstance(val, float):
+                actual = "number"
+            elif isinstance(val, str):
+                actual = "string"
+            else:
+                actual = type(val).__name__
+            assert actual in types_list or ("number" in types_list and actual == "integer"), (
+                f"{key}: expected {types_list}, got {actual}"
+            )
+        if "enum" in spec:
+            assert val in spec["enum"], f"{key}: {val!r} not in {spec['enum']}"
+        if isinstance(val, int | float) and not isinstance(val, bool):
+            if "minimum" in spec:
+                assert val >= spec["minimum"]
+            if "maximum" in spec:
+                assert val <= spec["maximum"]
+
+
+def test_controller_and_tunnel_match_shared_contracts(tmp_path: Path) -> None:
+    contracts = ROOT / "contracts"
+    status_schema = json.loads((contracts / "colab-status.schema.json").read_text(encoding="utf-8"))
+    tunnel_schema = json.loads((contracts / "colab-tunnel-job.schema.json").read_text(encoding="utf-8"))
+
+    healthy = {"on": False}
+
+    async def fake_probe(url: str):
+        if healthy["on"] and url == "https://c.trycloudflare.com":
+            return {"ok": True, "gpuName": "Tesla T4", "modelReady": True, "activeJobs": 0, "queueDepth": 0, "idleSec": 0}
+        return None
+
+    def fake_run_colab(args: list[str], timeout: float = 60.0):
+        if args[0] == "exec":
+            healthy["on"] = True
+            return _make_cp(
+                args,
+                stdout=f"{READY_SENTINEL}{json.dumps({'tunnel_url': 'https://c.trycloudflare.com', 'gpu_name': 'Tesla T4', 'model_ready': True})}\n",
+            )
+        return _make_cp(args, stdout="ok")
+
+    store = SessionStateStore(local_path=tmp_path / "state.json")
+    ctrl_app = create_controller_app(
+        state_store=store,
+        run_colab_fn=fake_run_colab,
+        probe_health_fn=fake_probe,
+        oauth_check_fn=lambda: (True, "OK"),
+        app_access_key="k",
+        internal_secret="s",
+    )
+    with TestClient(ctrl_app) as client:
+        sleeping = client.get("/status", headers={"Authorization": "Bearer k"})
+        assert sleeping.status_code == 200
+        _assert_matches_json_schema(sleeping.json(), status_schema)
+
+        woke = client.post("/wake", headers={"Authorization": "Bearer k"})
+        assert woke.status_code == 200
+        _assert_matches_json_schema(woke.json(), status_schema)
+
+    def fake_sep(*, output_path: Path, **_kw):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"FAKE_M4A")
+        return "DBS-TIGER-DnR", "Tesla T4"
+
+    tunnel_app = create_tunnel_app(
+        session_token="tok",
+        idle_timeout_sec=720,
+        enable_warmup=False,
+        idle_check_interval_sec=60.0,
+        separation_fn=fake_sep,
+    )
+    with TestClient(tunnel_app) as tclient:
+        health = tclient.get("/health")
+        assert health.status_code == 200
+        _assert_matches_json_schema(health.json(), tunnel_schema["definitions"]["health"])
+
+        created = tclient.post(
+            "/jobs",
+            headers={"X-Session-Token": "tok"},
+            files={"file": ("clip.m4a", b"fake-audio-bytes", "audio/mp4")},
+        )
+        assert created.status_code == 202
+        created_json = created.json()
+        _assert_matches_json_schema(created_json, tunnel_schema["definitions"]["jobCreate"])
+
+        job_stat = tclient.get(
+            f"/jobs/{created_json['jobId']}",
+            headers={"X-Session-Token": "tok"},
+        )
+        assert job_stat.status_code == 200
+        _assert_matches_json_schema(job_stat.json(), tunnel_schema["definitions"]["jobStatus"])
+

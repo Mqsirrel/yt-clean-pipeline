@@ -11,8 +11,12 @@ import {
   QUALITY_HIGH,
   StreamTarget,
 } from "mediabunny";
-import { resampleLinear } from "../audioMath.ts";
-import { saveLocalCheckpoint, type LocalCheckpoint } from "../localCheckpoint.ts";
+import { resamplePolyphase } from "../resampler.ts";
+import {
+  LOCAL_CKPT_MIN_DURATION_SEC,
+  saveLocalCheckpoint,
+  type LocalCheckpoint,
+} from "../localCheckpoint.ts";
 import { getModelEntry, type OfflineModelId } from "../modelsManifest.ts";
 import { InterleavedPacketPumper, prepareDualOriginalAudioTrack } from "./target.ts";
 import {
@@ -40,7 +44,7 @@ export function resolveStreamWindowConfig(
   if (model === "spleeter") {
     return { winSec: safeLowRam ? 5.94 : 11.88, ovSec: 0.4, yieldMs: 0 };
   }
-  if (model === "mdx") {
+  if (model === "mdx" || model === "vocft" || model === "dual_prior") {
     return effectiveLowRam
       ? { winSec: 2.97, ovSec: 0.25, yieldMs: 0 }
       : { winSec: 5.94, ovSec: 0.4, yieldMs: 0 };
@@ -49,6 +53,12 @@ export function resolveStreamWindowConfig(
     return effectiveLowRam
       ? { winSec: 2.97, ovSec: 0.25, yieldMs: 4 }
       : { winSec: 5.94, ovSec: 0.4, yieldMs: 0 };
+  }
+  if (model === "roformer") {
+    return { winSec: 8.0, ovSec: 0.8, yieldMs: 0 };
+  }
+  if (model === "scnet") {
+    return { winSec: 5.92, ovSec: 0.5, yieldMs: 0 };
   }
   if (model === "mrx") {
     return safeLowRam
@@ -159,7 +169,7 @@ export function appendDecodedBufferToPending(
         mono[i] += src[skipSamples + i] * scale;
       }
     }
-    const resampled = resampleLinear(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+    const resampled = resamplePolyphase(mono, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
     pendingChunks[0].push(resampled);
     return resampled.length;
   }
@@ -168,7 +178,7 @@ export function appendDecodedBufferToPending(
   for (let ch = 0; ch < outChannels; ch++) {
     const rawCh = buf.getChannelData(Math.min(ch, bufCh - 1));
     const copy = new Float32Array(skipSamples > 0 ? rawCh.subarray(skipSamples) : rawCh);
-    const resampled = resampleLinear(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
+    const resampled = resamplePolyphase(copy, srcRate, TARGET_SEPARATION_SAMPLE_RATE);
     pendingChunks[ch].push(resampled);
     if (ch === 0) addedFrames = resampled.length;
   }
@@ -328,6 +338,109 @@ export function prependOverlapTail(
   });
 }
 
+export {
+  replayCheckpointPcmToSource,
+  createLocalCheckpointWriter,
+  clearLocalCheckpoint,
+  LOCAL_CKPT_MIN_DURATION_SEC,
+  type LocalCheckpointWriter,
+} from "../localCheckpoint.ts";
+
+/**
+ * Initialize checkpoint writer and replay previously emitted PCM frames on resume.
+ */
+export async function initAndReplayCheckpoint(params: {
+  useCheckpoint: boolean;
+  resumeCheckpoint?: LocalCheckpoint;
+  pcmOpfsFileName: string;
+  outChannels: number;
+  emittedFrames: number;
+  resumeFromSec: number;
+  sampleRate: number;
+  onReplaySlice: (channels: Float32Array[], sliceEndSec: number) => Promise<void>;
+  onReplayed?: (info: { emittedFrames: number; resumeFromSec: number }) => void;
+}): Promise<import("../localCheckpoint.ts").LocalCheckpointWriter | null> {
+  const {
+    useCheckpoint,
+    resumeCheckpoint,
+    pcmOpfsFileName,
+    outChannels,
+    emittedFrames,
+    resumeFromSec,
+    sampleRate,
+    onReplaySlice,
+    onReplayed,
+  } = params;
+  const { createLocalCheckpointWriter, replayCheckpointPcmToSource } = await import(
+    "../localCheckpoint.ts"
+  );
+  if (resumeCheckpoint && emittedFrames > 0) {
+    await replayCheckpointPcmToSource(
+      resumeCheckpoint.pcmOpfsFileName,
+      outChannels,
+      emittedFrames,
+      sampleRate,
+      onReplaySlice
+    );
+    onReplayed?.({ emittedFrames, resumeFromSec });
+  }
+  if (!useCheckpoint) return null;
+  return createLocalCheckpointWriter(pcmOpfsFileName, outChannels, emittedFrames);
+}
+
+/**
+ * Compute initial checkpoint paths, resume offsets, and lazy OPFS original-file staging callback.
+ */
+export function prepareStreamCheckpointContext(params: {
+  file: File;
+  model: OfflineModelId;
+  durationSec: number;
+  enableCheckpoint: boolean;
+  resumeCheckpoint?: LocalCheckpoint;
+  runId: string;
+}) {
+  const { file, model, durationSec, enableCheckpoint, resumeCheckpoint, runId } = params;
+  const useCheckpoint = Boolean(
+    (enableCheckpoint || resumeCheckpoint) && durationSec > LOCAL_CKPT_MIN_DURATION_SEC
+  );
+  const ckptId =
+    resumeCheckpoint?.id ?? `lc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const pcmOpfsFileName =
+    resumeCheckpoint?.pcmOpfsFileName ?? `ytclean_ckpt_${ckptId}.pcm`;
+  let origOpfsFileName: string | null = resumeCheckpoint?.origOpfsFileName ?? null;
+  const skipLargeOrigStage =
+    !resumeCheckpoint &&
+    (model === "spleeter" || model === "mdx") &&
+    file.size > 80 * 1024 * 1024;
+  let origStageStarted = Boolean(origOpfsFileName) || !useCheckpoint || skipLargeOrigStage;
+  let origStagePromise: Promise<string | null> = Promise.resolve(origOpfsFileName);
+  const ensureOrigStagingStarted = () => {
+    if (origStageStarted) return;
+    origStageStarted = true;
+    import("../pendingCloudJob.ts")
+      .then(({ stageOriginalFileInOpfs }) => {
+        origStagePromise = stageOriginalFileInOpfs(file, runId)
+          .then((name) => {
+            if (name) origOpfsFileName = name;
+            return name;
+          })
+          .catch(() => null);
+      })
+      .catch(() => {});
+  };
+  if (useCheckpoint && resumeCheckpoint && !origOpfsFileName) {
+    ensureOrigStagingStarted();
+  }
+  return {
+    useCheckpoint,
+    ckptId,
+    pcmOpfsFileName,
+    getOrigOpfsFileName: () => origOpfsFileName,
+    getOrigStagePromise: () => origStagePromise,
+    ensureOrigStagingStarted,
+  };
+}
+
 /**
  * Persist incremental local checkpoint metadata during long streaming runs.
  */
@@ -339,4 +452,47 @@ export function persistStreamCheckpointMeta(
     sampleRate: TARGET_SEPARATION_SAMPLE_RATE,
     createdAt: Date.now(),
   });
+}
+
+/**
+ * Track time spent with the page hidden (`document.visibilityState === "hidden"`)
+ * so background suspension gaps are excluded from active inference and RTF timing.
+ */
+export function createVisibilityPauseTracker(): {
+  getHiddenMs: () => number;
+  dispose: () => void;
+} {
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") {
+    return { getHiddenMs: () => 0, dispose: () => {} };
+  }
+  let hiddenAccMs = 0;
+  let hiddenStart: number | null =
+    document.visibilityState === "hidden" ? performance.now() : null;
+  let disposed = false;
+
+  const onVisibilityChange = () => {
+    if (disposed) return;
+    const now = performance.now();
+    if (document.visibilityState === "hidden") {
+      if (hiddenStart === null) hiddenStart = now;
+    } else if (hiddenStart !== null) {
+      hiddenAccMs += Math.max(0, now - hiddenStart);
+      hiddenStart = null;
+    }
+  };
+
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  return {
+    getHiddenMs: () =>
+      hiddenAccMs + (hiddenStart !== null ? Math.max(0, performance.now() - hiddenStart) : 0),
+    dispose: () => {
+      if (disposed) return;
+      if (hiddenStart !== null) {
+        hiddenAccMs += Math.max(0, performance.now() - hiddenStart);
+        hiddenStart = null;
+      }
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    },
+  };
 }

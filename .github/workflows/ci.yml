@@ -26,9 +26,17 @@ jobs:
         working-directory: pwa
         run: npm ci
 
-      - name: Run typecheck, Vitest, and size ratchet
+      - name: Run typecheck, lint, invariants, Vitest, and size ratchet
         working-directory: pwa
         run: npm run check
+
+      - name: Check unused files, exports, and dependencies
+        working-directory: pwa
+        run: npm run check:knip
+
+      - name: Build PWA and verify dist bundle invariants
+        working-directory: pwa
+        run: npm run build && npm run verify:dist
 
   webkit-e2e:
     runs-on: ubuntu-latest
@@ -76,8 +84,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install cloud test dependencies
-        run: python -m pip install --upgrade pip && pip install pytest pytest-asyncio fastapi httpx python-multipart numpy soundfile
+      - name: Install cloud test dependencies (pinned)
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            "pytest==8.3.5" \
+            "pytest-asyncio==0.24.0" \
+            "ruff==0.11.0" \
+            "fastapi==0.115.12" \
+            "httpx==0.28.1" \
+            "python-multipart==0.0.20" \
+            "numpy==2.2.3" \
+            "soundfile==0.13.1"
+
+      - name: Lint active Python modules
+        run: ruff check colab-controller hf-space tests/test_colab_controller.py tests/test_hf_space_app.py
 
       - name: Run active cloud tests
         run: pytest -q tests/test_colab_controller.py tests/test_hf_space_app.py

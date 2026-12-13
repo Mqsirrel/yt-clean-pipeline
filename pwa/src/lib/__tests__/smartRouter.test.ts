@@ -51,8 +51,8 @@ describe("smartRouter", () => {
     expect(planBest.offlineModel).toBe("mrx");
     expect(planBest.needsFirstTimeDownload).toBe(true);
 
-    // speech_only routes to MDX-9703 (balanced) or Kim Vocal 2 (high) when WebGPU + !safeLowRam,
-    // or Spleeter when no-WebGPU / safeLowRam / offline-without-mdx
+    // speech_only v3 routing: Voc_FT (balanced WebGPU), Dual-Prior (high WebGPU),
+    // Desktop RoFormer (opt-in non-mobile WebGPU), SCNet (WASM CPU), Spleeter (safeLowRam WASM / offline)
     const planSpeechOnlyBalanced = resolveProcessingPlan({
       mode: "auto",
       quality: "balanced",
@@ -60,9 +60,9 @@ describe("smartRouter", () => {
       durationSec: 45,
       isOnline: true,
       hasCloudSpace: false,
-      cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: true },
+      cacheStatus: { spleeter: true, mdx: true, kim: true, vocft: true, mrx: false, tiger: false, webgpu: true },
     });
-    expect(planSpeechOnlyBalanced.offlineModel).toBe("mdx");
+    expect(planSpeechOnlyBalanced.offlineModel).toBe("vocft");
     expect(planSpeechOnlyBalanced.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlyGpu = resolveProcessingPlan({
@@ -75,8 +75,47 @@ describe("smartRouter", () => {
       isMobile: true,
       cacheStatus: { spleeter: true, mdx: true, kim: false, mrx: false, tiger: false, webgpu: true },
     });
-    expect(planSpeechOnlyGpu.offlineModel).toBe("kim");
+    expect(planSpeechOnlyGpu.offlineModel).toBe("mdx");
     expect(planSpeechOnlyGpu.cascadeSpleeter).toBe(false);
+
+    const planDesktopHighGpu = resolveProcessingPlan({
+      mode: "device",
+      quality: "high",
+      preset: "speech_only",
+      durationSec: 45,
+      isOnline: true,
+      hasCloudSpace: false,
+      isMobile: false,
+      cacheStatus: { spleeter: true, mdx: true, vocft: true, insthq5: true, mrx: false, tiger: false, webgpu: true },
+    });
+    expect(planDesktopHighGpu.offlineModel).toBe("dual_prior");
+
+    const planDesktopRoformer = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_only",
+      durationSec: 45,
+      isOnline: true,
+      hasCloudSpace: false,
+      isMobile: false,
+      desktopRoformer: true,
+      cacheStatus: { spleeter: true, mdx: true, vocft: true, mrx: false, tiger: false, webgpu: true },
+    });
+    expect(planDesktopRoformer.offlineModel).toBe("roformer");
+
+    // Mobile strictly ignores desktopRoformer opt-in and avoids Jetsam-heavy vocft/dual_prior
+    const planMobileIgnoresRoformer = resolveProcessingPlan({
+      mode: "auto",
+      quality: "high",
+      preset: "speech_only",
+      durationSec: 45,
+      isOnline: true,
+      hasCloudSpace: false,
+      isMobile: true,
+      desktopRoformer: true,
+      cacheStatus: { spleeter: true, mdx: true, vocft: true, mrx: false, tiger: false, webgpu: true },
+    });
+    expect(planMobileIgnoresRoformer.offlineModel).toBe("mdx");
 
     const planSpeechOnlyOfflineSpleeterOnly = resolveProcessingPlan({
       mode: "auto",
@@ -99,7 +138,7 @@ describe("smartRouter", () => {
       hasCloudSpace: false,
       cacheStatus: { spleeter: true, mdx: true, kim: true, mrx: false, tiger: false, webgpu: false },
     });
-    expect(planSpeechOnlyNoGpu.offlineModel).toBe("spleeter");
+    expect(planSpeechOnlyNoGpu.offlineModel).toBe("scnet");
     expect(planSpeechOnlyNoGpu.cascadeSpleeter).toBe(false);
 
     const planSpeechOnlySafeRamWebGpu = resolveProcessingPlan({

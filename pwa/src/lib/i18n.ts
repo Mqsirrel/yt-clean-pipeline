@@ -36,7 +36,10 @@ export interface Messages {
   chooseFile: string;
   checkingVideo: string;
   voiceAndSfx: string;
+  voiceAndSfxDesc: string;
   voiceOnly: string;
+  voiceOnlyDesc: string;
+  dropzoneStageTap: string;
   options: string;
   summaryAuto: string;
   summaryDevice: string;
@@ -126,6 +129,11 @@ export interface Messages {
   light: string;
   dark: string;
   system: string;
+  snowThemeLabel: string;
+  snowThemeDesc: string;
+  snowOn: string;
+  snowOff: string;
+  toggleSnowAria: string;
   savedVideosStorage: (count: number, mb: string) => string;
   clearAll: string;
   tapToConfirm: string;
@@ -144,6 +152,12 @@ export interface Messages {
   dualTrackDesc: string;
   restoreVoiceLabel: string;
   restoreVoiceDesc: string;
+  smartBypassLabel: string;
+  smartBypassDesc: string;
+  voicePolishLabel: string;
+  voicePolishDesc: string;
+  desktopRoformerLabel: string;
+  desktopRoformerDesc: string;
   summaryDualTrack: string;
   safeLowRamNotice: string;
   diagTitle: string;
@@ -235,6 +249,10 @@ export interface Messages {
   telemetryOff: string;
   appVersionLabel: string;
   buildLabel: string;
+  dropzoneHint: string;
+  emptyLibraryHint: string;
+  showcaseLink: string;
+  showcaseAria: string;
 }
 
 export const MESSAGES: Record<Language, Messages> = {

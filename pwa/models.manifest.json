@@ -217,6 +217,178 @@
           "min": 10
         }
       }
+    },
+    "vocft": {
+      "id": "vocft",
+      "variant": "voc-ft",
+      "displayLabel": "UVR MDX-Net Voc_FT (FP16)",
+      "dir": "vocft",
+      "file": "voc-ft.fp16.onnx",
+      "sha256": "6c75804b319e9d0b061a7f3d976b9cbc004b833341b450388ec448d2ac7ef07e",
+      "sizeBytes": 18825712,
+      "parts": 2,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": "uv run --no-sync --with musdb python pwa/scripts/build-v3-local-models.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": true,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": true,
+      "mdx": {
+        "nFft": 7680,
+        "hop": 1024,
+        "dimF": 3072,
+        "dimT": 256,
+        "mobileDimT": 128,
+        "compensate": 1.021,
+        "hfAirPreserve": true,
+        "isInstrumental": false
+      },
+      "windowSec": {
+        "standard": 5.94,
+        "lowRam": 2.97
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.25
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.14,
+          "overhead": 2.0,
+          "min": 3
+        },
+        "wasm": {
+          "slope": 0.14,
+          "overhead": 2.0,
+          "min": 3
+        }
+      }
+    },
+    "insthq5": {
+      "id": "insthq5",
+      "variant": "inst-hq5",
+      "displayLabel": "UVR MDX-Net Inst_HQ_5 (FP16)",
+      "dir": "insthq5",
+      "file": "inst-hq5.fp16.onnx",
+      "sha256": "92de689244f6446a8fb896b8c51ef330a0770b47040436a8d84af665cd041e3c",
+      "sizeBytes": 17572088,
+      "parts": 2,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": "uv run --no-sync --with musdb python pwa/scripts/build-v3-local-models.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": true,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": true,
+      "mdx": {
+        "nFft": 5120,
+        "hop": 1024,
+        "dimF": 2560,
+        "dimT": 256,
+        "mobileDimT": 128,
+        "compensate": 1.01,
+        "hfAirPreserve": false,
+        "isInstrumental": true
+      },
+      "windowSec": {
+        "standard": 5.94,
+        "lowRam": 2.97
+      },
+      "overlapSec": {
+        "standard": 0.4,
+        "lowRam": 0.25
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.14,
+          "overhead": 2.0,
+          "min": 3
+        },
+        "wasm": {
+          "slope": 0.14,
+          "overhead": 2.0,
+          "min": 3
+        }
+      }
+    },
+    "scnet": {
+      "id": "scnet",
+      "variant": "scnet-int8",
+      "displayLabel": "SCNet Vocal T256 (INT8)",
+      "dir": "scnet",
+      "file": "scnet.int8.onnx",
+      "sha256": "809ca9e8e16a114370d0b9f28b6afd1596328e874fd3fac263b5009bd823a689",
+      "sizeBytes": 11592530,
+      "parts": 1,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": "uv run --no-sync --with musdb python pwa/scripts/build-v3-local-models.py",
+      "supportsWebGpu": true,
+      "webGpuOnly": false,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": false,
+      "windowSec": {
+        "standard": 5.92,
+        "lowRam": 5.92
+      },
+      "overlapSec": {
+        "standard": 0.5,
+        "lowRam": 0.5
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.16,
+          "overhead": 1.5,
+          "min": 3
+        },
+        "wasm": {
+          "slope": 0.3,
+          "overhead": 2.0,
+          "min": 4
+        }
+      }
+    },
+    "roformer": {
+      "id": "roformer",
+      "variant": "mel-roformer-fp16",
+      "displayLabel": "Mel-Band RoFormer (Desktop WebGPU)",
+      "dir": "roformer",
+      "file": "mel-roformer.fp16.onnx",
+      "sha256": "adcbbb826f12453fbb86652b503242d565a9c81cdef1bca2fe0e54752eba91ef",
+      "sizeBytes": 122000000,
+      "parts": 1,
+      "bundled": false,
+      "upstreamUrl": "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.fp16.onnx",
+      "buildCommand": null,
+      "supportsWebGpu": true,
+      "webGpuOnly": true,
+      "graphOptimizationLevel": "all",
+      "preferredWebGpuLayout": null,
+      "enableWebGpuMemPattern": true,
+      "windowSec": {
+        "standard": 8.0,
+        "lowRam": 8.0
+      },
+      "overlapSec": {
+        "standard": 0.8,
+        "lowRam": 0.8
+      },
+      "rtfEstimate": {
+        "webgpu": {
+          "slope": 0.3,
+          "overhead": 3.0,
+          "min": 5
+        },
+        "wasm": {
+          "slope": 0.3,
+          "overhead": 3.0,
+          "min": 5
+        }
+      }
     }
   },
   "auxiliary": {
@@ -232,6 +404,32 @@
       "bundled": true,
       "upstreamUrl": null,
       "buildCommand": ".venv/bin/python pwa/scripts/build-vad-model.py"
+    },
+    "musicDetector": {
+      "id": "music-detector",
+      "variant": "yamnet-mad-int8",
+      "displayLabel": "YAMNet Music Activity Detector (INT8)",
+      "dir": "mad",
+      "file": "music_detector.int8.onnx",
+      "sha256": "ae7754b054d980c8817e943930051aa200370dd151d7f406679168a955627bfd",
+      "sizeBytes": 5643520,
+      "parts": 1,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": ".venv/bin/python pwa/scripts/build-music-detector.py"
+    },
+    "gtcrnRestorer": {
+      "id": "gtcrn-restorer",
+      "variant": "gtcrn-16k-stream",
+      "displayLabel": "GTCRN Speech De-Bleeder",
+      "dir": "restorer",
+      "file": "gtcrn.onnx",
+      "sha256": "e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534",
+      "sizeBytes": 535638,
+      "parts": 1,
+      "bundled": true,
+      "upstreamUrl": null,
+      "buildCommand": ".venv/bin/python pwa/scripts/build-gtcrn-model.py"
     }
   }
 }

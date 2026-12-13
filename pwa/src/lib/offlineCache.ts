@@ -16,6 +16,11 @@ export const MODEL_FILES: Record<OfflineModelId, string> = {
   kim: MODELS_MANIFEST.models.kim.file,
   mrx: MODELS_MANIFEST.models.mrx.file,
   tiger: MODELS_MANIFEST.models.tiger.file,
+  vocft: MODELS_MANIFEST.models.vocft.file,
+  insthq5: MODELS_MANIFEST.models.insthq5.file,
+  scnet: MODELS_MANIFEST.models.scnet.file,
+  roformer: MODELS_MANIFEST.models.roformer.file,
+  dual_prior: MODELS_MANIFEST.models.vocft.file,
 };
 
 export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
@@ -24,6 +29,11 @@ export const OFFLINE_MODEL_URLS: Record<OfflineModelId, string> = {
   kim: MODELS_MANIFEST.models.kim.upstreamUrl ?? "",
   mrx: MODELS_MANIFEST.models.mrx.upstreamUrl ?? "",
   tiger: MODELS_MANIFEST.models.tiger.upstreamUrl ?? "",
+  vocft: MODELS_MANIFEST.models.vocft.upstreamUrl ?? "",
+  insthq5: MODELS_MANIFEST.models.insthq5.upstreamUrl ?? "",
+  scnet: MODELS_MANIFEST.models.scnet.upstreamUrl ?? "",
+  roformer: MODELS_MANIFEST.models.roformer.upstreamUrl ?? "",
+  dual_prior: MODELS_MANIFEST.models.vocft.upstreamUrl ?? "",
 };
 
 export function getFastMrxUrl(baseUrl?: string): string {
@@ -78,21 +88,42 @@ export async function checkOfflineCacheStatus(baseUrl?: string): Promise<CacheCh
   }
   try {
     const store = await caches.open(MODEL_CACHE_NAME);
-    const [spleeterSame, mdxSame, kimSame, mrxFast, mrxSame, mrxHosted, tigerSame, tigerHosted] =
-      await Promise.all([
-        store.match(getSameOriginModelUrl("spleeter", baseUrl)),
-        store.match(getSameOriginModelUrl("mdx", baseUrl)),
-        store.match(getSameOriginModelUrl("kim", baseUrl)),
-        store.match(getFastMrxUrl(baseUrl)),
-        store.match(getSameOriginModelUrl("mrx", baseUrl)),
-        store.match(OFFLINE_MODEL_URLS.mrx),
-        store.match(getSameOriginModelUrl("tiger", baseUrl)),
-        store.match(OFFLINE_MODEL_URLS.tiger),
-      ]);
+    const [
+      spleeterSame,
+      mdxSame,
+      kimSame,
+      vocftSame,
+      insthq5Same,
+      scnetSame,
+      roformerSame,
+      mrxFast,
+      mrxSame,
+      mrxHosted,
+      tigerSame,
+      tigerHosted,
+    ] = await Promise.all([
+      store.match(getSameOriginModelUrl("spleeter", baseUrl)),
+      store.match(getSameOriginModelUrl("mdx", baseUrl)),
+      store.match(getSameOriginModelUrl("kim", baseUrl)),
+      store.match(getSameOriginModelUrl("vocft", baseUrl)),
+      store.match(getSameOriginModelUrl("insthq5", baseUrl)),
+      store.match(getSameOriginModelUrl("scnet", baseUrl)),
+      store.match(getSameOriginModelUrl("roformer", baseUrl)),
+      store.match(getFastMrxUrl(baseUrl)),
+      store.match(getSameOriginModelUrl("mrx", baseUrl)),
+      store.match(OFFLINE_MODEL_URLS.mrx),
+      store.match(getSameOriginModelUrl("tiger", baseUrl)),
+      store.match(OFFLINE_MODEL_URLS.tiger),
+    ]);
     return {
       spleeter: Boolean(spleeterSame),
       mdx: Boolean(mdxSame),
       kim: Boolean(kimSame),
+      vocft: Boolean(vocftSame),
+      insthq5: Boolean(insthq5Same),
+      scnet: Boolean(scnetSame),
+      roformer: Boolean(roformerSame),
+      dual_prior: Boolean(vocftSame && insthq5Same),
       mrx: Boolean(mrxFast || mrxSame || mrxHosted),
       tiger: Boolean(tigerSame || tigerHosted),
       webgpu,

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Colab Controller Status and Wake Payloads",
+  "type": "object",
+  "required": ["status"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["sleeping", "waking", "ready", "error"]
+    },
+    "tunnelUrl": { "type": "string" },
+    "sessionToken": { "type": "string" },
+    "gpuTier": { "type": "string" },
+    "gpuName": { "type": "string" },
+    "modelReady": { "type": "boolean" },
+    "activeJobs": { "type": "integer", "minimum": 0 },
+    "queueDepth": { "type": "integer", "minimum": 0 },
+    "idleRemainingSec": { "type": "integer", "minimum": 0 },
+    "idleTimeoutSec": { "type": "integer", "minimum": 0 },
+    "usageSummary": { "type": "string" },
+    "oauthOk": { "type": "boolean" },
+    "oauthMessage": { "type": "string" },
+    "lastError": { "type": ["string", "null"] },
+    "coldStart": { "type": "boolean" }
+  }
+}

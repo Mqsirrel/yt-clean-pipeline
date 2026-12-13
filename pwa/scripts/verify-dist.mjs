@@ -39,7 +39,12 @@ for (const file of allFiles) {
 
 const assetsDir = join(distDir, "assets");
 const assetFiles = existsSync(assetsDir) ? readdirSync(assetsDir) : [];
+const lazyRoformerChunks = [];
 for (const f of assetFiles) {
+  if (/^desktop-roformer-.*\.js$/i.test(f)) {
+    lazyRoformerChunks.push(f);
+    continue;
+  }
   if (!/stub/i.test(f) && (/ort\.webgl/i.test(f) || /roformer/i.test(f))) {
     fail(`Unused bundle chunk leaked into dist/assets/: ${f}`);
   }
@@ -59,6 +64,18 @@ const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
 const hasWorker = assets.some((a) => /separator\.worker-.*\.js$/.test(a));
 const hasOpfsWorker = assets.some((a) => /opfsWriter\.worker-.*\.js$/.test(a));
 const hasOrtWasm = assets.some((a) => /ort\.wasm\.bundle\.min-.*\.js$/.test(a));
+if (assets.some((a) => /desktop-roformer-/i.test(a))) {
+  fail("desktop-roformer chunk must remain opt-in lazy and NEVER appear in precache-manifest.json.");
+}
+const indexChunk = assetFiles.find((f) => /^index-.*\.js$/i.test(f));
+if (indexChunk && lazyRoformerChunks.length > 0) {
+  const indexSrc = readFileSync(join(assetsDir, indexChunk), "utf8");
+  for (const rc of lazyRoformerChunks) {
+    if (indexSrc.includes(rc)) {
+      fail(`Main entry chunk ${indexChunk} statically references lazy chunk ${rc}.`);
+    }
+  }
+}
 if (!hasWorker || !hasOpfsWorker || !hasOrtWasm) {
   fail(
     `precache-manifest.json missing critical runtime chunks (worker=${hasWorker}, opfsWorker=${hasOpfsWorker}, ortWasm=${hasOrtWasm}).`

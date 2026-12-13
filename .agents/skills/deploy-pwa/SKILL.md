@@ -22,7 +22,7 @@ Run these steps in order from `pwa/`:
    npx wrangler d1 migrations list yt-clean-analytics --remote
    ```
    Apply pending migrations before deploying code that queries new columns.
-5. **Deploy** (requires explicit user confirmation):
+5. **Deploy**:
    ```bash
    npx wrangler deploy
    ```

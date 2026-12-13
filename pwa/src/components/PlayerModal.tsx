@@ -6,11 +6,14 @@ import { getLibraryItemBlob, type OfflineLibraryItem } from "../lib/offlineLibra
 import { formatEngineDisplay, formatPresetDisplay } from "../lib/smartRouter.ts";
 import { trackTelemetry } from "../lib/telemetry.ts";
 import { shareOrDownloadItem } from "./OfflineLibrary.tsx";
+import { resolveStudioHeroImage } from "./StudioHeroBand.tsx";
 
 interface Props {
   item: OfflineLibraryItem | null;
   originalFile: File | null;
   lang: Language;
+  resolvedTheme?: "light" | "dark";
+  snowEnabled?: boolean;
   onClose: () => void;
   onCleanAnother?: () => void;
 }
@@ -24,7 +27,15 @@ function initialCleanSourceKind(): CleanSourceKind {
   return "blob";
 }
 
-export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother }: Props) {
+export function PlayerModal({
+  item,
+  originalFile,
+  lang,
+  resolvedTheme = "light",
+  snowEnabled = false,
+  onClose,
+  onCleanAnother,
+}: Props) {
   const [mode, setMode] = useState<"clean" | "original">("clean");
   const [cleanSrcKind, setCleanSrcKind] = useState<CleanSourceKind>(initialCleanSourceKind);
   const [memCleanUrl, setMemCleanUrl] = useState<string>("");
@@ -216,12 +227,15 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.title}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
       className="fixed inset-0 z-50 flex items-end justify-center bg-[#1A1915]/55 p-0 backdrop-blur-xs sm:items-center sm:p-4"
     >
-      <div className="w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
+      <div className="yt-studio-card w-full max-w-xl overflow-hidden rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl sm:rounded-3xl">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
           <div className="min-w-0 pe-3">
             <h3 className="font-serif-editorial truncate text-lg font-semibold text-[var(--ink-primary)]">
@@ -285,7 +299,19 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
               className="max-h-[52vh] w-full rounded-2xl bg-[#1A1915]"
             />
           ) : (
-            <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4">
+            <div className="relative overflow-hidden rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4">
+              <img
+                src={resolveStudioHeroImage(resolvedTheme, snowEnabled)}
+                alt=""
+                width={1600}
+                height={900}
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{ background: "var(--hero-scrim)" }}
+              />
               <audio
                 ref={(el) => {
                   mediaRef.current = el;
@@ -294,7 +320,7 @@ export function PlayerModal({ item, originalFile, lang, onClose, onCleanAnother 
                 controls
                 preload="metadata"
                 onError={(e) => handleMediaError("audio", e.currentTarget)}
-                className="w-full"
+                className="relative z-10 w-full"
               />
             </div>
           )}

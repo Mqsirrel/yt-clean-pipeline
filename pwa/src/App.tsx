@@ -1,30 +1,19 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import {
-  Bug,
-  Check,
-  CheckCircle2,
-  Cloud,
-  Copy,
-  Cpu,
-  FileDown,
-  Film,
-  Loader2,
-  Moon,
-  Music,
-  Play,
-  Radio,
-  RotateCcw,
-  Settings,
-  Sun,
-  Upload,
-  VolumeX,
-  WifiOff,
-  X,
-  XCircle,
-} from "lucide-react";
 import { ColabStatusBar } from "./components/ColabStatusBar.tsx";
-import { OfflineLibrary, formatBytes, formatDuration } from "./components/OfflineLibrary.tsx";
+import { DropzoneCard, type StagedClip } from "./components/DropzoneCard.tsx";
+import { OfflineLibrary } from "./components/OfflineLibrary.tsx";
 import { OptionsDrawer } from "./components/OptionsDrawer.tsx";
+import { PresetCards } from "./components/PresetCards.tsx";
+import { ProcessingCard } from "./components/ProcessingCard.tsx";
+import { SnowOverlay } from "./components/SnowOverlay.tsx";
+import { StagedActionBar } from "./components/StagedActionBar.tsx";
+import { StudioHeader } from "./components/StudioHeader.tsx";
+import { StudioHeroBand } from "./components/StudioHeroBand.tsx";
+import {
+  CloudQuotaBanner,
+  WorkspaceErrorBanner,
+  WorkspaceTopNotices,
+} from "./components/WorkspaceNotices.tsx";
 
 const LiveWatchModal = lazy(() =>
   import("./components/LiveWatchModal.tsx").then((m) => ({ default: m.LiveWatchModal }))
@@ -63,8 +52,6 @@ import {
 import {
   computeQuotaCapacity,
   fetchPoolQuota,
-  formatGpuSecondsShort,
-  formatResetCountdown,
   markTokenQuotaExhausted,
   parseHfTokens,
   type HFPresetQuota,
@@ -95,11 +82,11 @@ import {
   type Language,
 } from "./lib/i18n.ts";
 import {
+  compactAudioForCloudUpload,
   decodeAudioToPcm,
   extractCompressedAudio,
   inspectMediaFile,
   isMobileOrIos,
-  type MediaInspection,
 } from "./lib/media.ts";
 import { checkOfflineCacheStatus, prefetchOfflineBundle } from "./lib/offlineCache.ts";
 import { offlineClient } from "./lib/offlineClient.ts";
@@ -127,95 +114,44 @@ import {
   resolveProcessingPlan,
   resolveSafeLowRamBootState,
   type AudioPreset,
-  type ProcessingPreference,
-  type QualityPreference,
-  type SfxLevel,
-  type ThemePreference,
 } from "./lib/smartRouter.ts";
+import { useCleanOptions } from "./lib/useCleanOptions.ts";
+import { useTheme } from "./lib/useTheme.ts";
 import type { CacheCheckResult, OfflineModelId } from "./workers/separator.worker.ts";
 
 const LS_COLAB_URL = "ytclean_colab_controller_url";
 const LS_COLAB_KEY = "ytclean_colab_access_key";
 const LS_HF_URL = "ytclean_hf_space_url";
 const LS_HF_TOKEN = "ytclean_hf_token";
-const LS_THEME = "ytclean_theme";
-const LS_PRESET = "ytclean_preset";
-const LS_PROC_PREF = "ytclean_proc_pref";
-const LS_QUALITY_PREF = "ytclean_quality_pref";
-const LS_SFX_LEVEL = "ytclean_sfx_level";
-const LS_LOUDNORM = "ytclean_loudnorm";
-const LS_VAD_GATE = "ytclean_vad_gate";
-const LS_DUAL_TRACK = "ytclean_dual_track";
-const LS_RESTORE_VOICE = "ytclean_restore_voice";
-
-function readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
-  try {
-    const val = localStorage.getItem(key);
-    return val && (allowed as readonly string[]).includes(val) ? (val as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function resolveActualTheme(pref: ThemePreference): "light" | "dark" {
-  if (pref === "system") {
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  }
-  return pref;
-}
-
-interface StagedClip {
-  file: File;
-  info: MediaInspection;
-  title: string;
-}
 
 export default function App() {
   const [lang, setLang] = useState<Language>(() => detectInitialLanguage());
   const t = MESSAGES[lang];
 
-  const [preset, setPreset] = useState<AudioPreset>(() =>
-    readEnum(LS_PRESET, ["speech_only", "speech_sfx"], "speech_only")
-  );
-  const [processingPref, setProcessingPref] = useState<ProcessingPreference>(() =>
-    readEnum(LS_PROC_PREF, ["auto", "device", "cloud"], "auto")
-  );
-  const [qualityPref, setQualityPref] = useState<QualityPreference>(() =>
-    readEnum(LS_QUALITY_PREF, ["balanced", "high"], "balanced")
-  );
-  const [sfxLevel, setSfxLevel] = useState<SfxLevel>(() =>
-    readEnum(LS_SFX_LEVEL, ["subtle", "natural", "louder"], "natural")
-  );
-  const [loudnorm, setLoudnorm] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(LS_LOUDNORM);
-      return saved === null ? true : saved === "true";
-    } catch {
-      return true;
-    }
-  });
-  const [vadGate, setVadGate] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(LS_VAD_GATE);
-      return saved === null ? true : saved === "true";
-    } catch {
-      return true;
-    }
-  });
-  const [dualTrack, setDualTrack] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(LS_DUAL_TRACK) === "true";
-    } catch {
-      return false;
-    }
-  });
-  const [restoreVoice, setRestoreVoice] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(LS_RESTORE_VOICE) === "true";
-    } catch {
-      return false;
-    }
-  });
+  const {
+    preset,
+    setPreset,
+    processingPref,
+    setProcessingPref,
+    qualityPref,
+    setQualityPref,
+    sfxLevel,
+    setSfxLevel,
+    loudnorm,
+    setLoudnorm,
+    vadGate,
+    setVadGate,
+    dualTrack,
+    setDualTrack,
+    restoreVoice,
+    setRestoreVoice,
+    smartBypass,
+    setSmartBypass,
+    voicePolish,
+    setVoicePolish,
+    desktopRoformer,
+    setDesktopRoformer,
+  } = useCleanOptions();
   const [initialBootRam] = useState(() =>
     resolveSafeLowRamBootState(
       undefined,
@@ -225,12 +161,15 @@ export default function App() {
   const [safeLowRam, setSafeLowRam] = useState<boolean>(initialBootRam.safeLowRam);
   const [safeLowRamNotice, setSafeLowRamNotice] = useState<boolean>(initialBootRam.showNotice);
   const [liveWatchOpen, setLiveWatchOpen] = useState(false);
-  const [themePref, setThemePref] = useState<ThemePreference>(() =>
-    readEnum(LS_THEME, ["light", "dark", "system"], "light")
-  );
-  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
-    resolveActualTheme(readEnum(LS_THEME, ["light", "dark", "system"], "light"))
-  );
+  const {
+    themePref,
+    setThemePref,
+    resolvedTheme,
+    snowEnabled,
+    setSnowEnabled,
+    toggleTheme,
+    toggleSnow,
+  } = useTheme();
 
   const [colabUrl, setColabUrl] = useState(() => localStorage.getItem(LS_COLAB_URL) || "");
   const [colabAccessKey, setColabAccessKey] = useState(
@@ -252,11 +191,6 @@ export default function App() {
   }, []);
   const changePreset = (next: AudioPreset) => {
     setPreset(next);
-    try {
-      localStorage.setItem(LS_PRESET, next);
-    } catch {
-      // Non-fatal
-    }
   };
 
   const hasColabController = Boolean(colabUrl.trim() && colabAccessKey.trim());
@@ -555,43 +489,6 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
-    const apply = () => {
-      const next = resolveActualTheme(themePref);
-      setResolvedTheme(next);
-      document.documentElement.dataset.theme = next;
-      const meta = document.getElementById("theme-color-meta");
-      if (meta) {
-        meta.setAttribute("content", next === "dark" ? "#1B1A18" : "#FAF9F5");
-      }
-    };
-    apply();
-    try {
-      localStorage.setItem(LS_THEME, themePref);
-    } catch {
-      // Ignore storage quota errors
-    }
-    if (themePref === "system" && window.matchMedia) {
-      const mq = window.matchMedia("(prefers-color-scheme: dark)");
-      mq.addEventListener("change", apply);
-      return () => mq.removeEventListener("change", apply);
-    }
-  }, [themePref]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_PROC_PREF, processingPref);
-      localStorage.setItem(LS_QUALITY_PREF, qualityPref);
-      localStorage.setItem(LS_SFX_LEVEL, sfxLevel);
-      localStorage.setItem(LS_LOUDNORM, String(loudnorm));
-      localStorage.setItem(LS_VAD_GATE, String(vadGate));
-      localStorage.setItem(LS_DUAL_TRACK, String(dualTrack));
-      localStorage.setItem(LS_RESTORE_VOICE, String(restoreVoice));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [processingPref, qualityPref, sfxLevel, loudnorm, vadGate, dualTrack, restoreVoice]);
-
-  useEffect(() => {
     if (!processing) return;
     const start = Date.now();
     const timer = setInterval(() => {
@@ -705,7 +602,8 @@ export default function App() {
         qualityPref,
         isOnline,
         preset,
-        safeLowRam
+        safeLowRam,
+        desktopRoformer, isMobile
       );
       const previewCascadeSpleeter =
         previewModel === "kim" &&
@@ -719,6 +617,8 @@ export default function App() {
         sfxGain: SFX_GAIN_MAP[sfxLevel],
         loudnorm,
         vadGate,
+        smartBypass,
+        voicePolish,
         cascadeSpleeter: previewCascadeSpleeter,
         lowRam: isMobile || safeLowRam,
         forceSingleThread: safeLowRam,
@@ -752,6 +652,7 @@ export default function App() {
       lang,
       isMobile,
       safeLowRam,
+      desktopRoformer,
     });
   }, [
     stagedClip,
@@ -767,6 +668,7 @@ export default function App() {
     lang,
     isMobile,
     safeLowRam,
+    desktopRoformer,
   ]);
 
   const fastQualityEstSec = useMemo(() => {
@@ -785,6 +687,7 @@ export default function App() {
       lang,
       isMobile,
       safeLowRam,
+      desktopRoformer,
     }).estimatedSec;
   }, [
     stagedClip,
@@ -799,6 +702,7 @@ export default function App() {
     lang,
     isMobile,
     safeLowRam,
+    desktopRoformer,
   ]);
 
   const bestQualityEstSec = useMemo(() => {
@@ -817,6 +721,7 @@ export default function App() {
       lang,
       isMobile,
       safeLowRam,
+      desktopRoformer,
     }).estimatedSec;
   }, [
     stagedClip,
@@ -831,6 +736,7 @@ export default function App() {
     lang,
     isMobile,
     safeLowRam,
+    desktopRoformer,
   ]);
 
   const startProcessing = async (forceLocal = false) => {
@@ -850,6 +756,7 @@ export default function App() {
       lang,
       isMobile,
       safeLowRam,
+      desktopRoformer,
     });
 
     if (plan.target === "cloud" && !hasAnyCloud) {
@@ -929,6 +836,8 @@ export default function App() {
         sfxGain,
         loudnorm,
         vadGate,
+        smartBypass,
+        voicePolish,
         dualTrack,
         cascadeSpleeter: modelToUse === "kim" && plan.cascadeSpleeter,
         safeLowRam,
@@ -950,7 +859,9 @@ export default function App() {
         lang
       ).catch(() => null);
 
-      const extracted = await extractCompressedAudio(file, onProgress);
+      const extracted = info.hasVideo
+        ? await extractCompressedAudio(file, onProgress)
+        : await compactAudioForCloudUpload(file, onProgress);
       if (controller.signal.aborted) {
         await clearPendingCloudJob(await opfsStagePromise);
         throw new Error("Cancelled");
@@ -974,6 +885,7 @@ export default function App() {
           sfxGain,
           loudnorm,
           vadGate,
+          smartBypass,
           dualTrack,
           quality: qualityPref === "high" ? "studio" : "fast",
           pushToken,
@@ -1195,7 +1107,7 @@ export default function App() {
     try {
       const { remuxed, origSizeBytes } = await resumeDeviceCheckpointJob({
         checkpoint: ckpt,
-        safeLowRam,
+        safeLowRam, hasWebGpu: cacheStatus.webgpu,
         runId,
         signal: controller.signal,
         onProgress: (pct, detail) => dispatchJob({ type: "PROGRESS", pct, detail }),
@@ -1223,7 +1135,7 @@ export default function App() {
       trackTelemetry("job_completed", {
         runId,
         target: "device",
-        model: ckptSummary?.model ?? "mrx",
+        model: ckptSummary?.model ?? ckpt.model ?? "mrx",
         backend: ckptSummary?.backend ?? "On-device",
         preset: ckpt.preset,
         mediaType: remuxed.hasVideo ? "video" : "audio",
@@ -1427,87 +1339,32 @@ export default function App() {
   const optionsSummary = summaryParts.join(" · ");
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] pb-[calc(3rem+env(safe-area-inset-bottom))] text-[var(--ink-primary)]">
-      {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/92 backdrop-blur-md">
-        <div className="mx-auto flex max-w-xl items-center justify-between px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top))]">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
-              <VolumeX className="h-[18px] w-[18px]" />
-            </div>
-            <span
-              dir="ltr"
-              className="font-serif-editorial text-lg font-semibold tracking-tight text-[var(--ink-primary)]"
-            >
-              YT Clean
-            </span>
-          </div>
+    <div
+      style={{ backgroundImage: "var(--canvas-wash)" }}
+      className="min-h-screen bg-[var(--bg-canvas)] pb-[calc(3rem+env(safe-area-inset-bottom))] text-[var(--ink-primary)]"
+    >
+      <SnowOverlay enabled={snowEnabled} />
+      <StudioHeader
+        t={t}
+        isOnline={isOnline}
+        anyOfflineCached={anyOfflineCached}
+        snowEnabled={snowEnabled}
+        resolvedTheme={resolvedTheme}
+        onToggleLang={() => setLang((prev) => (prev === "ar" ? "en" : "ar"))}
+        onToggleSnow={toggleSnow}
+        onToggleTheme={toggleTheme}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
 
-          <div className="flex items-center gap-2">
-            {!isOnline ? (
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"
-              >
-                <WifiOff className="h-3.5 w-3.5" />
-                <span>{t.offline}</span>
-              </button>
-            ) : (
-              anyOfflineCached && (
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[var(--sage-soft)] px-2.5 py-1 text-xs font-medium text-[var(--sage-ink)]"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{t.readyOffline}</span>
-                  <span className="sm:hidden">{t.readyOfflineShort}</span>
-                </button>
-              )
-            )}
+      <StudioHeroBand
+        headline={t.headline}
+        subtitle={t.subtitle}
+        resolvedTheme={resolvedTheme}
+        snowEnabled={snowEnabled}
+        dragOver={dragOver}
+      />
 
-            <button
-              type="button"
-              onClick={() => setLang((prev) => (prev === "ar" ? "en" : "ar"))}
-              aria-label={t.switchLangAria}
-              className="flex h-10 min-w-[44px] items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:border-[var(--border-strong)]"
-            >
-              {t.switchLangLabel}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setThemePref(resolvedTheme === "dark" ? "light" : "dark")}
-              aria-label={t.toggleThemeAria}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
-            >
-              {resolvedTheme === "dark" ? (
-                <Sun className="h-4 w-4" />
-              ) : (
-                <Moon className="h-4 w-4" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label={t.settingsAria}
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
-            >
-              <Settings className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-xl space-y-6 px-4 pt-6 sm:pt-8">
-        <section className="space-y-1.5 px-1">
-          <h1 className="font-serif-editorial text-2xl font-semibold leading-snug tracking-tight text-[var(--ink-primary)] sm:text-[28px]">
-            {t.headline}
-          </h1>
-          <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">{t.subtitle}</p>
-        </section>
+      <main className="relative z-20 mx-auto -mt-5 grid max-w-xl grid-cols-1 gap-5 px-4 sm:gap-6 lg:-mt-7 lg:max-w-5xl lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] lg:items-start lg:gap-7 lg:px-10">
 
         {/* Main Workspace Card */}
         <section
@@ -1525,7 +1382,7 @@ export default function App() {
               void handleSelectFile(dropped);
             }
           }}
-          className={`rounded-3xl border bg-[var(--bg-card)] p-5 shadow-[var(--shadow-card)] transition sm:p-6 ${
+          className={`relative overflow-hidden yt-snow-card yt-studio-card rounded-3xl border bg-[var(--bg-card)] p-5 transition sm:p-6 ${
             dragOver
               ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
               : "border-[var(--border-hairline)]"
@@ -1543,278 +1400,45 @@ export default function App() {
             }}
           />
 
-          {safeLowRamNotice && !processing && (
-            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
-              <div className="flex items-center justify-between gap-2">
-                <span>{t.safeLowRamNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setSafeLowRamNotice(false)}
-                  aria-label={t.closePlayerAria}
-                  className="shrink-0 rounded-lg p-1 hover:bg-[var(--bg-hover)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleShareDiag}
-                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-                >
-                  <Bug className="h-3 w-3 text-[var(--accent)]" />
-                  <span>{t.diagShareCopy}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveDiagTxt}
-                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-                >
-                  <FileDown className="h-3 w-3 text-[var(--accent)]" />
-                  <span>{t.diagSaveTxt}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleResetSafeLowRam}
-                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>{t.safeLowRamResetBtn}</span>
-                </button>
-                {diagNotice && (
-                  <span className="text-[11px] font-medium text-[var(--sage-ink)]">
-                    {diagNotice}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {safeLowRam && !safeLowRamNotice && !processing && (
-            <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-xs">
-              <span className="text-[var(--ink-secondary)]">{t.safeLowRamActiveLabel}</span>
-              <button
-                type="button"
-                onClick={handleResetSafeLowRam}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-              >
-                <RotateCcw className="h-3 w-3" />
-                <span>{t.safeLowRamResetBtn}</span>
-              </button>
-            </div>
-          )}
-
-          {pendingLocalCkpt && !processing && (
-            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3.5 py-3 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <p className="font-semibold text-[var(--ink-primary)]">
-                    {t.pendingLocalTitle(
-                      pendingLocalCkpt.durationSec > 0
-                        ? Math.min(
-                            99,
-                            Math.max(
-                              1,
-                              Math.round(
-                                (pendingLocalCkpt.resumeFromSec /
-                                  pendingLocalCkpt.durationSec) *
-                                  100
-                              )
-                            )
-                          )
-                        : 50
-                    )}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                    {t.pendingLocalDesc}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void clearLocalCheckpoint(pendingLocalCkpt);
-                    setPendingLocalCkpt(null);
-                  }}
-                  aria-label={t.pendingCloudDismissBtn}
-                  className="shrink-0 rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleResumeLocalCheckpoint()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>{t.pendingLocalResumeBtn}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void clearLocalCheckpoint(pendingLocalCkpt);
-                    setPendingLocalCkpt(null);
-                  }}
-                  className="inline-flex min-h-[36px] items-center rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-hover)]"
-                >
-                  {t.pendingCloudDismissBtn}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {pendingCloudJob && !processing && (
-            <div className="mb-3 space-y-2 rounded-2xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 px-3.5 py-3 text-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <p className="font-semibold text-[var(--ink-primary)]">
-                    {t.pendingCloudTitle}
-                  </p>
-                  <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">
-                    {t.pendingCloudDesc}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void clearPendingCloudJob(pendingCloudJob.opfsFileName);
-                    setPendingCloudJob(null);
-                  }}
-                  aria-label={t.pendingCloudDismissBtn}
-                  className="shrink-0 rounded-lg p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleResumeCloudJob()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>{t.pendingCloudResumeBtn}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void clearPendingCloudJob(pendingCloudJob.opfsFileName);
-                    setPendingCloudJob(null);
-                  }}
-                  className="inline-flex min-h-[36px] items-center rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--bg-hover)]"
-                >
-                  {t.pendingCloudDismissBtn}
-                </button>
-              </div>
-            </div>
-          )}
+          <WorkspaceTopNotices
+            t={t}
+            processing={processing}
+            safeLowRamNotice={safeLowRamNotice}
+            safeLowRam={safeLowRam}
+            pendingLocalCkpt={pendingLocalCkpt}
+            pendingCloudJob={pendingCloudJob}
+            diagNotice={diagNotice}
+            onDismissSafeLowRamNotice={() => setSafeLowRamNotice(false)}
+            onShareDiag={handleShareDiag}
+            onSaveDiagTxt={handleSaveDiagTxt}
+            onResetSafeLowRam={handleResetSafeLowRam}
+            onResumeLocalCheckpoint={() => void handleResumeLocalCheckpoint()}
+            onDismissLocalCheckpoint={() => {
+              if (!pendingLocalCkpt) return;
+              void clearLocalCheckpoint(pendingLocalCkpt);
+              setPendingLocalCkpt(null);
+            }}
+            onResumeCloudJob={() => void handleResumeCloudJob()}
+            onDismissCloudJob={() => {
+              if (!pendingCloudJob) return;
+              void clearPendingCloudJob(pendingCloudJob.opfsFileName);
+              setPendingCloudJob(null);
+            }}
+          />
 
           {processing ? (
-            /* Active Processing */
-            <div className="space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
-                    {stagedClip?.title || t.yourClip}
-                  </p>
-                  <p className="mt-0.5 text-xs text-[var(--ink-secondary)]">
-                    {preset === "speech_sfx" ? t.voiceAndSfx : t.voiceOnly}
-                  </p>
-                </div>
-                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)]">
-                  {activeTarget === "cloud" ? (
-                    <>
-                      <Cloud className="h-3 w-3 text-[var(--accent)]" />
-                      {t.cloudBoost}
-                    </>
-                  ) : (
-                    <>
-                      <Cpu className="h-3 w-3 text-[var(--accent)]" />
-                      {t.onYourPhone}
-                    </>
-                  )}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 pt-1">
-                {(
-                  [
-                    { num: 1, label: t.stepRead },
-                    { num: 2, label: t.stepRemove },
-                    { num: 3, label: t.stepSave },
-                  ] as const
-                ).map((s) => {
-                  const done = stageInfo.step > s.num;
-                  const active = stageInfo.step === s.num;
-                  return (
-                    <div key={s.num} className="flex items-center gap-1.5">
-                      <span
-                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold transition ${
-                          done
-                            ? "bg-[var(--sage-soft)] text-[var(--sage-ink)]"
-                            : active
-                              ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                              : "bg-[var(--bg-subtle)] text-[var(--ink-muted)]"
-                        }`}
-                      >
-                        {done ? <Check className="h-3 w-3" /> : s.num}
-                      </span>
-                      <span
-                        className={`truncate text-xs ${
-                          active
-                            ? "font-semibold text-[var(--ink-primary)]"
-                            : done
-                              ? "font-medium text-[var(--sage-ink)]"
-                              : "text-[var(--ink-muted)]"
-                        }`}
-                      >
-                        {s.label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="space-y-2">
-                <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                  <div
-                    className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                    style={{ width: `${Math.max(4, progressPct)}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-[var(--ink-primary)]">{stageInfo.label}</span>
-                  <span className="tabular-nums text-[var(--ink-secondary)]">
-                    {Math.round(progressPct)}% ·{" "}
-                    {etaSeconds !== null
-                      ? t.etaLeft(etaSeconds)
-                      : t.elapsedSec(Math.round(elapsedLive))}
-                  </span>
-                </div>
-              </div>
-
-              {fallbackNotice && (
-                <div className="rounded-xl bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--ink-secondary)]">
-                  {fallbackNotice}
-                </div>
-              )}
-
-              <p className="text-[11px] text-[var(--ink-muted)]">
-                {activeTarget === "cloud" ? t.activeCloudLeaveHint : t.activeKeepOpenHint}
-              </p>
-
-              <div className="flex justify-end border-t border-[var(--border-hairline)] pt-3">
-                <button
-                  type="button"
-                  onClick={() => abortRef.current?.abort()}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
-                >
-                  <XCircle className="h-3.5 w-3.5" />
-                  {t.cancel}
-                </button>
-              </div>
-            </div>
+            <ProcessingCard
+              t={t}
+              clipTitle={stagedClip?.title || t.yourClip}
+              preset={preset}
+              activeTarget={activeTarget}
+              stageInfo={stageInfo}
+              progressPct={progressPct}
+              etaSeconds={etaSeconds}
+              elapsedLive={elapsedLive}
+              fallbackNotice={fallbackNotice}
+              onCancel={() => abortRef.current?.abort()}
+            />
           ) : (
             /* Pick File or Staged Clip */
             <div className="space-y-4">
@@ -1835,168 +1459,31 @@ export default function App() {
               />
 
               {!hasColabDirect && !hasColabController && hasCloudBoost && isOnline && quotaSummary && quotaCapacity && (
-                <div className="space-y-1.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-                      <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>{t.cloudQuotaLabel}</span>
-                      {quotaSummary.accountsCount > 1 && (
-                        <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-secondary)]">
-                          {t.cloudQuotaAccounts(quotaSummary.accountsCount)}
-                        </span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="tabular-nums text-[var(--ink-secondary)]">
-                        {quotaSummary.remainingSec > 0
-                          ? quotaCapacity.estCurrentClipRuns !== null
-                            ? t.cloudQuotaClipRuns(
-                                formatGpuSecondsShort(quotaSummary.remainingSec, lang),
-                                quotaCapacity.estCurrentClipRuns,
-                                quotaCapacity.totalVideoMin
-                              )
-                            : t.cloudQuotaSummary(
-                                formatGpuSecondsShort(quotaSummary.remainingSec, lang),
-                                quotaCapacity.estVideos5Min,
-                                quotaCapacity.totalVideoMin
-                              )
-                          : t.cloudQuotaEmpty(formatResetCountdown(quotaSummary.resetsAt, lang))}
-                        {quotaSummary.source === "estimated" && ` (${t.cloudQuotaEstTag})`}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void refreshCloudQuota()}
-                        disabled={quotaLoading}
-                        aria-label={t.cloudQuotaRefreshAria}
-                        className="rounded-md p-0.5 text-[var(--ink-muted)] transition hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] disabled:opacity-50"
-                      >
-                        <RotateCcw className={`h-3 w-3 ${quotaLoading ? "animate-spin" : ""}`} />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="h-1 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                      style={{
-                        width: `${
-                          quotaSummary.totalBaseSec > 0
-                            ? Math.min(
-                                100,
-                                Math.max(
-                                  0,
-                                  Math.round(
-                                    (quotaSummary.remainingSec / quotaSummary.totalBaseSec) * 100
-                                  )
-                                )
-                              )
-                            : 0
-                        }%`,
-                      }}
-                    />
-                  </div>
-                </div>
+                <CloudQuotaBanner
+                  t={t}
+                  lang={lang}
+                  quotaSummary={quotaSummary}
+                  quotaCapacity={quotaCapacity}
+                  quotaLoading={quotaLoading}
+                  onRefreshQuota={() => void refreshCloudQuota()}
+                />
               )}
 
-              {stagedClip ? (
-                <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
-                        {stagedClip.info.hasVideo ? (
-                          <Film className="h-5 w-5" />
-                        ) : (
-                          <Music className="h-5 w-5" />
-                        )}
-                      </div>
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-[var(--ink-primary)]">
-                          {stagedClip.title}
-                        </p>
-                        <p className="mt-0.5 text-xs text-[var(--ink-secondary)] tabular-nums">
-                          {formatDuration(stagedClip.info.durationSec) || t.audioOrVideo} ·{" "}
-                          {formatBytes(stagedClip.file.size, lang)}
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        prewarmColab();
-                        fileInputRef.current?.click();
-                      }}
-                      className="shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
-                    >
-                      {t.change}
-                    </button>
-                  </div>
+              <DropzoneCard
+                t={t}
+                lang={lang}
+                preset={preset}
+                stagedClip={stagedClip}
+                stagedPlan={stagedPlan}
+                inspectingFile={inspectingFile}
+                dragOver={dragOver}
+                onPickFile={() => {
+                  prewarmColab();
+                  fileInputRef.current?.click();
+                }}
+              />
 
-                  {stagedPlan && (
-                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5 text-xs">
-                      <span className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)]">
-                        {stagedPlan.target === "cloud" ? (
-                          <Cloud className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        ) : (
-                          <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        )}
-                        <span>{stagedPlan.summaryNote}</span>
-                      </span>
-                      {stagedClip.info.durationSec > 0 && !stagedPlan.blockedOffline && (
-                        <span className="tabular-nums text-[var(--ink-muted)]">
-                          {t.estSec(stagedPlan.estimatedSec)}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  disabled={inspectingFile}
-                  onClick={() => {
-                    prewarmColab();
-                    fileInputRef.current?.click();
-                  }}
-                  className="inline-flex min-h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-60"
-                >
-                  {inspectingFile ? (
-                    <>
-                      <Loader2 className="h-5 w-5 animate-spin" />
-                      {t.checkingVideo}
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="h-5 w-5" />
-                      {t.chooseFile}
-                    </>
-                  )}
-                </button>
-              )}
-
-              {/* Simple Preset Switcher */}
-              <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-[var(--bg-subtle)] p-1">
-                <button
-                  type="button"
-                  onClick={() => changePreset("speech_sfx")}
-                  className={`min-h-[42px] rounded-xl px-3 text-xs font-semibold transition ${
-                    preset === "speech_sfx"
-                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                  }`}
-                >
-                  {t.voiceAndSfx}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => changePreset("speech_only")}
-                  className={`min-h-[42px] rounded-xl px-3 text-xs font-semibold transition ${
-                    preset === "speech_only"
-                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                  }`}
-                >
-                  {t.voiceOnly}
-                </button>
-              </div>
+              <PresetCards t={t} preset={preset} onChangePreset={changePreset} />
 
               <OptionsDrawer
                 t={t}
@@ -2023,154 +1510,59 @@ export default function App() {
                 onChangeDualTrack={setDualTrack}
                 restoreVoice={restoreVoice}
                 onChangeRestoreVoice={setRestoreVoice}
+                smartBypass={smartBypass}
+                onChangeSmartBypass={setSmartBypass}
+                voicePolish={voicePolish}
+                onChangeVoicePolish={setVoicePolish}
+                showDesktopRoformer={!isMobile && !safeLowRam && cacheStatus.webgpu}
+                desktopRoformer={desktopRoformer}
+                onChangeDesktopRoformer={setDesktopRoformer}
               />
 
-              {previewAudio && stagedClip && (
-                <div className="space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex rounded-xl bg-[var(--bg-subtle)] p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setPreviewMode("clean")}
-                        className={`min-h-[30px] rounded-lg px-2.5 text-[11px] font-semibold transition ${
-                          previewMode === "clean"
-                            ? "bg-[var(--accent)] text-[var(--accent-ink)]"
-                            : "text-[var(--ink-secondary)]"
-                        }`}
-                      >
-                        {t.musicRemoved}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPreviewMode("original")}
-                        className={`min-h-[30px] rounded-lg px-2.5 text-[11px] font-semibold transition ${
-                          previewMode === "original"
-                            ? "bg-[var(--btn-dark)] text-[var(--btn-dark-ink)]"
-                            : "text-[var(--ink-secondary)]"
-                        }`}
-                      >
-                        {t.original}
-                      </button>
-                    </div>
-                    <span className="text-[11px] text-[var(--ink-muted)]">{t.previewReady}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPreviewAudio(null)}
-                      aria-label={t.closePlayerAria}
-                      className="rounded-lg p-1 text-[var(--ink-muted)] hover:bg-[var(--bg-subtle)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <audio
-                    src={previewMode === "clean" ? previewAudio.cleanUrl : previewAudio.origUrl}
-                    controls
-                    className="h-9 w-full"
-                  />
-                </div>
-              )}
-
-              {stagedClip && (
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
-                      onClick={() => {
-                        trackTelemetry("job_started", {
-                          target: "live",
-                          model: preset === "speech_only" ? "spleeter" : "mrx",
-                          preset,
-                          mediaType: stagedClip.info.hasVideo ? "video" : "audio",
-                          container: stagedClip.info.container ?? null,
-                          sizeBytes: stagedClip.file.size,
-                          durationSec: stagedClip.info.durationSec,
-                        });
-                        setLiveWatchOpen(true);
-                      }}
-                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    >
-                      <Radio className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>{t.watchLiveClean}</span>
-                    </button>
-                    {stagedClip.info.durationSec > 20 && (
-                      <button
-                        type="button"
-                        disabled={previewLoading || Boolean(stagedPlan?.blockedOffline)}
-                        onClick={() => void handleQuickPreview()}
-                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs font-semibold text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                      >
-                        {previewLoading ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            <span>{t.previewing}</span>
-                          </>
-                        ) : (
-                          <>
-                            <Play className="h-3.5 w-3.5 fill-current" />
-                            <span>{t.preview10s}</span>
-                          </>
-                        )}
-                      </button>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    disabled={Boolean(stagedPlan?.blockedOffline) || previewLoading}
-                    onClick={() => void startProcessing(false)}
-                    className="inline-flex min-h-[52px] w-full items-center justify-center rounded-2xl bg-[var(--accent)] px-5 py-3.5 text-base font-semibold text-[var(--accent-ink)] shadow-xs transition hover:bg-[var(--accent-hover)] active:scale-[0.99] disabled:opacity-50"
-                  >
-                    {t.removeMusic}
-                  </button>
-                </div>
-              )}
+              <StagedActionBar
+                t={t}
+                stagedClip={stagedClip}
+                blockedOffline={Boolean(stagedPlan?.blockedOffline)}
+                previewLoading={previewLoading}
+                previewMode={previewMode}
+                previewAudio={previewAudio}
+                onChangePreviewMode={setPreviewMode}
+                onClosePreview={() => setPreviewAudio(null)}
+                onWatchLive={() => {
+                  if (!stagedClip) return;
+                  trackTelemetry("job_started", {
+                    target: "live",
+                    model: preset === "speech_only" ? "spleeter" : "mrx",
+                    preset,
+                    mediaType: stagedClip.info.hasVideo ? "video" : "audio",
+                    container: stagedClip.info.container ?? null,
+                    sizeBytes: stagedClip.file.size,
+                    durationSec: stagedClip.info.durationSec,
+                  });
+                  setLiveWatchOpen(true);
+                }}
+                onQuickPreview={() => void handleQuickPreview()}
+                onRemoveMusic={() => void startProcessing(false)}
+              />
             </div>
           )}
 
-          {errorMsg && (
-            <div className="mt-4 space-y-2.5 rounded-2xl border border-[var(--error-border)] bg-[var(--error-soft)] p-3.5 text-start text-xs text-[var(--error-ink)]">
-              <p className="leading-relaxed">{errorMsg}</p>
-              <div className="flex flex-wrap items-center gap-2">
-                {cloudErrorCanRetryLocal && stagedClip && (
-                  <button
-                    type="button"
-                    onClick={() => void startProcessing(true)}
-                    className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-semibold text-[var(--ink-primary)] shadow-xs"
-                  >
-                    <Cpu className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    {t.runLocalInstead}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleShareDiag}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-                >
-                  <Copy className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{t.diagShareCopy}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSaveDiagTxt}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-[var(--bg-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] shadow-xs transition hover:bg-[var(--bg-hover)]"
-                >
-                  <FileDown className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{t.diagSaveTxt}</span>
-                </button>
-                {diagNotice && (
-                  <span className="text-[11px] font-medium text-[var(--ink-primary)]">
-                    {diagNotice}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
+          <WorkspaceErrorBanner
+            t={t}
+            errorMsg={errorMsg}
+            cloudErrorCanRetryLocal={cloudErrorCanRetryLocal}
+            hasStagedClip={Boolean(stagedClip)}
+            diagNotice={diagNotice}
+            onRunLocalInstead={() => void startProcessing(true)}
+            onShareDiag={handleShareDiag}
+            onSaveDiagTxt={handleSaveDiagTxt}
+          />
         </section>
 
         {/* Saved Files */}
-        <section className="space-y-3">
+        <section className="space-y-3 lg:sticky lg:top-20 lg:mt-8">
           <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
+            <h2 className="py-0.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
               {t.savedVideosTitle(libraryItems.length)}
             </h2>
           </div>
@@ -2200,6 +1592,8 @@ export default function App() {
             sfxGain={SFX_GAIN_MAP[sfxLevel]}
             loudnorm={loudnorm}
             lang={lang}
+            resolvedTheme={resolvedTheme}
+            snowEnabled={snowEnabled}
             onClose={() => setLiveWatchOpen(false)}
             onSaveCleanCopy={() => {
               setLiveWatchOpen(false);
@@ -2217,6 +1611,8 @@ export default function App() {
                 : null
             }
             lang={lang}
+            resolvedTheme={resolvedTheme}
+            snowEnabled={snowEnabled}
             onClose={() => setPlayingItem(null)}
             onCleanAnother={() => {
               setPlayingItem(null);
@@ -2257,6 +1653,8 @@ export default function App() {
             }}
             themePref={themePref}
             onChangeTheme={setThemePref}
+            snowEnabled={snowEnabled}
+            onChangeSnow={setSnowEnabled}
             lang={lang}
             onChangeLang={setLang}
             isOnline={isOnline}

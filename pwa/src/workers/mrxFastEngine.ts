@@ -6,6 +6,7 @@ export const MRX_HOP = 256;
 export const MRX_TARGET_DB = -27;
 
 // Source index order in audiojs/mrx (sources: ["music", "dialogue", "effects"])
+const SRC_MUSIC = 0;
 const SRC_DIALOGUE = 1;
 const SRC_EFFECTS = 2;
 
@@ -216,7 +217,8 @@ function synthesizeFusedChannel(
   outputs: Record<string, OrtTensorOutput>,
   session: Pick<OrtSession, "outputs">,
   sfxWeight: number,
-  invScale: number
+  invScale: number,
+  musicInhibit = 0
 ): Float32Array {
   const acc = new Float32Array(N);
 
@@ -226,6 +228,7 @@ function synthesizeFusedChannel(
     const { n, T, F, re, im } = spec;
     const pad = n >> 1;
     const FT = F * T;
+    const musicBase = SRC_MUSIC * FT;
     const dlgBase = SRC_DIALOGUE * FT;
     const sfxBase = SRC_EFFECTS * FT;
 
@@ -239,7 +242,39 @@ function synthesizeFusedChannel(
 
     for (let t = 0; t < T; t++) {
       const rowBase = t * F;
-      if (sfxWeight > 0) {
+      if (musicInhibit > 0) {
+        if (sfxWeight > 0) {
+          const inhibitScale = musicInhibit / 1.5;
+          for (let f = 0; f < F; f++) {
+            const ftIdx = f * T + t;
+            const mMusic = maskData[musicBase + ftIdx];
+            const mDlg = maskData[dlgBase + ftIdx];
+            const mSfx = maskData[sfxBase + ftIdx];
+            const mRaw = mDlg + sfxWeight * mSfx;
+            const fgPow = mRaw * mRaw;
+            const musPow = mMusic * mMusic * inhibitScale;
+            const post = fgPow / (fgPow + musPow + 1e-8);
+            const gKeep =
+              post < 0.45
+                ? 0.005 + 0.995 * Math.pow(Math.max(0, post) / 0.45, 2.0)
+                : 1.0;
+            const m = mRaw * gKeep;
+            frameRe[f] = re[rowBase + f] * m;
+            frameIm[f] = im[rowBase + f] * m;
+          }
+        } else {
+          const halfInhibit = 0.5 * musicInhibit;
+          for (let f = 0; f < F; f++) {
+            const ftIdx = f * T + t;
+            const mMusic = maskData[musicBase + ftIdx];
+            const mDlg = maskData[dlgBase + ftIdx];
+            const dlgPow = mDlg * mDlg;
+            const m = mDlg * (dlgPow / (dlgPow + halfInhibit * mMusic * mMusic + 1e-8));
+            frameRe[f] = re[rowBase + f] * m;
+            frameIm[f] = im[rowBase + f] * m;
+          }
+        }
+      } else if (sfxWeight > 0) {
         for (let f = 0; f < F; f++) {
           const ftIdx = f * T + t;
           const m = maskData[dlgBase + ftIdx] + sfxWeight * maskData[sfxBase + ftIdx];
@@ -287,11 +322,13 @@ export interface MrxFusedOptions {
   preset: "speech_sfx" | "speech_only";
   sfxGain: number;
   inputScale?: number;
+  musicInhibit?: number;
 }
 
 /**
  * Memory-bounded, Float32 fused MRX separation:
  * - Single-pass fused mask `dialogue + sfxGain * effects` halves iSTFT work (1x iFFT vs 2x)
+ * - Optional music-stem cross-inhibition strips drums/synths bleeding into effects/dialogue
  * - Uses 32 KB reusable frame buffers instead of ~90 MB Float64 matrices
  * - Consumes & immediately disposes native ONNX tensors inside runWithConsumer
  */
@@ -308,6 +345,7 @@ export async function separateMrxChunkFused(
   const invScale = 1 / scale;
   const sfxWeight =
     opts.preset === "speech_sfx" ? Math.max(0, Math.min(1.5, opts.sfxGain)) : 0;
+  const musicInhibit = Math.max(0, opts.musicInhibit ?? 0);
 
   const outChannels: Float32Array[] = new Array(numChannels);
   const scaledScratch = scale !== 1 ? new Float32Array(N) : null;
@@ -325,7 +363,7 @@ export async function separateMrxChunkFused(
     const { specs, feeds } = computeChannelSpecs(proc, opts.session);
     if (typeof opts.session.runWithConsumer === "function") {
       outChannels[ch] = await opts.session.runWithConsumer(feeds, (outputs) =>
-        synthesizeFusedChannel(N, specs, outputs, opts.session, sfxWeight, invScale)
+        synthesizeFusedChannel(N, specs, outputs, opts.session, sfxWeight, invScale, musicInhibit)
       );
     } else {
       const outputs = await opts.session.run(feeds);
@@ -335,7 +373,8 @@ export async function separateMrxChunkFused(
         outputs,
         opts.session,
         sfxWeight,
-        invScale
+        invScale,
+        musicInhibit
       );
     }
   }

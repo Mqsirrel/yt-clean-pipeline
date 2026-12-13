@@ -4,14 +4,12 @@ import {
   Bug,
   CheckCircle2,
   ChevronDown,
+  Compass,
   Copy,
   Download,
   FileDown,
   HardDrive,
   Loader2,
-  Monitor,
-  Moon,
-  Sun,
   Trash2,
   WifiOff,
   X,
@@ -36,6 +34,7 @@ import {
 import { pickRecommendedOfflineModel, type ThemePreference } from "../lib/smartRouter.ts";
 import type { CacheCheckResult, OfflineModelId } from "../workers/separator.worker.ts";
 import { AdvancedCloudSection } from "./AdvancedCloudSection.tsx";
+import { AppearanceSettingsSection } from "./AppearanceSettingsSection.tsx";
 import { ColabCloudCard, type ColabPairControls } from "./ColabCloudCard.tsx";
 
 interface Props {
@@ -62,6 +61,8 @@ interface Props {
   onClearLibrary: () => Promise<void>;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
+  snowEnabled: boolean;
+  onChangeSnow: (enabled: boolean) => void;
   lang: Language;
   onChangeLang: (lang: Language) => void;
   isOnline: boolean;
@@ -82,7 +83,7 @@ export function SettingsModal({
   open, onClose, colabDirectUrl, colabDirectToken, colabPair, onSaveColabDirect, onDisconnectColabDirect,
   colabUrl, colabKey, colabState, onSaveColab, onColabStateChange, hfSpaceUrl, hfToken, onSaveHf,
   cacheStatus, onPrefetchModel, prefetchState, prefetchError, storageSummary, onClearLibrary,
-  themePref, onChangeTheme, lang, onChangeLang, isOnline, lastError, safeLowRam = false,
+  themePref, onChangeTheme, snowEnabled, onChangeSnow, lang, onChangeLang, isOnline, lastError, safeLowRam = false,
   onResetSafeLowRam, quotaSummary, quotaLoading = false, onRefreshQuota, activeHfPreset = "speech_sfx_turbo",
   telemetryEnabled, onChangeTelemetry, appVersion, appBuildId,
 }: Props) {
@@ -159,12 +160,15 @@ export function SettingsModal({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t.settings}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
       className="fixed inset-0 z-50 flex items-end justify-center bg-[#1A1915]/55 p-0 backdrop-blur-xs sm:items-center sm:p-4"
     >
-      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] shadow-2xl sm:rounded-3xl sm:pb-6">
+      <div className="yt-studio-card max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] shadow-2xl sm:rounded-3xl sm:pb-6">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3.5">
           <h2 className="font-serif-editorial text-lg font-semibold text-[var(--ink-primary)]">
             {t.settings}
@@ -180,7 +184,7 @@ export function SettingsModal({
         </div>
 
         {/* 1. Offline Mode */}
-        <section className="mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+        <section className="yt-well mt-4 space-y-3 rounded-2xl border border-[var(--border-hairline)] p-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]">
               <WifiOff className="h-4 w-4 text-[var(--accent)]" />
@@ -308,61 +312,15 @@ export function SettingsModal({
         </section>
 
         {/* 2. Language, Theme & Storage */}
-        <section className="mt-4 space-y-3.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
-          <div>
-            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">{t.language}</p>
-            <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
-              <button
-                type="button"
-                onClick={() => onChangeLang("en")}
-                className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
-                  lang === "en"
-                    ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                English
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLang("ar")}
-                className={`min-h-[36px] rounded-lg px-3 text-xs font-medium transition ${
-                  lang === "ar"
-                    ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                    : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                }`}
-              >
-                العربية
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <p className="mb-2 text-xs font-semibold text-[var(--ink-primary)]">{t.appearance}</p>
-            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--bg-subtle)] p-1">
-              {(
-                [
-                  { id: "light" as const, label: t.light, Icon: Sun },
-                  { id: "dark" as const, label: t.dark, Icon: Moon },
-                  { id: "system" as const, label: t.system, Icon: Monitor },
-                ] as const
-              ).map(({ id, label, Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onChangeTheme(id)}
-                  className={`flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium transition ${
-                    themePref === id
-                      ? "bg-[var(--bg-card)] text-[var(--ink-primary)] shadow-xs"
-                      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+        <section className="yt-well mt-4 space-y-3.5 rounded-2xl border border-[var(--border-hairline)] p-4">
+          <AppearanceSettingsSection
+            lang={lang}
+            onChangeLang={onChangeLang}
+            themePref={themePref}
+            onChangeTheme={onChangeTheme}
+            snowEnabled={snowEnabled}
+            onChangeSnow={onChangeSnow}
+          />
 
           <div className="space-y-1.5 border-t border-[var(--border-hairline)] pt-3">
             <div className="flex items-center justify-between gap-2">
@@ -438,7 +396,7 @@ export function SettingsModal({
         </section>
 
         {/* 3. Diagnostics & Feedback */}
-        <section className="mt-4 space-y-2.5 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-4">
+        <section className="yt-well mt-4 space-y-2.5 rounded-2xl border border-[var(--border-hairline)] p-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ink-primary)]">
               <Bug className="h-4 w-4 text-[var(--accent)]" />
@@ -581,11 +539,19 @@ export function SettingsModal({
           onCloseSettings={onClose}
         />
 
-        {/* Version footer */}
-        <footer className="mt-4 flex items-center justify-between border-t border-[var(--border-hairline)] px-1 pt-3 text-[11px] text-[var(--ink-muted)]">
+        {/* Version footer + 2.5D Showcase link */}
+        <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] px-1 pt-3 text-[11px] text-[var(--ink-muted)]">
           <span className="font-medium text-[var(--ink-secondary)]">
             YT Clean · {t.appVersionLabel} v{appVersion}
           </span>
+          <a
+            href="./showcase"
+            aria-label={t.showcaseAria}
+            className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 py-1 font-medium text-[var(--ink-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            <Compass className="h-3 w-3 text-[var(--accent)]" />
+            <span>{t.showcaseLink}</span>
+          </a>
           <span className="font-mono" dir="ltr">
             {t.buildLabel} {appBuildId}
           </span>

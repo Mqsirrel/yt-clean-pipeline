@@ -12,6 +12,7 @@ export interface OfflineChunkResult {
   channelData: Float32Array[];
   sampleRate: number;
   backendUsed: "webgpu" | "wasm";
+  chunkAction?: "passthrough" | "mute" | "separate";
 }
 
 export interface OfflineStageEvent {
@@ -218,6 +219,9 @@ export class OfflineSeparatorClient {
     loudnorm?: boolean;
     postCleanup?: boolean;
     vadGate?: boolean;
+    smartBypass?: boolean;
+    voicePolish?: boolean;
+    prevHadMusic?: boolean;
     denoiseTta?: boolean;
     cascadeSpleeter?: boolean;
     lowRam?: boolean;
@@ -242,6 +246,9 @@ export class OfflineSeparatorClient {
         loudnorm: Boolean(params.loudnorm),
         postCleanup: params.postCleanup ?? true,
         vadGate: params.vadGate ?? true,
+        smartBypass: params.smartBypass ?? true,
+        voicePolish: params.voicePolish ?? false,
+        prevHadMusic: Boolean(params.prevHadMusic),
         denoiseTta: Boolean(params.denoiseTta),
         cascadeSpleeter: Boolean(params.cascadeSpleeter),
         lowRam: params.lowRam,
@@ -256,6 +263,7 @@ export class OfflineSeparatorClient {
             channelData: d.channelData as Float32Array[],
             sampleRate: d.sampleRate as number,
             backendUsed: d.backendUsed as "webgpu" | "wasm",
+            chunkAction: d.chunkAction as "passthrough" | "mute" | "separate" | undefined,
           });
         }
       },
@@ -270,6 +278,8 @@ export class OfflineSeparatorClient {
     sfxGain: number;
     loudnorm: boolean;
     vadGate?: boolean;
+    smartBypass?: boolean;
+    voicePolish?: boolean;
     denoiseTta?: boolean;
     cascadeSpleeter?: boolean;
     lowRam?: boolean;
@@ -294,6 +304,8 @@ export class OfflineSeparatorClient {
         sfxGain: params.sfxGain,
         loudnorm: params.loudnorm,
         vadGate: params.vadGate ?? true,
+        smartBypass: params.smartBypass ?? true,
+        voicePolish: params.voicePolish ?? false,
         denoiseTta: Boolean(params.denoiseTta),
         cascadeSpleeter: Boolean(params.cascadeSpleeter),
         lowRam: params.lowRam,

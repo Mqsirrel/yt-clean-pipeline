@@ -24,6 +24,25 @@ export interface ColabControllerStatus {
   lastError?: string | null;
 }
 
+export interface ColabReadyStatus extends ColabControllerStatus {
+  status: "ready";
+  tunnelUrl: string;
+  sessionToken: string;
+}
+
+export function isColabReadyStatus(
+  status: ColabControllerStatus | null | undefined
+): status is ColabReadyStatus {
+  return Boolean(
+    status &&
+      status.status === "ready" &&
+      typeof status.tunnelUrl === "string" &&
+      status.tunnelUrl.length > 0 &&
+      typeof status.sessionToken === "string" &&
+      status.sessionToken.length > 0
+  );
+}
+
 export interface ColabWakeResponse {
   status: "ready";
   tunnelUrl: string;
@@ -49,7 +68,10 @@ export interface ColabJobParams {
   sfxGain: number;
   loudnorm: boolean;
   vadGate?: boolean;
-  quality: "fast" | "studio";
+  smartBypass?: boolean;
+  restoreVoice?: boolean;
+  preferOpus?: boolean;
+  quality: "fast" | "balanced" | "high" | "studio";
   title?: string;
   pushToken?: string;
   pushOrigin?: string;
@@ -141,7 +163,22 @@ export async function getColabStatus(
     const body = await res.text().catch(() => "");
     throw new Error(`Controller status failed (${res.status}): ${body.slice(0, 160)}`);
   }
-  return (await res.json()) as ColabControllerStatus;
+  const payload = (await res.json()) as Partial<ColabControllerStatus>;
+  const validStatus: ColabLifecycleStatus =
+    payload.status === "sleeping" ||
+    payload.status === "waking" ||
+    payload.status === "ready" ||
+    payload.status === "error"
+      ? payload.status
+      : "error";
+  if (validStatus === "ready" && (!payload.tunnelUrl || !payload.sessionToken)) {
+    return {
+      ...payload,
+      status: "error",
+      lastError: payload.lastError ?? "Incomplete Colab ready response (missing tunnel/token).",
+    };
+  }
+  return { ...payload, status: validStatus };
 }
 
 export async function wakeColab(
@@ -234,6 +271,7 @@ async function awaitColabJobAndFetchResult(params: {
   tunnelUrl: string;
   sessionToken: string;
   jobId: string;
+  preferOpus?: boolean;
   runId?: string;
   onProgress?: (pct: number, detail: string) => void;
   signal?: AbortSignal;
@@ -252,15 +290,28 @@ async function awaitColabJobAndFetchResult(params: {
 
   onProgress?.(90, "Downloading cleaned audio from Colab GPU...");
   const tDl0 = performance.now();
-  const resultRes = await retryTunnelRequest(
-    () =>
-      fetch(`${base}/jobs/${jobId}/result.m4a`, {
-        method: "GET",
-        headers: tunnelAuthHeaders(sessionToken),
-        signal,
-      }),
-    { attempts: 3, baseDelayMs: 1200, signal }
-  );
+  let resultRes = params.preferOpus
+    ? await retryTunnelRequest(
+        () =>
+          fetch(`${base}/jobs/${jobId}/result.opus`, {
+            method: "GET",
+            headers: tunnelAuthHeaders(sessionToken),
+            signal,
+          }),
+        { attempts: 1, baseDelayMs: 500, signal }
+      ).catch(() => null)
+    : null;
+  if (!resultRes || !resultRes.ok) {
+    resultRes = await retryTunnelRequest(
+      () =>
+        fetch(`${base}/jobs/${jobId}/result.m4a`, {
+          method: "GET",
+          headers: tunnelAuthHeaders(sessionToken),
+          signal,
+        }),
+      { attempts: 3, baseDelayMs: 1200, signal }
+    );
+  }
   if (!resultRes.ok) {
     if (runId) {
       logDiag("colab_error", { runId, stage: "download", status: resultRes.status });
@@ -340,6 +391,8 @@ export async function submitAndAwaitColabJob(
     form.append("sfx_gain", String(sfxGain));
     form.append("loudnorm", String(loudnorm));
     form.append("vad_gate", String(params.vadGate ?? true));
+    form.append("smart_bypass", String(params.smartBypass ?? true));
+    form.append("restore_voice", String(params.restoreVoice ?? false));
     form.append("quality", quality);
     if (title) form.append("title", title);
     if (pushToken && pushOrigin) {
@@ -443,6 +496,7 @@ export async function submitAndAwaitColabJob(
     tunnelUrl: target.tunnelUrl,
     sessionToken: target.sessionToken,
     jobId: submitted.jobId,
+    preferOpus: params.preferOpus,
     runId,
     onProgress,
     signal,

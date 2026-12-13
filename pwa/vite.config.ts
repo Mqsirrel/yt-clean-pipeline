@@ -24,6 +24,9 @@ function cloudflareOrtPlugin(): Plugin {
       if (id === "onnxruntime-web/webgl" || /ort\.webgl/i.test(id)) {
         return virtualWebglId;
       }
+      if (id === "@audio/neural-separate/roformer.js") {
+        return resolve(__dirname, "node_modules/@audio/neural-separate/roformer.js");
+      }
       if (
         (id === "./roformer.js" || /[/\\]roformer\.js$/i.test(id)) &&
         importer?.includes("neural-separate")
@@ -66,9 +69,22 @@ function precacheManifestPlugin(): Plugin {
       const assetsDir = join(outDir, "assets");
       const emittedAssets = existsSync(assetsDir)
         ? readdirSync(assetsDir)
-            .filter((f) => /\.(js|css)$/i.test(f))
+            .filter(
+              (f) =>
+                /\.(js|css)$/i.test(f) &&
+                !/^desktop-roformer-/i.test(f) &&
+                !/^showcase-/i.test(f)
+            )
             .sort()
             .map((f) => `./assets/${f}`)
+        : [];
+
+      const studioDir = join(outDir, "images", "studio");
+      const studioAssets = existsSync(studioDir)
+        ? readdirSync(studioDir)
+            .filter((f) => /\.webp$/i.test(f))
+            .sort()
+            .map((f) => `./images/studio/${f}`)
         : [];
 
       const assets = [
@@ -76,6 +92,9 @@ function precacheManifestPlugin(): Plugin {
         "./index.html",
         "./manifest.webmanifest",
         "./icon.svg",
+        "./icons/apple-touch-icon.png",
+        "./icons/icon-192.png",
+        ...studioAssets,
         ...emittedAssets,
       ];
 
@@ -131,11 +150,28 @@ export default defineConfig({
   worker: {
     format: "es",
     plugins: () => [cloudflareOrtPlugin()],
-  },
-  build: {
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes("roformerLocalEngine") || id.includes("neural-separate/roformer")) {
+            return "desktop-roformer";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
+  build: {
+    rollupOptions: {
+      input: {
+        main: resolve(__dirname, "index.html"),
+        showcase: resolve(__dirname, "showcase.html"),
+      },
+      output: {
+        manualChunks(id) {
+          if (id.includes("roformerLocalEngine") || id.includes("neural-separate/roformer")) {
+            return "desktop-roformer";
+          }
           if (id.includes("node_modules/mediabunny")) {
             return "vendor-mediabunny";
           }

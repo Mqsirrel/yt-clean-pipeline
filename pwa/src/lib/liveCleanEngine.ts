@@ -1,10 +1,10 @@
 import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from "mediabunny";
 import {
   applyStreamingGainInPlace,
-  resampleLinear,
   spliceCrossfadeChunk,
   type StreamingGainState,
 } from "./audioMath.ts";
+import { resamplePolyphase } from "./resampler.ts";
 import { createDiagRunId, logDiag } from "./diagnostics.ts";
 import { isMobileOrIos } from "./media.ts";
 import { offlineClient } from "./offlineClient.ts";
@@ -33,6 +33,9 @@ const LIVE_SAMPLE_RATE = 44100;
 const LIVE_SPLEETER_WIN_SEC = 2.97; // Exact 128 frames @ hop=1024 -> minimal latency
 const LIVE_SPLEETER_OVERLAP_SEC = 0.35;
 const LIVE_SPLEETER_LOOKAHEAD_SEC = 6.0;
+const LIVE_MDX_WIN_SEC = 2.97; // Exact single 128-frame WebGPU tile @ hop=1024
+const LIVE_MDX_OVERLAP_SEC = 0.25;
+const LIVE_MDX_LOOKAHEAD_SEC = 8.0;
 const LIVE_MRX_WIN_SEC = 4.5;
 const LIVE_MRX_OVERLAP_SEC = 0.5;
 const LIVE_MRX_LOOKAHEAD_SEC = 9.0;
@@ -60,6 +63,7 @@ export class LiveCleanEngine {
   private mode: "clean" | "original" = "clean";
   private status: LiveCleanStatus = "idle";
   private disposed = false;
+  private startedDiag = false;
   private seekGen = 0;
   private nextChunkId = 1;
   private pumpCursorSec = 0;
@@ -125,6 +129,7 @@ export class LiveCleanEngine {
       preset: this.preset,
       durationSec: Number((this.durationSec || 0).toFixed(1)),
     });
+    this.startedDiag = true;
     this.restartPipeline(Math.max(0, this.mediaEl.currentTime || 0));
   }
 
@@ -321,52 +326,89 @@ export class LiveCleanEngine {
         throw new Error("Live audio decoding is unsupported for this file.");
       }
 
-      const liveModel: OfflineModelId = this.preset === "speech_only" ? "spleeter" : "mrx";
-      const winSec = liveModel === "spleeter" ? LIVE_SPLEETER_WIN_SEC : LIVE_MRX_WIN_SEC;
-      const ovSec = liveModel === "spleeter" ? LIVE_SPLEETER_OVERLAP_SEC : LIVE_MRX_OVERLAP_SEC;
+      const mobile = isMobileOrIos();
+      let hasWebGpu = false;
+      if (!mobile && this.preset === "speech_only") {
+        try {
+          const cacheInfo = await offlineClient.checkCache();
+          hasWebGpu = Boolean(cacheInfo.webgpu);
+        } catch {
+          hasWebGpu = false;
+        }
+      }
+      const liveModel: OfflineModelId =
+        this.preset === "speech_only" ? (hasWebGpu ? "mdx" : "spleeter") : "mrx";
+      const preserveStereo = liveModel === "mdx";
+      const winSec =
+        liveModel === "mdx"
+          ? LIVE_MDX_WIN_SEC
+          : liveModel === "spleeter"
+            ? LIVE_SPLEETER_WIN_SEC
+            : LIVE_MRX_WIN_SEC;
+      const ovSec =
+        liveModel === "mdx"
+          ? LIVE_MDX_OVERLAP_SEC
+          : liveModel === "spleeter"
+            ? LIVE_SPLEETER_OVERLAP_SEC
+            : LIVE_MRX_OVERLAP_SEC;
       const lookaheadSec =
-        liveModel === "spleeter" ? LIVE_SPLEETER_LOOKAHEAD_SEC : LIVE_MRX_LOOKAHEAD_SEC;
+        liveModel === "mdx"
+          ? LIVE_MDX_LOOKAHEAD_SEC
+          : liveModel === "spleeter"
+            ? LIVE_SPLEETER_LOOKAHEAD_SEC
+            : LIVE_MRX_LOOKAHEAD_SEC;
 
       const sink = new AudioBufferSink(audioTrack);
+      const sourceCh = preserveStereo
+        ? Math.max(1, Math.min(2, await audioTrack.getNumberOfChannels()))
+        : 1;
       const windowFrames = Math.round(winSec * LIVE_SAMPLE_RATE);
       const overlapFrames = Math.round(ovSec * LIVE_SAMPLE_RATE);
       const stepFrames = Math.max(1, windowFrames - overlapFrames);
 
-      const pendingMono: Float32Array[] = [];
+      const pendingCh: Float32Array[][] = Array.from({ length: sourceCh }, () => []);
       let pendingFrames = 0;
       const tailState: {
-        raw: Float32Array | null;
+        raw: Float32Array[] | null;
         clean: Float32Array[] | null;
       } = { raw: null, clean: null };
       let emitStartSec: number | null = null;
+      let prevHadMusic = false;
       const gainState: StreamingGainState = { currentGain: 1 };
 
-      const takeMonoFrames = (count: number): Float32Array => {
-        const out = new Float32Array(count);
-        let written = 0;
-        while (written < count && pendingMono.length > 0) {
-          const head = pendingMono[0];
-          const take = Math.min(count - written, head.length);
-          out.set(head.subarray(0, take), written);
-          written += take;
-          if (take < head.length) {
-            pendingMono[0] = head.subarray(take);
-          } else {
-            pendingMono.shift();
+      const takeFrames = (count: number): Float32Array[] => {
+        const res: Float32Array[] = [];
+        for (let ch = 0; ch < sourceCh; ch++) {
+          const out = new Float32Array(count);
+          const q = pendingCh[ch];
+          let written = 0;
+          while (written < count && q.length > 0) {
+            const head = q[0];
+            const take = Math.min(count - written, head.length);
+            out.set(head.subarray(0, take), written);
+            written += take;
+            if (take < head.length) {
+              q[0] = head.subarray(take);
+            } else {
+              q.shift();
+            }
           }
+          res.push(out);
         }
         pendingFrames -= count;
-        return out;
+        return res;
       };
 
-      const pushAudioBufferChunk = (pcmMono: Float32Array) => {
-        if (!pcmMono.length || !this.audioCtx || gen !== this.seekGen || this.disposed) {
+      const pushAudioBufferChunk = (pcmCh: Float32Array[]) => {
+        if (!pcmCh.length || !pcmCh[0].length || !this.audioCtx || gen !== this.seekGen || this.disposed) {
           return;
         }
-        const ab = this.audioCtx.createBuffer(1, pcmMono.length, LIVE_SAMPLE_RATE);
-        ab.copyToChannel(new Float32Array(pcmMono), 0);
+        const ab = this.audioCtx.createBuffer(pcmCh.length, pcmCh[0].length, LIVE_SAMPLE_RATE);
+        for (let ch = 0; ch < pcmCh.length; ch++) {
+          ab.copyToChannel(new Float32Array(pcmCh[ch]), ch);
+        }
         const startSec = emitStartSec ?? seekSec;
-        const durSec = pcmMono.length / LIVE_SAMPLE_RATE;
+        const durSec = pcmCh[0].length / LIVE_SAMPLE_RATE;
         const endSec = startSec + durSec;
         emitStartSec = endSec;
         this.pumpCursorSec = endSec;
@@ -380,7 +422,7 @@ export class LiveCleanEngine {
         this.tickSync();
       };
 
-      const processLiveSlice = async (freshMono: Float32Array, isLast: boolean) => {
+      const processLiveSlice = async (freshCh: Float32Array[], isLast: boolean) => {
         while (
           !this.disposed &&
           gen === this.seekGen &&
@@ -390,32 +432,39 @@ export class LiveCleanEngine {
         }
         if (this.disposed || gen !== this.seekGen || abort.signal.aborted) return;
 
-        let sliceMono = freshMono;
-        if (tailState.raw && tailState.raw.length > 0) {
-          const combined = new Float32Array(tailState.raw.length + freshMono.length);
-          combined.set(tailState.raw, 0);
-          combined.set(freshMono, tailState.raw.length);
-          sliceMono = combined;
-        }
+        const sliceCh: Float32Array[] = freshCh.map((arr, ch) => {
+          const tail = tailState.raw?.[ch];
+          if (tail && tail.length > 0) {
+            const combined = new Float32Array(tail.length + arr.length);
+            combined.set(tail, 0);
+            combined.set(arr, tail.length);
+            return combined;
+          }
+          return arr;
+        });
 
-        if (!isLast && sliceMono.length > 0) {
-          const take = Math.min(sliceMono.length, overlapFrames);
-          tailState.raw = new Float32Array(sliceMono.subarray(sliceMono.length - take));
+        const sliceLen = sliceCh[0]?.length ?? 0;
+        if (!isLast && sliceLen > 0) {
+          const take = Math.min(sliceLen, overlapFrames);
+          tailState.raw = sliceCh.map((c) => new Float32Array(c.subarray(c.length - take)));
         } else {
           tailState.raw = null;
         }
 
         const sep = await offlineClient.separateChunk({
-          channelData: [sliceMono],
+          channelData: sliceCh,
           sampleRate: LIVE_SAMPLE_RATE,
           model: liveModel,
           preset: this.preset,
           sfxGain: this.sfxGain,
           loudnorm: false,
           postCleanup: true,
-          lowRam: isMobileOrIos(),
+          smartBypass: true,
+          prevHadMusic,
+          lowRam: mobile,
           signal: abort.signal,
         });
+        prevHadMusic = sep.chunkAction !== "passthrough";
 
         if (this.disposed || gen !== this.seekGen) return;
 
@@ -429,7 +478,7 @@ export class LiveCleanEngine {
 
         if ((emit[0]?.length ?? 0) > 0) {
           applyStreamingGainInPlace(emit, gainState, this.loudnorm, LIVE_SAMPLE_RATE);
-          pushAudioBufferChunk(emit[0]);
+          pushAudioBufferChunk(emit);
         }
       };
 
@@ -443,21 +492,32 @@ export class LiveCleanEngine {
         }
 
         const bufCh = buf.numberOfChannels;
-        const mono = new Float32Array(buf.length);
-        const scale = 1 / bufCh;
-        for (let ch = 0; ch < bufCh; ch++) {
-          const src = buf.getChannelData(ch);
-          for (let i = 0; i < buf.length; i++) {
-            mono[i] += src[i] * scale;
+        let appendedLen = 0;
+        if (preserveStereo) {
+          for (let ch = 0; ch < sourceCh; ch++) {
+            const raw = buf.getChannelData(Math.min(ch, bufCh - 1));
+            const resampled = resamplePolyphase(raw, buf.sampleRate, LIVE_SAMPLE_RATE);
+            pendingCh[ch].push(resampled);
+            if (ch === 0) appendedLen = resampled.length;
           }
+        } else {
+          const mono = new Float32Array(buf.length);
+          const scale = 1 / bufCh;
+          for (let ch = 0; ch < bufCh; ch++) {
+            const src = buf.getChannelData(ch);
+            for (let i = 0; i < buf.length; i++) {
+              mono[i] += src[i] * scale;
+            }
+          }
+          const resampled = resamplePolyphase(mono, buf.sampleRate, LIVE_SAMPLE_RATE);
+          pendingCh[0].push(resampled);
+          appendedLen = resampled.length;
         }
-        const resampled = resampleLinear(mono, buf.sampleRate, LIVE_SAMPLE_RATE);
-        pendingMono.push(resampled);
-        pendingFrames += resampled.length;
+        pendingFrames += appendedLen;
 
         const neededFresh = tailState.raw === null ? windowFrames : stepFrames;
         while (pendingFrames >= neededFresh + overlapFrames) {
-          const batch = takeMonoFrames(tailState.raw === null ? windowFrames : stepFrames);
+          const batch = takeFrames(tailState.raw === null ? windowFrames : stepFrames);
           await processLiveSlice(batch, false);
           if (this.disposed || gen !== this.seekGen) break;
         }
@@ -465,7 +525,7 @@ export class LiveCleanEngine {
 
       if (!this.disposed && gen === this.seekGen && !abort.signal.aborted) {
         if (pendingFrames > 0) {
-          const rest = takeMonoFrames(pendingFrames);
+          const rest = takeFrames(pendingFrames);
           await processLiveSlice(rest, true);
         } else if (tailState.clean && (tailState.clean[0]?.length ?? 0) > 0) {
           applyStreamingGainInPlace(
@@ -474,7 +534,7 @@ export class LiveCleanEngine {
             this.loudnorm,
             LIVE_SAMPLE_RATE
           );
-          pushAudioBufferChunk(tailState.clean[0]);
+          pushAudioBufferChunk(tailState.clean);
           tailState.clean = null;
         }
         this.reachedEof = true;
@@ -497,6 +557,10 @@ export class LiveCleanEngine {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.startedDiag) {
+      logDiag("live_watch_stop", { runId: this.diagRunId });
+      this.startedDiag = false;
+    }
     this.seekGen += 1;
     this.currentAbort?.abort();
     if (this.syncTimer !== null) {

@@ -45,7 +45,12 @@ function applyIsolationAndCorsHeaders(
 ): Response {
   const ct = assetResponse.headers.get("content-type") || "";
   const isHtml =
-    ct.includes("text/html") || url.pathname === "/" || url.pathname === "/index.html";
+    ct.includes("text/html") ||
+    url.pathname === "/" ||
+    url.pathname === "/index.html" ||
+    url.pathname === "/showcase" ||
+    url.pathname === "/showcase/" ||
+    url.pathname === "/showcase.html";
   const isJsModuleOrWorker =
     (url.pathname.startsWith("/assets/") && /\.js$/i.test(url.pathname)) ||
     (url.pathname.startsWith("/ort/") && /\.(?:m?js)$/i.test(url.pathname)) ||
@@ -54,12 +59,15 @@ function applyIsolationAndCorsHeaders(
     url.pathname.startsWith("/ort/") ||
     url.pathname.startsWith("/assets/") ||
     url.pathname.startsWith("/models/") ||
+    url.pathname.startsWith("/icons/") ||
+    url.pathname.startsWith("/images/") ||
     url.pathname === "/sw.js" ||
     url.pathname === "/manifest.webmanifest" ||
     url.pathname === "/icon.svg" ||
     url.pathname === "/precache-manifest.json";
+  const isShareCard = url.pathname === "/og-card.png";
 
-  if (!isHtml && !isSameOriginAsset) {
+  if (!isHtml && !isSameOriginAsset && !isShareCard) {
     return assetResponse;
   }
 
@@ -71,6 +79,8 @@ function applyIsolationAndCorsHeaders(
   }
   if (isSameOriginAsset) {
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
+  } else if (isShareCard) {
+    headers.set("Cross-Origin-Resource-Policy", "cross-origin");
   }
   return new Response(assetResponse.body, {
     status: assetResponse.status,
@@ -310,7 +320,14 @@ export default {
 
     const upstreamUrl = MODEL_UPSTREAMS[url.pathname];
     if (!upstreamUrl) {
-      const assetResponse = await env.ASSETS.fetch(request);
+      const assetReq =
+        url.pathname === "/showcase" || url.pathname === "/showcase/"
+          ? new Request(new URL("/showcase.html", url.origin).toString(), {
+              method: request.method,
+              headers: request.headers,
+            })
+          : request;
+      const assetResponse = await env.ASSETS.fetch(assetReq);
       return applyIsolationAndCorsHeaders(url, assetResponse);
     }
 

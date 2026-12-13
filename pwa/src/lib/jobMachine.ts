@@ -1,17 +1,34 @@
-export type JobPhase = "idle" | "running" | "error";
 export type JobTarget = "device" | "cloud";
 
-export interface JobState {
-  phase: JobPhase;
-  processing: boolean;
-  activeTarget: JobTarget | null;
+interface JobStateBase {
   progressPct: number;
   stageDetail: string;
   elapsedLive: number;
   fallbackNotice: string | null;
-  errorMsg: string | null;
-  cloudErrorCanRetryLocal: boolean;
 }
+
+export type JobState =
+  | (JobStateBase & {
+      phase: "idle";
+      processing: false;
+      activeTarget: null;
+      errorMsg: null;
+      cloudErrorCanRetryLocal: false;
+    })
+  | (JobStateBase & {
+      phase: "running";
+      processing: true;
+      activeTarget: JobTarget;
+      errorMsg: null;
+      cloudErrorCanRetryLocal: false;
+    })
+  | (JobStateBase & {
+      phase: "error";
+      processing: false;
+      activeTarget: null;
+      errorMsg: string;
+      cloudErrorCanRetryLocal: boolean;
+    });
 
 export const initialJobState: JobState = {
   phase: "idle",
@@ -55,18 +72,28 @@ export type JobAction =
     }
   | { type: "CLEAR_NOTICES" };
 
+function clampPct(pct: number): number {
+  if (!Number.isFinite(pct)) return 0;
+  return Math.max(0, Math.min(100, pct));
+}
+
+function clampElapsed(elapsedSec: number): number {
+  if (!Number.isFinite(elapsedSec) || elapsedSec < 0) return 0;
+  return elapsedSec;
+}
+
 /**
  * Pure state machine for active separation/remux jobs and transient error/fallback banners.
+ * Discriminated union guarantees impossible states (e.g., error + processing=true) cannot be constructed.
  */
 export function jobReducer(state: JobState, action: JobAction): JobState {
   switch (action.type) {
     case "START":
       return {
-        ...state,
         phase: "running",
         processing: true,
         activeTarget: action.target,
-        progressPct: action.initialPct ?? 5,
+        progressPct: clampPct(action.initialPct ?? 5),
         stageDetail: action.stageDetail ?? "Reading audio…",
         elapsedLive: 0,
         fallbackNotice: null,
@@ -78,14 +105,14 @@ export function jobReducer(state: JobState, action: JobAction): JobState {
       return {
         ...state,
         activeTarget: action.target,
-        progressPct: action.pct ?? state.progressPct,
+        progressPct: action.pct !== undefined ? clampPct(action.pct) : state.progressPct,
         stageDetail: action.stageDetail ?? state.stageDetail,
       };
     case "PROGRESS":
       if (state.phase !== "running") return state;
       return {
         ...state,
-        progressPct: action.pct,
+        progressPct: clampPct(action.pct),
         stageDetail: action.detail,
       };
     case "FALLBACK_NOTICE":
@@ -97,46 +124,88 @@ export function jobReducer(state: JobState, action: JobAction): JobState {
       if (state.phase !== "running") return state;
       return {
         ...state,
-        elapsedLive: action.elapsedSec,
+        elapsedLive: clampElapsed(action.elapsedSec),
       };
     case "SUCCEED":
       return {
-        ...state,
         phase: "idle",
         processing: false,
         activeTarget: null,
         progressPct: 100,
         stageDetail: "Done!",
+        elapsedLive: state.elapsedLive,
+        fallbackNotice: state.fallbackNotice,
+        errorMsg: null,
+        cloudErrorCanRetryLocal: false,
       };
     case "FAIL":
       return {
-        ...state,
         phase: "error",
         processing: false,
         activeTarget: null,
-        errorMsg: action.errorMsg,
+        progressPct: state.progressPct,
+        stageDetail: state.stageDetail,
+        elapsedLive: state.elapsedLive,
+        fallbackNotice: state.fallbackNotice,
+        errorMsg: action.errorMsg || "Separation failed.",
         cloudErrorCanRetryLocal: Boolean(action.cloudErrorCanRetryLocal),
       };
     case "CANCEL":
       return {
-        ...state,
         phase: "idle",
         processing: false,
         activeTarget: null,
+        progressPct: state.progressPct,
+        stageDetail: state.stageDetail,
+        elapsedLive: state.elapsedLive,
+        fallbackNotice: state.fallbackNotice,
+        errorMsg: null,
+        cloudErrorCanRetryLocal: false,
       };
     case "SET_ERROR":
+      if (action.errorMsg) {
+        return {
+          phase: "error",
+          processing: false,
+          activeTarget: null,
+          progressPct: state.progressPct,
+          stageDetail: state.stageDetail,
+          elapsedLive: state.elapsedLive,
+          fallbackNotice: state.fallbackNotice,
+          errorMsg: action.errorMsg,
+          cloudErrorCanRetryLocal: Boolean(action.cloudErrorCanRetryLocal),
+        };
+      }
+      if (state.phase === "running") {
+        return state;
+      }
       return {
-        ...state,
-        phase: action.errorMsg ? "error" : "idle",
-        errorMsg: action.errorMsg,
-        cloudErrorCanRetryLocal: Boolean(action.cloudErrorCanRetryLocal),
+        phase: "idle",
+        processing: false,
+        activeTarget: null,
+        progressPct: state.progressPct,
+        stageDetail: state.stageDetail,
+        elapsedLive: state.elapsedLive,
+        fallbackNotice: state.fallbackNotice,
+        errorMsg: null,
+        cloudErrorCanRetryLocal: false,
       };
     case "CLEAR_NOTICES":
+      if (state.phase === "running") {
+        return {
+          ...state,
+          fallbackNotice: null,
+        };
+      }
       return {
-        ...state,
-        phase: state.processing ? "running" : "idle",
-        errorMsg: null,
+        phase: "idle",
+        processing: false,
+        activeTarget: null,
+        progressPct: state.progressPct,
+        stageDetail: state.stageDetail,
+        elapsedLive: state.elapsedLive,
         fallbackNotice: null,
+        errorMsg: null,
         cloudErrorCanRetryLocal: false,
       };
   }

@@ -10,8 +10,19 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="YT Clean" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="description" content="Remove background music from videos and audio on-device or with Cloud GPU — works offline." />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="YT Clean — Remove Background Music" />
+    <meta property="og:description" content="Remove background music from videos and audio on-device or with Cloud GPU — works offline." />
+    <meta property="og:image" content="/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="YT Clean — Remove Background Music" />
+    <meta name="twitter:description" content="Remove background music from videos and audio on-device or with Cloud GPU — works offline." />
+    <meta name="twitter:image" content="/og-card.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="apple-touch-icon" href="./icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <title>YT Clean — Remove Background Music</title>
     <script>
@@ -26,10 +37,21 @@
               : pref === "dark"
                 ? "dark"
                 : "light";
+          var snow = localStorage.getItem("ytclean_snow") !== "false";
           document.documentElement.dataset.theme = resolved;
+          document.documentElement.dataset.snow = snow ? "on" : "off";
           var meta = document.getElementById("theme-color-meta");
           if (meta) {
-            meta.setAttribute("content", resolved === "dark" ? "#1B1A18" : "#FAF9F5");
+            meta.setAttribute(
+              "content",
+              resolved === "dark"
+                ? snow
+                  ? "#0F1722"
+                  : "#1B1A18"
+                : snow
+                  ? "#F3F7FB"
+                  : "#FAF9F5"
+            );
           }
           var savedLang = localStorage.getItem("ytclean_lang");
           var lang =

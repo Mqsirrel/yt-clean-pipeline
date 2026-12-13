@@ -1,4 +1,5 @@
 import { openOpfsSyncWriter, readOpfsFile } from "./opfsClient.ts";
+import type { OfflineModelId } from "./modelsManifest.ts";
 import { removeOpfsFile } from "./pendingCloudJob.ts";
 
 export const LS_LOCAL_CKPT = "ytclean_local_ckpt_v1";
@@ -15,6 +16,7 @@ export interface LocalCheckpoint {
   sampleRate: number;
   outChannels: number;
   preset: "speech_sfx" | "speech_only";
+  model?: OfflineModelId;
   sfxGain: number;
   loudnorm: boolean;
   dualTrack: boolean;

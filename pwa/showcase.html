@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#FAF9F5" />
+    <meta
+      name="description"
+      content="Remove background music from video and audio on your device or with Cloud GPU."
+    />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+    <title>YT Clean</title>
+    <script>
+      (function () {
+        try {
+          var savedLang = localStorage.getItem("ytclean_lang");
+          var lang =
+            savedLang === "ar" || savedLang === "en"
+              ? savedLang
+              : (navigator.language || "").toLowerCase().indexOf("ar") === 0
+                ? "ar"
+                : "en";
+          document.documentElement.lang = lang;
+          document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="stage-loader" aria-hidden="true">
+      <div class="loader-mark">
+        <span class="loader-bar loader-bar-1"></span>
+        <span class="loader-bar loader-bar-2"></span>
+        <span class="loader-bar loader-bar-3"></span>
+        <span class="loader-bar loader-bar-4"></span>
+        <span class="loader-bar loader-bar-5"></span>
+      </div>
+    </div>
+
+    <header id="corner-nav" class="corner-nav" inert aria-hidden="true">
+      <a href="#top" id="nav-wordmark" class="brand-mark">YT Clean</a>
+      <div class="corner-actions">
+        <button type="button" id="lang-toggle-btn" class="nav-btn nav-btn-ghost">
+          عربي
+        </button>
+        <button type="button" id="open-specs-btn" class="nav-btn nav-btn-ghost">
+          Privacy &amp; Specs
+        </button>
+        <a href="./" id="open-studio-nav" class="nav-btn nav-btn-solid">
+          Open Studio
+        </a>
+      </div>
+    </header>
+
+    <div id="top" class="scroll-track" aria-hidden="true"></div>
+
+    <main id="stage" class="stage-viewport">
+      <div id="stage-stack" class="stage-stack">
+        <!-- Scene 1: Sunlit Limestone Hall + Sandwiched Giant Title -->
+        <section id="scene-1" class="scene-layer" data-scene="1">
+          <img
+            id="s1-scene"
+            class="plane plane-scene"
+            src="./images/parallax/s1-scene-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+            fetchpriority="high"
+          />
+          <h1 id="cover-title" class="cover-title">YT CLEAN</h1>
+          <img
+            id="s1-mid"
+            class="plane plane-mid"
+            src="./images/parallax/s1-mid-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+            fetchpriority="high"
+          />
+          <img
+            id="s1-near"
+            class="plane plane-near"
+            src="./images/parallax/s1-near-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+            fetchpriority="high"
+          />
+        </section>
+
+        <!-- Scene 2: On-Device Neural Separation -->
+        <section id="scene-2" class="scene-layer" data-scene="2">
+          <img
+            id="s2-scene"
+            class="plane plane-scene"
+            src="./images/parallax/s2-scene-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s2-mid"
+            class="plane plane-mid"
+            src="./images/parallax/s2-mid-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s2-near"
+            class="plane plane-near"
+            src="./images/parallax/s2-near-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+        </section>
+
+        <!-- Scene 3: Voice + SFX Precision -->
+        <section id="scene-3" class="scene-layer" data-scene="3">
+          <img
+            id="s3-scene"
+            class="plane plane-scene"
+            src="./images/parallax/s3-scene-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s3-mid"
+            class="plane plane-mid"
+            src="./images/parallax/s3-mid-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s3-near"
+            class="plane plane-near"
+            src="./images/parallax/s3-near-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+        </section>
+
+        <!-- Scene 4: Cloud GPU Boost -->
+        <section id="scene-4" class="scene-layer" data-scene="4">
+          <img
+            id="s4-scene"
+            class="plane plane-scene"
+            src="./images/parallax/s4-scene-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s4-mid"
+            class="plane plane-mid"
+            src="./images/parallax/s4-mid-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s4-near"
+            class="plane plane-near"
+            src="./images/parallax/s4-near-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+        </section>
+
+        <!-- Scene 5: Finale & Studio Launch -->
+        <section id="scene-5" class="scene-layer" data-scene="5">
+          <img
+            id="s5-scene"
+            class="plane plane-scene"
+            src="./images/parallax/s5-scene-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s5-mid"
+            class="plane plane-mid"
+            src="./images/parallax/s5-mid-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+          <img
+            id="s5-near"
+            class="plane plane-near"
+            src="./images/parallax/s5-near-3840.webp"
+            alt=""
+            width="3840"
+            height="2160"
+          />
+        </section>
+
+        <!-- Physical Transition Layers -->
+        <img
+          id="wipe-column"
+          class="plane plane-wipe"
+          src="./images/parallax/wipe-column-3840.webp"
+          alt=""
+          width="3840"
+          height="2160"
+        />
+        <img
+          id="doors-left"
+          class="plane plane-wipe"
+          src="./images/parallax/doors-left-3840.webp"
+          alt=""
+          width="3840"
+          height="2160"
+        />
+        <img
+          id="doors-right"
+          class="plane plane-wipe"
+          src="./images/parallax/doors-right-3840.webp"
+          alt=""
+          width="3840"
+          height="2160"
+        />
+        <img
+          id="overhead-baffle"
+          class="plane plane-wipe"
+          src="./images/parallax/overhead-baffle-3840.webp"
+          alt=""
+          width="3840"
+          height="2160"
+        />
+      </div>
+
+      <!-- Story Beats Layer (Anchored Safely in Calm Open Copy Pockets) -->
+      <div class="copy-stage">
+        <article id="beat-1" class="beat beat-cover-sub" data-beat="1">
+          <h2 id="beat-1-h" class="beat-headline">Original video quality stays untouched.</h2>
+          <p id="beat-1-p" class="beat-body">
+            Separate background music from speech in your browser or on Cloud GPU, ready for offline playback anytime.
+          </p>
+        </article>
+
+        <article id="beat-2" class="beat beat-top-right" data-beat="2">
+          <h2 id="beat-2-h" class="beat-headline">Your video stays on your device.</h2>
+          <p id="beat-2-p" class="beat-body">
+            WebGPU and WebAssembly neural separation run locally with zero uploads, saving directly into private browser storage for airplane mode.
+          </p>
+        </article>
+
+        <article id="beat-3" class="beat beat-top-left" data-beat="3">
+          <h2 id="beat-3-h" class="beat-headline">Keep speech and natural ambience intact.</h2>
+          <p id="beat-3-p" class="beat-body">
+            Switch between Voice plus SFX or pure Voice isolation with Silero voice activity gating that mutes residual music between spoken lines.
+          </p>
+        </article>
+
+        <article id="beat-4" class="beat beat-top-left beat-light-ink" data-beat="4">
+          <h2 id="beat-4-h" class="beat-headline">Long recordings finish in seconds.</h2>
+          <p id="beat-4-p" class="beat-body">
+            Pair a Google Colab GPU session once with a pairing code or connect a Cloud Space for faster multi-pass vocal restoration and lock-screen push alerts.
+          </p>
+        </article>
+
+        <article id="beat-5" class="beat beat-finale" data-beat="5">
+          <h2 id="beat-5-h" class="beat-headline">Ready whenever you have a clip.</h2>
+          <p id="beat-5-p" class="beat-body">
+            Drop an MP4, MOV, M4A, or MP3 into YT Clean and save a clean copy straight to your library.
+          </p>
+          <div class="finale-actions">
+            <a href="./" id="finale-open-btn" class="cta-primary">Open Studio</a>
+            <button type="button" id="finale-specs-btn" class="cta-secondary">
+              Privacy &amp; Specs
+            </button>
+          </div>
+        </article>
+      </div>
+    </main>
+
+    <dialog id="specs-dialog" class="specs-dialog" aria-labelledby="specs-title">
+      <div class="specs-card">
+        <div class="specs-head">
+          <h2 id="specs-title" class="specs-title">Privacy &amp; Audio Architecture</h2>
+          <button type="button" id="close-specs-btn" class="specs-close" aria-label="Close">
+            ×
+          </button>
+        </div>
+        <div id="specs-body" class="specs-body">
+          <p>
+            <strong>On-device processing:</strong> Local separation runs inside isolated Web Workers using WebGPU or threaded WebAssembly with Spleeter, MDX, Kim Vocal 2, MRX, and Silero VAD models cached on your device.
+          </p>
+          <p>
+            <strong>Untouched video stream:</strong> MP4 and MOV containers are remuxed directly in the browser without re-encoding video frames, keeping original resolution and sharpness intact.
+          </p>
+          <p>
+            <strong>Private offline library:</strong> Cleaned files are stored in the Origin Private File System (OPFS) and streamed locally via the Service Worker with HTTP 206 byte-range support.
+          </p>
+          <p>
+            <strong>Optional Cloud GPU:</strong> When you pair Google Colab or a Cloud Space, media moves directly over your configured connection with zero permanent server retention.
+          </p>
+        </div>
+        <div class="specs-foot">
+          <a href="./" id="dialog-open-studio" class="cta-primary">Open Studio</a>
+        </div>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/showcase/main.ts"></script>
+  </body>
+</html>
