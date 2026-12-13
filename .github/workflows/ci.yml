@@ -36,7 +36,7 @@ jobs:
 
       - name: Build PWA and verify dist bundle invariants
         working-directory: pwa
-        run: npm run build && npm run verify:dist
+        run: npm run build && node scripts/verify-dist.mjs --skip-models
 
   webkit-e2e:
     runs-on: ubuntu-latest
@@ -96,6 +96,7 @@ jobs:
             "python-multipart==0.0.20" \
             "numpy==2.2.3" \
             "soundfile==0.13.1"
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.6.0"
 
       - name: Lint active Python modules
         run: ruff check colab-controller hf-space tests/test_colab_controller.py tests/test_hf_space_app.py

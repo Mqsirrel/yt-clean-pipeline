@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, webkit, devices } from "@playwright/test";
 
 let tmpDir = "";
 let sampleMp4Bytes: number[] = [];
@@ -45,9 +45,18 @@ test.afterAll(() => {
 });
 
 test("WebKit COOP/COEP isolation, SW OPFS 206 range streaming, and PlayerModal readyState >= 1", async ({
-  page,
+  baseURL,
 }) => {
-  await page.goto("/");
+  const profileDir = mkdtempSync(join(tmpdir(), "ytclean-webkit-profile-"));
+  const { defaultBrowserType: _ignored, ...safariDevice } = devices["Desktop Safari"];
+  const context = await webkit.launchPersistentContext(profileDir, {
+    ...safariDevice,
+    baseURL: baseURL ?? "http://127.0.0.1:4173",
+    headless: true,
+  });
+  try {
+    const page = context.pages()[0] ?? (await context.newPage());
+    await page.goto("/");
 
   // 1. Cross-Origin Isolation + SharedArrayBuffer
   const iso = await page.evaluate(() => ({
@@ -217,4 +226,8 @@ test("WebKit COOP/COEP isolation, SW OPFS 206 range streaming, and PlayerModal r
   }));
   expect(mediaState.readyState).toBeGreaterThanOrEqual(1);
   expect(mediaState.duration).toBeGreaterThan(0);
+  } finally {
+    await context.close();
+    rmSync(profileDir, { recursive: true, force: true });
+  }
 });

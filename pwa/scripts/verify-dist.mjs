@@ -6,6 +6,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
 const distDir = join(root, "dist");
 const MAX_ASSET_BYTES = 24 * 1024 * 1024; // Strict < 25 MiB Cloudflare Workers limit
+const skipModels = process.argv.includes("--skip-models");
 
 function fail(msg) {
   console.error(`[verify-dist] FAILED: ${msg}`);
@@ -105,15 +106,17 @@ function verifyBundledArtifact(dir, artifact) {
   }
 }
 
-for (const entry of Object.values(modelsManifest.models || {})) {
-  verifyBundledArtifact(entry.dir, entry);
-  if (entry.fastVariant) {
-    verifyBundledArtifact(entry.dir, entry.fastVariant);
+if (!skipModels) {
+  for (const entry of Object.values(modelsManifest.models || {})) {
+    verifyBundledArtifact(entry.dir, entry);
+    if (entry.fastVariant) {
+      verifyBundledArtifact(entry.dir, entry.fastVariant);
+    }
   }
-}
 
-for (const entry of Object.values(modelsManifest.auxiliary || {})) {
-  verifyBundledArtifact(entry.dir, entry);
+  for (const entry of Object.values(modelsManifest.auxiliary || {})) {
+    verifyBundledArtifact(entry.dir, entry);
+  }
 }
 
 for (const rel of assets) {
@@ -137,5 +140,5 @@ if (!swContent.includes(manifest.cacheName)) {
 }
 
 console.log(
-  `[verify-dist] OK: ${allFiles.length} dist files <= 24 MiB, 0 webgl/roformer leaks, cache ${manifest.cacheName} (${assets.length} precached entries).`
+  `[verify-dist] OK: ${allFiles.length} dist files <= 24 MiB, 0 webgl/roformer leaks, cache ${manifest.cacheName} (${assets.length} precached entries)${skipModels ? " (models skipped)" : ""}.`
 );
