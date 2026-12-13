@@ -16,3 +16,12 @@ pwa/playwright-report/
 *.tsbuildinfo
 .env
 *.log
+
+# iOS Capacitor app (generated/cached)
+ios-app/node_modules/
+ios-app/.cache/
+ios-app/models-out/
+ios-app/ios/App/build/
+ios-app/ios/App/App/public/
+ios-app/ios/DerivedData/
+ios-app/dist-sidestore/

@@ -1,0 +1,142 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish YTClean-unsigned.ipa and sidestore-source.json to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional GitHub Release tag (defaults to ios-v<pwa.version>)"
+        required: false
+        default: ""
+        type: string
+  push:
+    paths:
+      - "ios-app/**"
+      - "!ios-app/scripts/*.py"
+      - ".github/workflows/build-ios-ipa.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            pwa/package-lock.json
+            ios-app/package-lock.json
+
+      - name: Build lean PWA bundle (strip web ONNX weights for small IPA)
+        working-directory: pwa
+        run: |
+          npm ci
+          npm run build
+          rm -rf dist/models
+
+      - name: Sync Capacitor iOS project and run SideStore source tests
+        working-directory: ios-app
+        run: |
+          npm ci
+          npx cap sync ios
+          npm test
+
+      - name: Resolve version and release tag
+        id: meta
+        run: |
+          APP_VERSION="$(node -p "require('./pwa/package.json').version")"
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="ios-v${APP_VERSION}"
+          fi
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode and archive unsigned iOS app
+        run: |
+          sudo xcode-select -switch /Applications/Xcode.app
+          xcodebuild -version
+          xcodebuild clean archive \
+            -project ios-app/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$PWD/ios-app/ios/App/build/App.xcarchive" \
+            MARKETING_VERSION="${{ steps.meta.outputs.app_version }}" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package and verify unsigned .ipa (< 25 MiB)
+        run: |
+          BUILD_DIR="$PWD/ios-app/ios/App/build"
+          OUT_DIR="$PWD/ios-app/dist-sidestore"
+          mkdir -p "$BUILD_DIR/Payload" "$OUT_DIR"
+          cp -R "$BUILD_DIR/App.xcarchive/Products/Applications/App.app" "$BUILD_DIR/Payload/App.app"
+          rm -rf "$BUILD_DIR/Payload/App.app/_CodeSignature"
+          (cd "$BUILD_DIR" && zip -qry "$OUT_DIR/YTClean-unsigned.ipa" Payload)
+
+          IPA_PATH="$OUT_DIR/YTClean-unsigned.ipa"
+          test -f "$IPA_PATH"
+          unzip -l "$IPA_PATH" | grep -q "Payload/App.app/Info.plist"
+          if unzip -l "$IPA_PATH" | grep -q "_CodeSignature"; then
+            echo "Unexpected _CodeSignature directory found in unsigned IPA"
+            exit 1
+          fi
+          IPA_SIZE=$(wc -c < "$IPA_PATH" | tr -d ' ')
+          echo "IPA size: $IPA_SIZE bytes"
+          if [ "$IPA_SIZE" -ge 26214400 ]; then
+            echo "IPA exceeds 25 MiB lean SideStore budget ($IPA_SIZE bytes)"
+            exit 1
+          fi
+
+      - name: Generate sidestore-source.json
+        run: |
+          node ios-app/scripts/generate-sidestore-source.mjs \
+            --ipa ios-app/dist-sidestore/YTClean-unsigned.ipa \
+            --version "${{ steps.meta.outputs.app_version }}" \
+            --tag "${{ steps.meta.outputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --out ios-app/dist-sidestore/sidestore-source.json
+
+      - name: Upload unsigned IPA and SideStore source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytclean-ios-sidestore
+          path: |
+            ios-app/dist-sidestore/YTClean-unsigned.ipa
+            ios-app/dist-sidestore/sidestore-source.json
+          retention-days: 14
+
+      - name: Publish GitHub Release (optional)
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.release_tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              ios-app/dist-sidestore/YTClean-unsigned.ipa \
+              ios-app/dist-sidestore/sidestore-source.json \
+              --clobber
+          else
+            gh release create "$TAG" \
+              ios-app/dist-sidestore/YTClean-unsigned.ipa \
+              ios-app/dist-sidestore/sidestore-source.json \
+              --title "YT Clean iOS ${{ steps.meta.outputs.app_version }} ($TAG)" \
+              --notes "Unsigned iOS IPA + SideStore source for iPhone 15 Pro Max (iOS 18+)."
+          fi
