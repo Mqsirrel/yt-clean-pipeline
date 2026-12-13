@@ -7,7 +7,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const pwaRoot = resolve(__dirname, "../../..");
 const repoRoot = resolve(pwaRoot, "..");
 
-const GENERATED_PREFIXES = ["pwa/dist/", "pwa/public/models/", "pwa/public/ort/"];
+const GENERATED_PREFIXES = ["pwa/dist/", "pwa/public/models/", "pwa/public/ort/", "vendor/msst/"];
 const REPO_PATH_RE =
   /^(?:pwa|colab-controller|hf-space|tests|scripts|benchmarks|contracts|backend|frontend|vendor)\/[A-Za-z0-9._/-]+$/;
 const ROOT_FILES = new Set(["modal_worker.py", "render.yaml", "Dockerfile", "AGENTS.md"]);

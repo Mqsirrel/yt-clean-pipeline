@@ -37,7 +37,7 @@ def test_model_specs_match_pwa_manifest():
         assert spec.n_fft == mdx["nFft"]
         assert spec.hop == mdx["hop"]
         assert spec.dim_f == mdx["dimF"]
-        assert spec.dim_t == mdx["mobileDimT"]
+        assert spec.dim_t == mdx["dimT"]
         assert spec.compensate == pytest.approx(mdx["compensate"])
         assert spec.hf_air_preserve is bool(mdx["hfAirPreserve"])
 

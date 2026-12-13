@@ -814,7 +814,7 @@ def _separate_with_dbs_tiger(
                     cur_batch = max(1, cur_batch // 2)
                     continue
                 raise
-            if isinstance(out, (tuple, list)):
+            if isinstance(out, tuple | list):
                 out = out[0]
             out = out.float()
             for b_idx, (ch, start, valid) in enumerate(batch):

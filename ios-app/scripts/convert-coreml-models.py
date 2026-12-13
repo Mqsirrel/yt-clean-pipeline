@@ -1,7 +1,7 @@
 """Convert canonical UVR MDX ONNX models (mdx-9703, voc-ft) to Core ML .mlpackage.
 
 Outputs per model into --out-dir:
-  - <model_id>.mlpackage (FP16 MLProgram, iOS 18+, static [1, 4, dimF, 128] input)
+  - <model_id>.mlpackage (FP16 MLProgram, iOS 18+, static [1, 4, dimF, 256] input)
   - <model_id>.ref.npz (deterministic input `x_ref` and FP32 ONNX output `y_ref`)
 And writes <out-dir>/ios-models.manifest.json.
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-DEFAULT_DIM_T = 128
+DEFAULT_DIM_T = 256
 DEFAULT_SEED = 42
 MIN_ONNX_BYTES = 1_000_000
 MIN_TORCH_PARITY_SNR_DB = 60.0

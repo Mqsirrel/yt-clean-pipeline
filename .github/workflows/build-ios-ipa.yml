@@ -51,6 +51,7 @@ jobs:
         run: |
           npm ci
           npx cap sync ios
+          sed -i '' 's|// swift-tools-version: 5\.9|// swift-tools-version: 6.0|' ios/App/CapApp-SPM/Package.swift
           npm test
 
       - name: Resolve version and release tag

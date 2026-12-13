@@ -788,7 +788,7 @@ def _run_dbs_tiger_gpu(
                 batch = items[i : i + batch_size]
                 arr = torch.stack([it[3] for it in batch], dim=0).unsqueeze(1)
                 out = model(arr)
-                if isinstance(out, (tuple, list)):
+                if isinstance(out, tuple | list):
                     out = out[0]
                 out = out.float()
                 for b_idx, (ch, start, valid, _) in enumerate(batch):
